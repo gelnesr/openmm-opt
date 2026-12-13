@@ -548,7 +548,7 @@ __device__ __forceinline__ void stepUnitsBody(StepArgs& A) {
             float dx = pf.x - r0[j].x, dy = pf.y - r0[j].y, dz = pf.z - r0[j].z;
             // (a blown run: a NaN or a far position indexed past the engine's arrays)
             if (!(dx * dx + dy * dy + dz * dz < A.far2)) {
-                if (A.blown) *A.blown = 1;
+                markBlown(A.blown, i, pf.x, pf.y, pf.z, r0[j].x, r0[j].y, r0[j].z);
                 pf = make_float3(r0[j].x, r0[j].y, r0[j].z);
                 q4->x = pf.x;
                 q4->y = pf.y;

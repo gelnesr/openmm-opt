@@ -164,7 +164,8 @@ __global__ void ommBaroPropose(OmmBaroState* S, const double* energy, const doub
 template <typename P>
 __global__ void ommBaroTrial(int n, const P* __restrict__ pos, const float4* __restrict__ corr,
     const int* __restrict__ atomIndex, const int* __restrict__ molOf, const double* __restrict__ centre,
-    const double* __restrict__ invCount, OmmBaroState* S, float4* out, double4* outD, const float* halfSkin) {
+    const double* __restrict__ invCount, OmmBaroState* S, float4* out, double4* outD, const float* halfSkin,
+    int* blown) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x; if (k >= n) return;
     const int a = atomIndex[k], m = molOf[a];
     const double w = invCount[m], sx = S->scale[0] - 1, sy = S->scale[1] - 1, sz = S->scale[2] - 1;
@@ -179,6 +180,12 @@ __global__ void ommBaroTrial(int n, const P* __restrict__ pos, const float4* __r
     if (!(need <= 1.f)) { if (S->tight != 2) S->tight = 1; atomicMax(&S->over, __float_as_uint(need)); }
     if (corr) { const float4 c = corr[k]; x += c.x; y += c.y; z += c.z; }
     x += cx * sx; y += cy * sy; z += cz * sz;
+    // (a position not finite - a blown run, its loop's state NaN - is not given to the engine: the mesh's spread
+    // indexes by it, and wrote outside the grid; the run fails at the next check)
+    if (!(fabs(x) < 1e6 && fabs(y) < 1e6 && fabs(z) < 1e6)) {
+        omm::markBlown(blown, a, (float)x, (float)y, (float)z, 0.f, 0.f, 0.f);
+        x = y = z = 0;
+    }
     float4 o = out[a]; o.x = (float)x; o.y = (float)y; o.z = (float)z; out[a] = o;
     if (outD) { double4 d = outD[a]; d.x = x; d.y = y; d.z = z; outD[a] = d; }
 }
