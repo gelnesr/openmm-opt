@@ -4,15 +4,15 @@ CUDA context: cudaProfilerStart would make the runtime open one of its own, whic
 
   NSYS_NVTX_PROFILER_REGISTER_ONLY=0 nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none \\
        --cuda-graph-trace=node --capture-range=nvtx --nvtx-capture=profile --capture-range-end=stop \\
-       -o omm_prof python -u tests/profile_omm.py
+       -o omm_prof python -u benchmarks/profile_omm.py
   nsys stats --report cuda_gpu_kern_sum omm_prof.nsys-rep
 
-  python tests/profile_omm.py [--steps=2500] [--nvt] [--system=dhfr] [--tol=5e-4]
+  python benchmarks/profile_omm.py [--steps=2500] [--nvt] [--system=dhfr] [--tol=5e-4]
 (--tol: the NonbondedForce's Ewald error tolerance, which picks omm's accuracy tier: 1e-4 gives its most accurate float one)
 """
 import argparse, ctypes, ctypes.util, os, sys, time
 import openmm as mm, openmm.app as app, openmm.unit as u
-here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, here)
+here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, os.path.join(here, '..', 'tests'))   # (systems.py)
 import openmm_opt, systems
 
 ap = argparse.ArgumentParser()

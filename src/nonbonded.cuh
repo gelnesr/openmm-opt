@@ -12,7 +12,6 @@
 #include "shortrange.cuh"
 #include "pairlist.cuh"
 #include "mesh.cuh"
-#include "fft.cuh"
 #include "sorted.cuh"
 #include "allpairs.cuh"
 constexpr int SPREAD_CG = 1;   // columns a side of a spread tile
@@ -133,7 +132,6 @@ __global__ void addSlotForces(int nslots, const int* slotAtom, const float4* fsl
 struct NonbondedParams {
     double c = 9.99;      // the split's shape
     int degree = 7;       // Pg's degree (must be NPG - 1)
-    int splitEdge = 1;    // the float split's edge order m (prolate.h smoothSplit): 1, its force continuous at the cutoff; 0, omm's prolate fit
     double skin = 0.05;   // nm past the cutoff a list holds between two heavy atoms...
     double skinH = 0.15;  // ...and between two hydrogens (a pair takes the mean of its atoms' skins). A hydrogen moves ~3.5x
                           // as fast as a heavy atom (DHFR, max over atoms: 0.053 against 0.015 nm in 4 steps), and an atom
@@ -360,20 +358,8 @@ struct Nonbonded {
     int4* img = nullptr; float4 *spos = nullptr, *fslot = nullptr, *ref = nullptr; GBox* gbox = nullptr;
     float2* slj = nullptr;
     float *grid = nullptr, *G = nullptr; cufftComplex* spec = nullptr; cufftHandle fwd = 0, inv_ = 0;
-    // the mesh's transform: cuFFT's plans with applyInfluence between; fft.cuh's three kernels in their place where a test
-    // asks (fftOwn: OPENMM_OPT_FFT=own, a float mesh of at most FFT_MAX points an axis)
-    bool fftOwn = false; float2* dTw = nullptr;
+    // the mesh's transform: cuFFT's plans with applyInfluence between
     void meshTransform(float* g, cufftComplex* sp, const float* G_, bool withEnergy) {
-        if (fftOwn) {
-            const int nx = nm[0], ny = nm[1], nz = nm[2], L = ny * (nz / 2 + 1);
-            float2* sp2 = reinterpret_cast<float2*>(sp);
-            const int parts = FFT_PARTS;
-            fftSlabFwd<<<dim3(nx, parts), FFT_SLAB, fftFwdBytes(ny, nz, parts), sMesh>>>(nx, ny, nz, g, sp2, dTw);
-            if (withEnergy) fftLineX<true><<<(L + FFT_LINES - 1) / FFT_LINES, FFT_LINES * FFT_LINE_ROWS, fftLineBytes(nx), sMesh>>>(nx, ny, nz, sp2, G_, dTw, energy);
-            else fftLineX<false><<<(L + FFT_LINES - 1) / FFT_LINES, FFT_LINES * FFT_LINE_ROWS, fftLineBytes(nx), sMesh>>>(nx, ny, nz, sp2, G_, dTw, energy);
-            fftSlabInv<<<dim3(nx, parts), FFT_SLAB, fftInvBytes(ny, nz, parts), sMesh>>>(nx, ny, nz, sp2, g, dTw);
-            return;
-        }
         cufftExecR2C(fwd, g, sp);
         if (withEnergy) applyInfluence<true><<<(nspec + 255) / 256, 256, 0, sMesh>>>(nspec, G_, sp, energy);
         else applyInfluence<false><<<(nspec + 255) / 256, 256, 0, sMesh>>>(nspec, G_, sp, energy);
@@ -479,7 +465,7 @@ struct Nonbonded {
         if (p.sorted && triclinic()) { omm::fail("openmm-opt: the sorted layout takes a rectangular box"); }
 
         if (!(p.P == 5 || p.P == 6 || (p.dbl && (p.P == 8 || p.P == 10)))) omm::fail("openmm-opt: the window takes 5 or 6 points (8 or 10 in double), not %d", p.P);
-        Prolate S = smoothSplit(p.c, p.dbl ? 0 : p.splitEdge, p.degree);   // (double: its own split below, the prolate to degree 20)
+        Prolate S = smoothSplit(p.c, p.dbl ? 0 : 1, p.degree);   // (double: its own split below, the prolate to degree 20)
         auto pg = S.pg();
         if ((int)pg.size() != NPG) { omm::fail("openmm-opt: --degree must be %d (the kernels' NPG - 1)", NPG - 1); }
         PairConsts pc{};
@@ -660,7 +646,7 @@ struct Nonbonded {
         ngrid = (size_t)nm[0] * nm[1] * nm[2];
         // (in double, the window and the split to degree 20: their transforms - the influence function's - from those)
         if (p.dbl) { winP = std::make_unique<Prolate>(p.c1, 64, NWIND - 1); splitP = std::make_unique<Prolate>(p.c, 64, NPGD - 1); }
-        else { winP = std::make_unique<Prolate>(p.c1, 48, NWIN - 1); splitP = std::make_unique<Prolate>(smoothSplit(p.c, p.splitEdge, p.degree)); }
+        else { winP = std::make_unique<Prolate>(p.c1, 48, NWIN - 1); splitP = std::make_unique<Prolate>(smoothSplit(p.c, 1, p.degree)); }
         if (!p.dbl) {   // the window's polynomial and the point counts (the spacings: setBox)
             MeshConsts mc{}; mc.P = p.P;
             for (int k = 0; k < 3; k++) mc.n[k] = nm[k];
@@ -685,17 +671,6 @@ struct Nonbonded {
         if (p.ljpme) { CK(dmalloc(&grid6, ngrid * 4)); CK(dmalloc(&G6, nspec * 4)); CK(dmalloc(&spec6, nspec * sizeof(cufftComplex))); }
         KeepContext keep;
         if (cufftPlan3d(&fwd, nm[0], nm[1], nm[2], CUFFT_R2C) != CUFFT_SUCCESS || cufftPlan3d(&inv_, nm[0], nm[1], nm[2], CUFFT_C2R) != CUFFT_SUCCESS) { omm::fail("openmm-opt: cuFFT plan"); }
-        {   // (fft.cuh's kernels only asked for - OPENMM_OPT_FFT=own, tests only - and only where the mesh is small: on DHFR's
-            // 30^3 under the split cutoff they were 127.8 us a step against cuFFT's 125.8, the kernels waiting for room
-            // beside the pair kernel; kept for a finer mesh's pruned transform. Their roots, x then y then z, in double)
-            const char* ef = std::getenv("OPENMM_OPT_FFT");
-            fftOwn = std::max({nm[0], nm[1], nm[2]}) <= FFT_MAX && ef && std::string(ef) == "own";
-            if (fftOwn) {
-                std::vector<float2> tw;
-                for (int k = 0; k < 3; k++) for (int m = 0; m < nm[k]; m++) { const double a = 2 * M_PI * m / nm[k]; tw.push_back(make_float2((float)std::cos(a), (float)std::sin(a))); }
-                CK(dmalloc(&dTw, tw.size() * sizeof(float2))); CK(cudaMemcpy(dTw, tw.data(), tw.size() * sizeof(float2), cudaMemcpyHostToDevice));
-            }
-        }
         } else {
         CK(dmalloc(&gridD, ngrid * 8)); CK(dmalloc(&GD, nspec * 8)); CK(dmalloc(&specD, nspec * sizeof(cufftDoubleComplex)));
         if (p.ljpme) { CK(dmalloc(&grid6D, ngrid * 8)); CK(dmalloc(&G6D, nspec * 8)); CK(dmalloc(&spec6D, nspec * sizeof(cufftDoubleComplex))); }
@@ -760,7 +735,7 @@ struct Nonbonded {
             if (fits) CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, p.P == 5 ? (const void*)spreadTile<5, true> : (const void*)spreadTile<6, true>, 256, tileBytes));
             CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ0, p.P == 5 ? (const void*)spreadTile<5> : (const void*)spreadTile<6>, 256, tileBytes));
             spreadOne = fits && occ > 0 && ngc <= 2 * sms * occ;
-            if (const char* e = std::getenv("OPENMM_OPT_SPREAD_ONE")) spreadOne = fits && e[0] == '1';   // (test only: A/B in one build)
+            if (const char* e = std::getenv("OPENMM_OPT_SPREAD_ONE")) spreadOne = fits && e[0] == '1';   // (tests only: the path another GPU would choose, on this one)
             // the staged kernel's z-slabs: a tile the mesh's whole height bounds the blocks an SM by shared memory (STMV:
             // 62.8 KB, 2 blocks, a quarter of the warps, the spread latency-bound); in slabs the tile is a slab high. Each
             // slab costs its blocks' pass over the column's slots and the atoms whose stencil crosses a slab's edge spread
@@ -777,7 +752,6 @@ struct Nonbonded {
                     if (o > best) { best = o; slabs = s; }
                 }
                 occS = best;
-                if (const char* e = std::getenv("OPENMM_OPT_SPREAD_SLABS")) { const int s = std::atoi(e); if (s >= 1 && s <= 8 && (nm[2] + s - 1) / s >= 2 * p.P) slabs = s; occS = -1; }   // (test only; any height of 2P)
                 slabH = (nm[2] + slabs - 1) / slabs;
                 if (slabs > 1) tileBytes = (size_t)tileW * tileW * (slabH | 1) * 4 + SLAB_LIST * 4;   // (and the slab's list)
                 if (tileBytes > tm) {   // (a slab's tile and list past the whole height's, on a short mesh: the kernels' limit raised to it)
@@ -785,7 +759,7 @@ struct Nonbonded {
                     for (const void* k : {(const void*)spreadTile<5>, (const void*)spreadTile<6>}) CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)tm));
                 }
             }
-            if (std::getenv("OPENMM_OPT_SPREAD_ONE") || std::getenv("OPENMM_OPT_SPREAD_SAY") || std::getenv("OPENMM_OPT_SPREAD_SLABS"))
+            if (std::getenv("OPENMM_OPT_SPREAD_ONE") || std::getenv("OPENMM_OPT_SPREAD_SAY"))   // (tests and benchmarks: the spread path chosen)
                 fprintf(stderr, "openmm-opt: spread one-pass %d (tiles %d of %d x %d columns, %d across, mesh %d x %d x %d, %d slabs of %d, %zu bytes; blocks an SM %d one-pass, %d staged whole height, %d in the slabs chosen)\n", (int)spreadOne, ngc, ncx, ncy, tileW, nm[0], nm[1], nm[2], slabs, slabH, tileBytes, occ, occ0, occS);
         }
         }

@@ -1,9 +1,9 @@
-"""Time a serialized System (and its State) as tests/bench.py times its systems, with and without its
+"""Time a serialized System (and its State) as benchmarks/bench.py times its systems, with and without its
 CustomExternalForces, to see what one costs a step:
-  python -u tests/time_xml.py SYSTEM.xml STATE.xml [--arms stock,openmm-opt] [--warmup 5000] [--steps 10000] [--block 2500]
+  python -u benchmarks/time_xml.py SYSTEM.xml STATE.xml [--arms stock,openmm-opt] [--warmup 5000] [--steps 10000] [--block 2500]
 Each arm runs in its own process (one CUDA context at a time). 4 fs as the State's integrator had it is not assumed:
 --dt (fs, default 4). Variants: 'as is', and 'no external' (every CustomExternalForce removed). --chunk 10 takes the
-steps in calls of 10, as OpenMM's Simulation.step does (0, the default: one call a block, as tests/bench.py).
+steps in calls of 10, as OpenMM's Simulation.step does (0, the default: one call a block, as benchmarks/bench.py).
 """
 import argparse, json, os, statistics, subprocess, sys, time
 

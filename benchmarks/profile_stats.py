@@ -1,5 +1,5 @@
-"""Read an nsys profile of tests/profile_omm.py (exported to SQLite) and print where a step's time goes:
-  python tests/profile_stats.py omm_prof.sqlite
+"""Read an nsys profile of benchmarks/profile_omm.py (exported to SQLite) and print where a step's time goes:
+  python benchmarks/profile_stats.py omm_prof.sqlite
 (nsys export --type sqlite omm_prof.nsys-rep, or nsys stats, writes the .sqlite.)
 Prints: kernel time per step; list rebuilds by cause (drift, barostat step, re-sort, after a move); and on steps with
 no rebuild, the time from the gather to the pair kernel's start, the pair kernels per step, the pair kernel's own time,
