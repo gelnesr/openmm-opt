@@ -565,6 +565,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
 #endif
     const double dt = integ.getStepSize(), kB = 0.00831446261815324;
     ic.dt = dt; ic.inv_dt = 1 / dt; ic.a = std::exp(-integ.getFriction() * dt); ic.kT = kB * integ.getTemperature();
+    ic.bn = std::sqrt(ic.kT * (1 - ic.a * ic.a));
     // (0: a fresh seed, as OpenMM's)
     ic.seed = integ.getRandomNumberSeed() ? (unsigned)integ.getRandomNumberSeed() : (unsigned)std::random_device{}();
     ic.tol = (float)integ.getConstraintTolerance();
@@ -754,6 +755,8 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
               for (int k = 0; k < 3; k++) { S.d2[k] = k < C.nc ? C.d2[k] : 0.0; key.push_back(S.d2[k]); }
               for (int t = 0; t < 4; t++) {
                   S.w[t] = t < C.na ? wv[C.atom[t]] : 0;
+                  S.m[t] = S.w[t] != 0 ? 1 / S.w[t] : 0;
+                  S.sw[t] = std::sqrt(S.w[t]);
                   key.push_back(S.w[t]);
                   U_.atom[t] = C.atom[t < C.na ? t : 0];
               }
@@ -1016,7 +1019,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
             throw OpenMMException("openmm-opt's NoseHooverIntegrator: the temperature must be above zero");
         // (the chain takes its step and kT as launch arguments)
         if (nh && (dt != ic.dt || kT != nhK.kT)) { nhK.dt = (float)dt; nhK.kT = kT; dropGraphs(); }
-        ic.dt = dt; ic.inv_dt = 1 / dt; ic.a = a; ic.kT = kT;
+        ic.dt = dt; ic.inv_dt = 1 / dt; ic.a = a; ic.kT = kT; ic.bn = std::sqrt(kT * (1 - a * a));
         CK(cudaMemcpyToSymbolAsync(omm::IC, &ic, sizeof ic, 0, cudaMemcpyHostToDevice, st)); shared->constsOf = this;
         icBox[0] = Vec3();   // (the box written again below)
     }
