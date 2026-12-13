@@ -552,7 +552,6 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     if (force->meshP > 0) prm.P = force->meshP; if (force->splitC > 0) prm.c = force->splitC; if (force->windowC1 > 0) prm.c1 = force->windowC1;   // (by hand)
     // double precision: a double context, or an accuracy float cannot reach (the forces' arithmetic in double; the list in float)
     prm.dbl = cu.getUseDoublePrecision() || (force->ewaldLike() && tolNow < 1e-4);   // (the Ewald tolerance means nothing to the other methods)
-    if (const char* e = std::getenv("OPENMM_OPT_SPLIT_EDGE")) prm.splitEdge = std::atoi(e);   // (tests: 0 = the earlier prolate split, to compare)
     if (force->useSwitching) prm.switchDist = force->switchingDistance;
     prm.reactionField = force->method == NonbondedForce::CutoffPeriodic || internalBox; prm.rfDielectric = force->rfDielectric; prm.excPBC = force->exceptionsPBC && periodic;
     prm.allPairs = force->method == NonbondedForce::NoCutoff || cnpAllPairs; prm.allPairsCut = cnpAllPairs; prm.internalBox = internalBox;
@@ -580,11 +579,9 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
                 if (!byHand) { prm.P = 6; prm.c = 10.5; prm.c1 = 13; }
                 // the list's reach by role (Nonbonded's roles: a pair reaches the LJ's cutoff only if both atoms have LJ) -
                 // not where a CustomNonbondedForce may read the engine's list for its own pairs at the full reach
-                // (OPENMM_OPT_ROLES=0: off, to compare)
                 bool customPairs = false;
                 for (int k = 0; k < system->getNumForces(); k++) customPairs |= dynamic_cast<const CustomNonbondedForce*>(&system->getForce(k)) != nullptr;
-                const char* er = std::getenv("OPENMM_OPT_ROLES");
-                prm.roles = !customPairs && !(er && std::atoi(er) == 0);
+                prm.roles = !customPairs;
                 if (eSplit) std::fprintf(stderr, "openmm-opt: Coulomb's real space at %.3f nm, Lennard-Jones at the %.3f nm cutoff (OPENMM_OPT_SPLIT)%s\n", r, force->cutoff, prm.roles ? ", the list's reach by role" : "");
             }
         }

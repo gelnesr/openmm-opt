@@ -2893,7 +2893,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
           CK(cudaDeviceGetAttribute(&nat.nSM, cudaDevAttrMultiProcessorCount, cu.getDeviceIndex()));
           { int perSM = 2048; CK(cudaDeviceGetAttribute(&perSM, cudaDevAttrMaxThreadsPerMultiProcessor, cu.getDeviceIndex()));
             nat.lanes = omm::stepLanes(nat.nU, nat.nSM, perSM); }   // (lanes a unit for this GPU and system: integrate.cuh)
-          if (const char* e = std::getenv("OPENMM_OPT_LANES")) { const int l = std::atoi(e); if (l == 1 || l == 4) nat.lanes = l; }   // (tests only: either path on any system)
+          if (const char* e = std::getenv("OPENMM_OPT_LANES")) { const int l = std::atoi(e); if (l == 1 || l == 4) nat.lanes = l; }   // (tests only: either path on any system - the one another GPU would choose)
       } }
     if (nh) {
         if (integ.nhChain > 8) throw OpenMMException("openmm-opt: a chain of at most 8 beads");

@@ -2,12 +2,12 @@
 the cutoff and tolerance, hold its accuracy as the cutoff shrinks? Per cutoff: forces against stock OpenMM's PME at
 1e-6 in double with the same cutoff (Lennard-Jones the same in both, so the difference is the electrostatics'), for
 openmm-opt (mixed) and stock at the same tolerance (mixed). One CUDA context at a time.
-  python tests/cutoff_accuracy.py [--system=dhfr] [--cutoffs=1.0,0.9,0.8,0.7] [--tol=5e-4]
+  python benchmarks/cutoff_accuracy.py [--system=dhfr] [--cutoffs=1.0,0.9,0.8,0.7] [--tol=5e-4]
 """
 import argparse, os, sys
 import numpy as np
 import openmm as mm, openmm.unit as u
-here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, here)
+here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, os.path.join(here, '..', 'tests'))   # (systems.py)
 import openmm_opt as oo, systems
 oo.load(); oo.set_drop_in(False)
 ap = argparse.ArgumentParser(); ap.add_argument('--system', default='dhfr'); ap.add_argument('--cutoffs', default='1.0,0.9,0.8,0.7')

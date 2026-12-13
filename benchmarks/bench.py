@@ -3,7 +3,7 @@ CUDA context at a time, so it runs on an exclusive-process GPU), at the settings
 tolerance 5e-4, HBonds, hydrogen mass 1.5 amu, LangevinMiddle 4 fs, 300 K, friction 1/ps, MonteCarloBarostat 1 bar
 every 25 steps (NPT), CMMotionRemover, CUDA mixed precision, DeterministicForces.
 
-  python -u tests/bench.py [--system=dhfr] [--ensembles=npt,nvt] [--arms=stock,drop-in,openmm-opt]
+  python -u benchmarks/bench.py [--system=dhfr] [--ensembles=npt,nvt] [--arms=stock,drop-in,openmm-opt]
                            [--warmup=5000] [--steps=10000] [--block=2500] [--save=bench.json]
 
 Arms:
@@ -34,7 +34,7 @@ DT_PS = 0.004
 
 def child(arm, ensemble):
     import openmm as mm, openmm.unit as u
-    here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, here)
+    here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, os.path.join(here, '..', 'tests'))   # (systems.py)
     import systems
     if arm != 'stock':   # (the stock arm runs without openmm_opt installed, e.g. beside another OpenMM)
         import openmm_opt
