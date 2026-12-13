@@ -28,7 +28,8 @@ public:
     ~OmmCalcCustomGBKernel() {
         ctxGuard.enter(cu);
         for (void* p : bufs) cudaFree(p);
-        if (registered) ommSharedOf(cu).deviceForces.erase(registered);   // (a later force at this address is not taken for omm's)
+        // (a later force at this address is not taken for omm's)
+        if (registered) ommSharedOf(cu).deviceForces.erase(registered);
     }
     // (why not omm's - for the note at the context's start; empty: omm's)
     static std::string unsupported(const CustomGBForce& f, const CudaContext& cu) {
@@ -39,7 +40,8 @@ public:
         std::string nm, ex; CustomGBForce::ComputationType t;
         for (int k = 0; k < f.getNumComputedValues(); k++) {
             f.getComputedValueParameters(k, nm, ex, t);
-            if ((k == 0) != (t != CustomGBForce::SingleParticle)) return "a computed value over pairs other than the first";
+            if ((k == 0) != (t != CustomGBForce::SingleParticle))
+                return "a computed value over pairs other than the first";
             if (t == CustomGBForce::ParticlePair && f.getNumExclusions()) return "exclusions";
         }
         for (int k = 0; k < f.getNumEnergyTerms(); k++) {
@@ -52,15 +54,27 @@ public:
         const std::string why = unsupported(f, cu);
         if (!why.empty()) { fallback(sys, f, why.c_str()); return; }
         ContextSelector selector(cu);
-        n = sys.getNumParticles(); npar = f.getNumPerParticleParameters(); nval = f.getNumComputedValues(); ng = f.getNumGlobalParameters();
+        n = sys.getNumParticles();
+        npar = f.getNumPerParticleParameters();
+        nval = f.getNumComputedValues();
+        ng = f.getNumGlobalParameters();
         cutoff = f.getNonbondedMethod() == CustomGBForce::CutoffNonPeriodic; rc = f.getCutoffDistance();
-        // tabulated functions: OpenMM's placeholders for the parser, their coefficients on the device, macros naming them
-        std::map<std::string, Lepton::CustomFunction*> fns; std::vector<const TabulatedFunction*> tfs; std::vector<std::pair<std::string, std::string>> fnames; std::string tdefs; std::vector<void*> tptr;
+        // tabulated functions: OpenMM's placeholders for the parser, their coefficients on the device, macros naming
+        // them
+        std::map<std::string, Lepton::CustomFunction*> fns;
+        std::vector<const TabulatedFunction*> tfs;
+        std::vector<std::pair<std::string, std::string>> fnames;
+        std::string tdefs;
+        std::vector<void*> tptr;
         for (int q = 0; q < f.getNumTabulatedFunctions(); q++) {
-            const TabulatedFunction& tf = f.getTabulatedFunction(q); int width; const std::vector<float> cf = cu.getExpressionUtilities().computeFunctionCoefficients(tf, width);
-            fns[f.getTabulatedFunctionName(q)] = cu.getExpressionUtilities().getFunctionPlaceholder(tf); tfs.push_back(&tf);
+            const TabulatedFunction& tf = f.getTabulatedFunction(q);
+            int width;
+            const std::vector<float> cf = cu.getExpressionUtilities().computeFunctionCoefficients(tf, width);
+            fns[f.getTabulatedFunctionName(q)] = cu.getExpressionUtilities().getFunctionPlaceholder(tf);
+            tfs.push_back(&tf);
             fnames.push_back({f.getTabulatedFunctionName(q), "ommTab" + std::to_string(q)});
-            tdefs += "#define ommTab" + std::to_string(q) + " ((const float" + (width == 1 ? std::string("") : std::to_string(width)) + "*) tabs[" + std::to_string(q) + "])\n";
+            tdefs += "#define ommTab" + std::to_string(q) + " ((const float" +
+                (width == 1 ? std::string("") : std::to_string(width)) + "*) tabs[" + std::to_string(q) + "])\n";
             tptr.push_back(up(cf.data(), cf.size() * 4)); tabLen.push_back(cf.size());
         }
         tabPtr = tptr;
@@ -73,57 +87,108 @@ public:
         for (int k = 0; k < nval; k++) f.getComputedValueParameters(k, vn[k], vex[k], vty[k]);
         auto parse = [&](const std::string& e) { return Lepton::Parser::parse(e, fns).optimize(); };
         // (an expression of an atom's position - x, y, z - is OpenMM's own kernel's: checked here, where the parse is)
-        auto usesPosition = [&](const Lepton::ParsedExpression& p) { std::set<std::string> v; collect(p.getRootNode(), v); return v.count("x") || v.count("y") || v.count("z"); };
+        auto usesPosition = [&](const Lepton::ParsedExpression& p) {
+            std::set<std::string> v;
+            collect(p.getRootNode(), v);
+            return v.count("x") || v.count("y") || v.count("z");
+        };
         auto num = [](int k) { return std::to_string(k); };
-        // the variables: a pair's per-atom names with 1 and 2 (P1, P2, V1, V2), an atom's alone (P, V), the globals (gl)
+        // the variables: a pair's per-atom names with 1 and 2 (P1, P2, V1, V2), an atom's alone (P, V), the globals
+        // (gl)
         std::map<std::string, std::string> pairVars, atomVars;
-        pairVars["r"] = "r"; for (int k = 0; k < npar; k++) { pairVars[pn[k] + "1"] = "P1[" + num(k) + "]"; pairVars[pn[k] + "2"] = "P2[" + num(k) + "]"; atomVars[pn[k]] = "P[" + num(k) + "]"; }
-        for (int k = 0; k < nval; k++) { pairVars[vn[k] + "1"] = "V1[" + num(k) + "]"; pairVars[vn[k] + "2"] = "V2[" + num(k) + "]"; atomVars[vn[k]] = "V[" + num(k) + "]"; }
+        pairVars["r"] = "r";
+        for (int k = 0; k < npar; k++) {
+            pairVars[pn[k] + "1"] = "P1[" + num(k) + "]";
+            pairVars[pn[k] + "2"] = "P2[" + num(k) + "]";
+            atomVars[pn[k]] = "P[" + num(k) + "]";
+        }
+        for (int k = 0; k < nval; k++) {
+            pairVars[vn[k] + "1"] = "V1[" + num(k) + "]";
+            pairVars[vn[k] + "2"] = "V2[" + num(k) + "]";
+            atomVars[vn[k]] = "V[" + num(k) + "]";
+        }
         for (int k = 0; k < ng; k++) { pairVars[gn[k]] = "gl[" + num(k) + "]"; atomVars[gn[k]] = "gl[" + num(k) + "]"; }
         auto& EU = cu.getExpressionUtilities();
-        auto code = [&](std::map<std::string, Lepton::ParsedExpression>& ex, std::map<std::string, std::string>& vars, const std::string& prefix) { return EU.createExpressions(ex, vars, tfs, fnames, prefix, "float"); };
+        auto code = [&](std::map<std::string, Lepton::ParsedExpression>& ex, std::map<std::string, std::string>& vars,
+                        const std::string& prefix) {
+            return EU.createExpressions(ex, vars, tfs, fnames, prefix, "float");
+        };
         // P1: the pair value and its derivative by r (P5)
         const Lepton::ParsedExpression v0 = parse(vex[0]);
         std::string pairValue, pairValueDr;
         { std::map<std::string, Lepton::ParsedExpression> e; e["val = "] = v0; pairValue = code(e, pairVars, "pv"); }
-        { std::map<std::string, Lepton::ParsedExpression> e; e["dval = "] = v0.differentiate("r").optimize(); pairValueDr = code(e, pairVars, "pd"); }
-        // P2: the atoms' values in order, their own energy terms and those terms' derivatives by each value (into dEdV);
-        // P4: each value's derivative by the ones before it, for the chain
+        {
+            std::map<std::string, Lepton::ParsedExpression> e;
+            e["dval = "] = v0.differentiate("r").optimize();
+            pairValueDr = code(e, pairVars, "pd");
+        }
+        // P2: the atoms' values in order, their own energy terms and those terms' derivatives by each value (into
+        // dEdV); P4: each value's derivative by the ones before it, for the chain
         std::string atomValues, atomEnergy, chain;
         for (int k = 1; k < nval; k++) {
-            const Lepton::ParsedExpression vk = parse(vex[k]); if (usesPosition(vk)) { fallback(sys, f, "an atom's position in a computed value"); return; }
-            std::map<std::string, Lepton::ParsedExpression> e; e["V[" + num(k) + "] = "] = vk; atomValues += "    {\n" + code(e, atomVars, "av" + num(k)) + "    }\n";
+            const Lepton::ParsedExpression vk = parse(vex[k]);
+            if (usesPosition(vk)) {
+                fallback(sys, f, "an atom's position in a computed value");
+                return;
+            }
+            std::map<std::string, Lepton::ParsedExpression> e;
+            e["V[" + num(k) + "] = "] = vk;
+            atomValues += "    {\n" + code(e, atomVars, "av" + num(k)) + "    }\n";
             std::map<std::string, Lepton::ParsedExpression> d;
             for (int j = 0; j < k; j++) d["dvdv[" + num(j) + "] = "] = vk.differentiate(vn[j]).optimize();
-            chain = "    {\n        float dvdv[" + num(k) + "];\n" + code(d, atomVars, "cv" + num(k)) + "        for (int j = 0; j < " + num(k) + "; j++) D[j] += D[" + num(k) + "]*dvdv[j];\n    }\n" + chain;   // (latest first)
+            chain = "    {\n        float dvdv[" + num(k) + "];\n" + code(d, atomVars, "cv" + num(k)) +
+                "        for (int j = 0; j < " + num(k) + "; j++) D[j] += D[" + num(k) + "]*dvdv[j];\n    }\n" +
+                chain;   // (latest first)
         }
         std::vector<std::string> pairTerms;
         std::string pairEnergy;
         for (int k = 0, a = 0, p = 0; k < f.getNumEnergyTerms(); k++) {
             std::string ex; CustomGBForce::ComputationType t; f.getEnergyTermParameters(k, ex, t);
-            const Lepton::ParsedExpression e = parse(ex); if (usesPosition(e)) { fallback(sys, f, "an atom's position in an energy term"); return; }
+            const Lepton::ParsedExpression e = parse(ex);
+            if (usesPosition(e)) {
+                fallback(sys, f, "an atom's position in an energy term");
+                return;
+            }
             std::map<std::string, Lepton::ParsedExpression> m;
             if (t == CustomGBForce::SingleParticle) {
-                m["eT = "] = e; for (int j = 0; j < nval; j++) m["dT[" + num(j) + "] = "] = e.differentiate(vn[j]).optimize();
-                atomEnergy += "    {\n        float eT, dT[" + num(nval) + "];\n" + code(m, atomVars, "ae" + num(a++)) + "        en += eT; for (int j = 0; j < NVAL; j++) D[j] += dT[j];\n    }\n";
+                m["eT = "] = e;
+                for (int j = 0; j < nval; j++) m["dT[" + num(j) + "] = "] = e.differentiate(vn[j]).optimize();
+                atomEnergy += "    {\n        float eT, dT[" + num(nval) + "];\n" + code(m, atomVars, "ae" + num(a++)) +
+                    "        en += eT; for (int j = 0; j < NVAL; j++) D[j] += dT[j];\n    }\n";
             } else {
                 m["eT = "] = e; m["dTr = "] = e.differentiate("r").optimize();
-                for (int j = 0; j < nval; j++) { m["d1[" + num(j) + "] = "] = e.differentiate(vn[j] + "1").optimize(); m["d2[" + num(j) + "] = "] = e.differentiate(vn[j] + "2").optimize(); }
-                pairEnergy += "        {\n            float eT, dTr, d1[NVAL], d2[NVAL];\n" + code(m, pairVars, "pe" + num(p++)) +
-                              "            eSum += eT; dEdr += dTr; for (int j = 0; j < NVAL; j++) { Di[j] += d1[j]; Dj[j] += d2[j]; }\n        }\n";
+                for (int j = 0; j < nval; j++) {
+                    m["d1[" + num(j) + "] = "] = e.differentiate(vn[j] + "1").optimize();
+                    m["d2[" + num(j) + "] = "] = e.differentiate(vn[j] + "2").optimize();
+                }
+                pairEnergy += "        {\n            float eT, dTr, d1[NVAL], d2[NVAL];\n" +
+                    code(m, pairVars, "pe" + num(p++)) +
+                    "            eSum += eT; dEdr += dTr; for (int j = 0; j < NVAL; j++) { Di[j] += d1[j]; Dj[j] += d2[j]; }\n        }\n";
             }
         }
-        char defs[512]; snprintf(defs, sizeof defs, "#define NPAR %d\n#define NVAL %d\n#define NG %d\n#define CUTOFF %d\n#define RC2 ((float) %.9g)\n", std::max(npar, 1), nval, std::max(ng, 1), cutoff ? 1 : 0, rc * rc);
-        const std::string src = std::string(defs) + tdefs + kernelSource(pairValue, pairValueDr, atomValues, atomEnergy, chain, pairEnergy);
+        char defs[512];
+        snprintf(defs, sizeof defs,
+            "#define NPAR %d\n#define NVAL %d\n#define NG %d\n#define CUTOFF %d\n#define RC2 ((float) %.9g)\n",
+            std::max(npar, 1), nval, std::max(ng, 1), cutoff ? 1 : 0, rc * rc);
+        const std::string src =
+            std::string(defs) + tdefs + kernelSource(pairValue, pairValueDr, atomValues, atomEnergy, chain, pairEnergy);
         CUmodule m = cu.createModule(src);
-        kValue = cu.getKernel(m, "gbPairValue"); kAtom = cu.getKernel(m, "gbAtom"); kPairE = cu.getKernel(m, "gbPairEnergy"); kChain = cu.getKernel(m, "gbChain"); kPairF = cu.getKernel(m, "gbPairForce");
-        prm = (float*)up(nullptr, (size_t)n * std::max(npar, 1) * 4); val = (float*)up(nullptr, (size_t)n * nval * 4); dEdV = (float*)up(nullptr, (size_t)n * nval * 4);
+        kValue = cu.getKernel(m, "gbPairValue");
+        kAtom = cu.getKernel(m, "gbAtom");
+        kPairE = cu.getKernel(m, "gbPairEnergy");
+        kChain = cu.getKernel(m, "gbChain");
+        kPairF = cu.getKernel(m, "gbPairForce");
+        prm = (float*)up(nullptr, (size_t)n * std::max(npar, 1) * 4);
+        val = (float*)up(nullptr, (size_t)n * nval * 4);
+        dEdV = (float*)up(nullptr, (size_t)n * nval * 4);
         gl = (float*)up(nullptr, std::max(ng, 1) * 4); energy = (double*)up(nullptr, 8);
         copyParameters(f);
         for (int k = 0; k < ng; k++) gname.push_back(gn[k]);
         hgl.assign(std::max(ng, 1), std::nanf(""));
         ommSharedOf(cu).deviceForces.insert(&f); registered = &f;
-        fprintf(stderr, "openmm-opt: the System's CustomGBForce in openmm-opt's own kernels (%d atoms, %d values, %s)\n", n, nval, cutoff ? "a cutoff without images" : "every pair");   // (once a context)
+        fprintf(stderr,
+            "openmm-opt: the System's CustomGBForce in openmm-opt's own kernels (%d atoms, %d values, %s)\n", n, nval,
+            cutoff ? "a cutoff without images" : "every pair");   // (once a context)
     }
     double execute(ContextImpl& context, bool includeForces, bool includeEnergy) override {
         if (inner) return inner->execute(context, includeForces, includeEnergy);
@@ -131,19 +196,31 @@ public:
         const CUstream st = cu.getCurrentStream();
         // (the globals uploaded when they change - outside a graph's capture: a change inside one is refused below)
         // (the mirror takes them only once they are uploaded: a refused change is seen again at the next call)
-        std::vector<float> now(hgl); bool changed = false; for (int k = 0; k < ng; k++) { const float v = (float)context.getParameter(gname[k]); if (!(v == now[k])) { now[k] = v; changed = true; } }
+        std::vector<float> now(hgl);
+        bool changed = false;
+        for (int k = 0; k < ng; k++) {
+            const float v = (float)context.getParameter(gname[k]);
+            if (!(v == now[k])) {
+                now[k] = v;
+                changed = true;
+            }
+        }
         if (changed) {
             cudaStreamCaptureStatus cs; CK(cudaStreamIsCapturing((cudaStream_t)st, &cs));
-            if (cs != cudaStreamCaptureStatusNone) throw OpenMMException("openmm-opt: a global parameter changed inside a captured graph");
+            if (cs != cudaStreamCaptureStatusNone)
+                throw OpenMMException("openmm-opt: a global parameter changed inside a captured graph");
             hgl = now;
-            CK(cudaMemcpyAsync(gl, hgl.data(), ng * 4, cudaMemcpyHostToDevice, (cudaStream_t)st)); CK(cudaStreamSynchronize((cudaStream_t)st));
+            CK(cudaMemcpyAsync(gl, hgl.data(), ng * 4, cudaMemcpyHostToDevice, (cudaStream_t)st));
+            CK(cudaStreamSynchronize((cudaStream_t)st));
         }
         CK(cudaMemsetAsync(val, 0, (size_t)n * nval * 4, (cudaStream_t)st));
         if (includeEnergy) CK(cudaMemsetAsync(energy, 0, 8, (cudaStream_t)st));
         const int T = (n + 31) / 32; long long pairsT = (long long)T * (T + 1) / 2;
         const int pairBlocks = (int)((pairsT * 32 + 127) / 128), atomBlocks = (n + 127) / 128;
-        const float4* posq = (const float4*)cu.getPosq().getDevicePointer(); const int* atomIndex = (const int*)cu.getAtomIndexArray().getDevicePointer();
-        unsigned long long* force = (unsigned long long*)cu.getLongForceBuffer().getDevicePointer(); int pad = cu.getPaddedNumAtoms();
+        const float4* posq = (const float4*)cu.getPosq().getDevicePointer();
+        const int* atomIndex = (const int*)cu.getAtomIndexArray().getDevicePointer();
+        unsigned long long* force = (unsigned long long*)cu.getLongForceBuffer().getDevicePointer();
+        int pad = cu.getPaddedNumAtoms();
         double* en = includeEnergy ? energy : nullptr; int nn = n; int tt = T; long long pp = pairsT;
         void* a1[] = {&nn, &tt, &pp, &posq, &atomIndex, &prm, &val, &tabs, &gl};
         launch(kValue, pairBlocks, a1, st);
@@ -156,18 +233,25 @@ public:
         void* a5[] = {&nn, &tt, &pp, &posq, &atomIndex, &prm, &val, &dEdV, &tabs, &gl, &force, &pad};
         launch(kPairF, pairBlocks, a5, st);
         if (!includeEnergy) return 0;
-        double e = 0; CK(cudaMemcpyAsync(&e, energy, 8, cudaMemcpyDeviceToHost, (cudaStream_t)st)); CK(cudaStreamSynchronize((cudaStream_t)st));
+        double e = 0;
+        CK(cudaMemcpyAsync(&e, energy, 8, cudaMemcpyDeviceToHost, (cudaStream_t)st));
+        CK(cudaStreamSynchronize((cudaStream_t)st));
         return e;
     }
     void copyParametersToContext(ContextImpl& context, const CustomGBForce& f) override {
         if (inner) { inner->copyParametersToContext(context, f); return; }
-        if (f.getNumParticles() != n) throw OpenMMException("openmm-opt: updateParametersInContext: the number of particles changed");
+        if (f.getNumParticles() != n)
+            throw OpenMMException("openmm-opt: updateParametersInContext: the number of particles changed");
         ContextSelector selector(cu); copyParameters(f);
         // (the tabulated functions' new values, as OpenMM's kernel takes them: the same functions, the same sizes)
-        if (f.getNumTabulatedFunctions() != (int)tabPtr.size()) throw OpenMMException("openmm-opt: updateParametersInContext: the number of tabulated functions changed");
+        if (f.getNumTabulatedFunctions() != (int)tabPtr.size())
+            throw OpenMMException("openmm-opt: updateParametersInContext: the number of tabulated functions changed");
         for (int q = 0; q < f.getNumTabulatedFunctions(); q++) {
-            int width; const std::vector<float> cf = cu.getExpressionUtilities().computeFunctionCoefficients(f.getTabulatedFunction(q), width);
-            if (cf.size() != tabLen[q]) throw OpenMMException("openmm-opt: updateParametersInContext: a tabulated function changed its size");
+            int width;
+            const std::vector<float> cf =
+                cu.getExpressionUtilities().computeFunctionCoefficients(f.getTabulatedFunction(q), width);
+            if (cf.size() != tabLen[q])
+                throw OpenMMException("openmm-opt: updateParametersInContext: a tabulated function changed its size");
             CK(cudaMemcpy(tabPtr[q], cf.data(), cf.size() * 4, cudaMemcpyHostToDevice));
         }
     }
@@ -176,15 +260,26 @@ private:
     std::unique_ptr<CalcCustomGBForceKernel> inner;   // (OpenMM's own, for a shape this one does not take)
     int n = 0, npar = 0, nval = 0, ng = 0; bool cutoff = false; double rc = 0;
     CUfunction kValue = nullptr, kAtom = nullptr, kPairE = nullptr, kChain = nullptr, kPairF = nullptr;
-    float *prm = nullptr, *val = nullptr, *dEdV = nullptr, *gl = nullptr; double* energy = nullptr; void** tabs = nullptr;
-    std::vector<std::string> gname; std::vector<float> hgl; std::vector<void*> bufs, tabPtr; std::vector<size_t> tabLen; std::vector<Lepton::CustomFunction*> placeholders;
+    float *prm = nullptr, *val = nullptr, *dEdV = nullptr, *gl = nullptr;
+    double* energy = nullptr;
+    void** tabs = nullptr;
+    std::vector<std::string> gname;
+    std::vector<float> hgl;
+    std::vector<void*> bufs, tabPtr;
+    std::vector<size_t> tabLen;
+    std::vector<Lepton::CustomFunction*> placeholders;
     void* up(const void* h, size_t bytes) {
-        void* d = nullptr; CK(cudaMalloc(&d, std::max(bytes, (size_t)16))); if (h) CK(cudaMemcpy(d, h, bytes, cudaMemcpyHostToDevice)); bufs.push_back(d); return d;
+        void* d = nullptr;
+        CK(cudaMalloc(&d, std::max(bytes, (size_t)16)));
+        if (h) CK(cudaMemcpy(d, h, bytes, cudaMemcpyHostToDevice));
+        bufs.push_back(d);
+        return d;
     }
     void fallback(const System& sys, const CustomGBForce& f, const char* why) {
         fprintf(stderr, "openmm-opt: the System's CustomGBForce is OpenMM's own kernel's (%s)\n", why);
         for (void* p : bufs) cudaFree(p); bufs.clear(); tabs = nullptr;
-        inner.reset(dynamic_cast<CalcCustomGBForceKernel*>(CudaKernelFactory().createKernelImpl(getName(), getPlatform(), context)));
+        inner.reset(dynamic_cast<CalcCustomGBForceKernel*>(
+            CudaKernelFactory().createKernelImpl(getName(), getPlatform(), context)));
         if (!inner) throw OpenMMException("openmm-opt: OpenMM's CUDA platform made no CustomGBForce kernel");
         inner->initialize(sys, f);
     }
@@ -194,18 +289,27 @@ private:
     }
     void copyParameters(const CustomGBForce& f) {   // (in single precision, as OpenMM's kernel holds them)
         std::vector<float> h((size_t)n * std::max(npar, 1), 0.f); std::vector<double> pv;
-        for (int a = 0; a < n; a++) { f.getParticleParameters(a, pv); for (int k = 0; k < npar; k++) h[(size_t)a * npar + k] = (float)pv[k]; }
+        for (int a = 0; a < n; a++) {
+            f.getParticleParameters(a, pv);
+            for (int k = 0; k < npar; k++) h[(size_t)a * npar + k] = (float)pv[k];
+        }
         CK(cudaMemcpy(prm, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
     }
     void launch(CUfunction k, int blocks, void** args, CUstream st) {
         const CUresult r = cuLaunchKernel(k, blocks, 1, 1, 128, 1, 1, 0, st, args, nullptr);
-        if (r != CUDA_SUCCESS) { const char* nm = nullptr; cuGetErrorName(r, &nm); throw OpenMMException(std::string("openmm-opt: a kernel could not be launched: ") + (nm ? nm : "?")); }
+        if (r != CUDA_SUCCESS) {
+            const char* nm = nullptr;
+            cuGetErrorName(r, &nm);
+            throw OpenMMException(std::string("openmm-opt: a kernel could not be launched: ") + (nm ? nm : "?"));
+        }
     }
-    // the kernels: a pair pass is a warp a pair of tiles (I <= J; on the diagonal each pair once, i < j), lane l holding
-    // atom J*32+l and the tile I's atoms passing around the warp - each lane's I atom, its parameters and values and its
-    // sums, handed on a lane at each of 32 turns, so every lane meets every I atom once and the sums come home
-    static std::string kernelSource(const std::string& pairValue, const std::string& pairValueDr, const std::string& atomValues,
-                                    const std::string& atomEnergy, const std::string& chain, const std::string& pairEnergy) {
+    // the kernels: a pair pass is a warp a pair of tiles (I <= J; on the diagonal each pair once, i < j), lane l
+    // holding atom J*32+l and the tile I's atoms passing around the warp - each lane's I atom, its parameters and
+    // values and its sums, handed on a lane at each of 32 turns, so every lane meets every I atom once and the sums
+    // come home
+    static std::string kernelSource(const std::string& pairValue, const std::string& pairValueDr,
+        const std::string& atomValues, const std::string& atomEnergy, const std::string& chain,
+        const std::string& pairEnergy) {
         return std::string(R"GB(
 __device__ __forceinline__ void tileOf(long long w, int& I, int& J) {   // (the w-th pair of tiles, I <= J, J by J)
     int j = (int) ((sqrt(8.0*(double) w+1.0)-1.0)*0.5); while ((long long) (j+1)*(j+2)/2 <= w) j++; while ((long long) j*(j+1)/2 > w) j--;
@@ -243,10 +347,12 @@ extern "C" __global__ void gbPairValue(int n, int T, long long pairsT, const flo
             if (!CUTOFF || r2 < RC2) {
                 const float r = sqrtf(r2);
                 // the I atom's share: its value with it as atom 1
-                { float val; )GB") + swap12(pairValue) + R"GB(
+                { float val; )GB") +
+            swap12(pairValue) + R"GB(
                   accI += val; }
                 // the lane's: atom 1 the lane's own
-                { float val; )GB" + pairValueJ(pairValue) + R"GB(
+                { float val; )GB" +
+            pairValueJ(pairValue) + R"GB(
                   accJ += val; }
             }
         }
@@ -263,7 +369,8 @@ extern "C" __global__ void gbAtom(int n, const int* __restrict__ atomIndex, cons
         float P[NPAR], V[NVAL], D[NVAL];
         for (int q = 0; q < NPAR; q++) P[q] = prm[(size_t) atomIndex[k]*NPAR+q];
         V[0] = val[(size_t) k*NVAL]; for (int q = 0; q < NVAL; q++) D[q] = 0.f;
-)GB" + atomValues + atomEnergy + R"GB(
+)GB" + atomValues +
+            atomEnergy + R"GB(
         for (int q = 1; q < NVAL; q++) val[(size_t) k*NVAL+q] = V[q];
         for (int q = 0; q < NVAL; q++) dEdV[(size_t) k*NVAL+q] = D[q];
     }
@@ -283,7 +390,8 @@ extern "C" __global__ void gbPairEnergy(int n, int T, long long pairsT, const fl
             const float dx = pi.x-pj.x, dy = pi.y-pj.y, dz = pi.z-pj.z, r2 = dx*dx+dy*dy+dz*dz;
             if (!CUTOFF || r2 < RC2) {
                 const float r = sqrtf(r2); float eSum = 0.f, dEdr = 0.f;
-)GB" + pairEnergy + R"GB(
+)GB" + pairEnergy +
+            R"GB(
                 e += eSum;
                 const float fr = r > 0.f ? -dEdr/r : 0.f;   // (the force on i along (i - j))
                 fix += fr*dx; fiy += fr*dy; fiz += fr*dz; fjx -= fr*dx; fjy -= fr*dy; fjz -= fr*dz;
@@ -302,7 +410,8 @@ extern "C" __global__ void gbChain(int n, const int* __restrict__ atomIndex, con
     float P[NPAR], V[NVAL], D[NVAL];
     for (int q = 0; q < NPAR; q++) P[q] = prm[(size_t) atomIndex[k]*NPAR+q];
     for (int q = 0; q < NVAL; q++) { V[q] = val[(size_t) k*NVAL+q]; D[q] = dEdV[(size_t) k*NVAL+q]; }
-)GB" + chain + R"GB(
+)GB" + chain +
+            R"GB(
     dEdV[(size_t) k*NVAL] = D[0];
 }
 extern "C" __global__ void gbPairForce(int n, int T, long long pairsT, const float4* __restrict__ posq, const int* __restrict__ atomIndex, const float* __restrict__ prm,
@@ -318,9 +427,11 @@ extern "C" __global__ void gbPairForce(int n, int T, long long pairsT, const flo
             const float dx = pi.x-pj.x, dy = pi.y-pj.y, dz = pi.z-pj.z, r2 = dx*dx+dy*dy+dz*dz;
             if ((!CUTOFF || r2 < RC2) && r2 > 0.f) {
                 const float r = sqrtf(r2); float g = 0.f;
-                { float dval; )GB" + swap12(pairValueDr) + R"GB(
+                { float dval; )GB" +
+            swap12(pairValueDr) + R"GB(
                   g += Gi*dval; }
-                { float dval; )GB" + pairValueJ(pairValueDr) + R"GB(
+                { float dval; )GB" +
+            pairValueJ(pairValueDr) + R"GB(
                   g += Gj*dval; }
                 const float fr = -g/r;
                 fix += fr*dx; fiy += fr*dy; fiz += fr*dz; fjx -= fr*dx; fjy -= fr*dy; fjz -= fr*dz;
@@ -333,32 +444,40 @@ extern "C" __global__ void gbPairForce(int n, int T, long long pairsT, const flo
 }
 )GB";
     }
-    // the pair value's code reads P1 as atom 1 and P2 as atom 2: for the I atom's share as is (P1 the I atom's), for the
-    // lane's share with the two swapped
+    // the pair value's code reads P1 as atom 1 and P2 as atom 2: for the I atom's share as is (P1 the I atom's), for
+    // the lane's share with the two swapped
     static std::string swap12(const std::string& c) { return c; }
     static std::string pairValueJ(const std::string& c) {
         std::string s = c; const std::string a = "P1[", b = "P2[", t = "P\x01[";
-        auto rep = [&](const std::string& from, const std::string& to) { for (size_t p = s.find(from); p != std::string::npos; p = s.find(from, p + to.size())) s.replace(p, from.size(), to); };
+        auto rep = [&](const std::string& from, const std::string& to) {
+            for (size_t p = s.find(from); p != std::string::npos; p = s.find(from, p + to.size()))
+                s.replace(p, from.size(), to);
+        };
         rep(a, t); rep(b, a); rep(t, b); return s;
     }
 };
 
-KernelImpl* createCustomGB(std::string name, const Platform& platform, CudaContext& cu, ContextImpl& context) { return new OmmCalcCustomGBKernel(name, platform, cu, context); }
+KernelImpl* createCustomGB(std::string name, const Platform& platform, CudaContext& cu, ContextImpl& context) {
+    return new OmmCalcCustomGBKernel(name, platform, cu, context);
+}
 
 // OmmCalcGBSAOBCKernel: OpenMM's GBSAOBCForce (OBC2 with the ACE surface term) as the CustomGBForce OpenMM's own
-// documentation gives for it (CustomGBForce.h: the Born integral with its engulfed-sphere correction C, the offset 0.009 nm,
-// alpha 1, beta 0.8, gamma 4.85), its dielectrics and surface energy as constants - so omm's kernels above take it. A
-// periodic cutoff or double precision: OpenMM's own GBSAOBC kernel.
+// documentation gives for it (CustomGBForce.h: the Born integral with its engulfed-sphere correction C, the offset
+// 0.009 nm, alpha 1, beta 0.8, gamma 4.85), its dielectrics and surface energy as constants - so omm's kernels above
+// take it. A periodic cutoff or double precision: OpenMM's own GBSAOBC kernel.
 class OmmCalcGBSAOBCKernel : public CalcGBSAOBCForceKernel {
 public:
     OmmCalcGBSAOBCKernel(std::string name, const Platform& platform, CudaContext& cu, ContextImpl& context)
         : CalcGBSAOBCForceKernel(name, platform), cu(cu), context(context) {}
     ~OmmCalcGBSAOBCKernel() { if (registered) ommSharedOf(cu).deviceForces.erase(registered); }
     void initialize(const System& sys, const GBSAOBCForce& f) override {
-        const char* why = f.getNonbondedMethod() == GBSAOBCForce::CutoffPeriodic ? "a periodic cutoff" : cu.getUseDoublePrecision() ? "double precision" : nullptr;
+        const char* why = f.getNonbondedMethod() == GBSAOBCForce::CutoffPeriodic ? "a periodic cutoff"
+            : cu.getUseDoublePrecision()                                         ? "double precision"
+                                                                                 : nullptr;
         if (why) {
             fprintf(stderr, "openmm-opt: the System's GBSAOBCForce is OpenMM's own kernel's (%s)\n", why);
-            own.reset(dynamic_cast<CalcGBSAOBCForceKernel*>(CudaKernelFactory().createKernelImpl(getName(), getPlatform(), context)));
+            own.reset(dynamic_cast<CalcGBSAOBCForceKernel*>(
+                CudaKernelFactory().createKernelImpl(getName(), getPlatform(), context)));
             if (!own) throw OpenMMException("openmm-opt: OpenMM's CUDA platform made no GBSAOBCForce kernel");
             own->initialize(sys, f); return;
         }
@@ -367,36 +486,55 @@ public:
         gb->initialize(sys, *custom);
         ommSharedOf(cu).deviceForces.insert(&f); registered = &f;   // (the System's force: omm's integrator asks by it)
     }
-    double execute(ContextImpl& c, bool includeForces, bool includeEnergy) override { return own ? own->execute(c, includeForces, includeEnergy) : gb->execute(c, includeForces, includeEnergy); }
+    double execute(ContextImpl& c, bool includeForces, bool includeEnergy) override {
+        return own ? own->execute(c, includeForces, includeEnergy) : gb->execute(c, includeForces, includeEnergy);
+    }
     void copyParametersToContext(ContextImpl& c, const GBSAOBCForce& f) override {
         if (own) { own->copyParametersToContext(c, f); return; }
-        // (the force the kernel was made from kept: omm's integrator knows it by its address - a new one in its place left that dangling)
+        // (the force the kernel was made from kept: omm's integrator knows it by its address - a new one in its place
+        // left that dangling)
         const auto now = asCustom(f); gb->copyParametersToContext(c, *now);
     }
 private:
     CudaContext& cu; ContextImpl& context; const void* registered = nullptr;
-    std::unique_ptr<CalcGBSAOBCForceKernel> own; std::unique_ptr<OmmCalcCustomGBKernel> gb; std::unique_ptr<CustomGBForce> custom;
+    std::unique_ptr<CalcGBSAOBCForceKernel> own;
+    std::unique_ptr<OmmCalcCustomGBKernel> gb;
+    std::unique_ptr<CustomGBForce> custom;
     static std::unique_ptr<CustomGBForce> asCustom(const GBSAOBCForce& f) {
         auto c = std::make_unique<CustomGBForce>();
         char b[512]; const double pre = 138.935456 * (1 / f.getSoluteDielectric() - 1 / f.getSolventDielectric());
         c->addPerParticleParameter("q"); c->addPerParticleParameter("radius"); c->addPerParticleParameter("scale");
-        c->addComputedValue("I", "step(r+sr2-or1)*0.5*(1/L-1/U+0.25*(1/U^2-1/L^2)*(r-sr2*sr2/r)+0.5*log(L/U)/r+C);"
-                                 "U=r+sr2; C=2*(1/or1-1/L)*step(sr2-r-or1); L=max(or1, D); D=abs(r-sr2); sr2 = scale2*or2;"
-                                 "or1 = radius1-0.009; or2 = radius2-0.009", CustomGBForce::ParticlePairNoExclusions);
-        c->addComputedValue("B", "1/(1/or-tanh(1*psi-0.8*psi^2+4.85*psi^3)/radius); psi=I*or; or=radius-0.009", CustomGBForce::SingleParticle);
-        snprintf(b, sizeof b, "%.17g*(radius+0.14)^2*(radius/B)^6-0.5*%.17g*q^2/B", 4 * M_PI * f.getSurfaceAreaEnergy(), pre);
+        c->addComputedValue("I",
+            "step(r+sr2-or1)*0.5*(1/L-1/U+0.25*(1/U^2-1/L^2)*(r-sr2*sr2/r)+0.5*log(L/U)/r+C);"
+            "U=r+sr2; C=2*(1/or1-1/L)*step(sr2-r-or1); L=max(or1, D); D=abs(r-sr2); sr2 = scale2*or2;"
+            "or1 = radius1-0.009; or2 = radius2-0.009",
+            CustomGBForce::ParticlePairNoExclusions);
+        c->addComputedValue("B", "1/(1/or-tanh(1*psi-0.8*psi^2+4.85*psi^3)/radius); psi=I*or; or=radius-0.009",
+            CustomGBForce::SingleParticle);
+        snprintf(b, sizeof b, "%.17g*(radius+0.14)^2*(radius/B)^6-0.5*%.17g*q^2/B", 4 * M_PI * f.getSurfaceAreaEnergy(),
+            pre);
         c->addEnergyTerm(b, CustomGBForce::SingleParticle);
         // (with a cutoff OpenMM's kernel shifts each pair's term to zero there - -pre q1 q2 (1/f - 1/rc), the self term
         // unshifted: measured, 8349.04 kJ/mol on DHFR's protein at 2 nm, pre/rc times the sum of q1 q2 inside it)
-        if (f.getNonbondedMethod() == GBSAOBCForce::NoCutoff) snprintf(b, sizeof b, "-%.17g*q1*q2/f; f=sqrt(r^2+B1*B2*exp(-r^2/(4*B1*B2)))", pre);
-        else snprintf(b, sizeof b, "-%.17g*q1*q2*(1/f-%.17g); f=sqrt(r^2+B1*B2*exp(-r^2/(4*B1*B2)))", pre, 1 / f.getCutoffDistance());
+        if (f.getNonbondedMethod() == GBSAOBCForce::NoCutoff)
+            snprintf(b, sizeof b, "-%.17g*q1*q2/f; f=sqrt(r^2+B1*B2*exp(-r^2/(4*B1*B2)))", pre);
+        else
+            snprintf(b, sizeof b, "-%.17g*q1*q2*(1/f-%.17g); f=sqrt(r^2+B1*B2*exp(-r^2/(4*B1*B2)))", pre,
+                1 / f.getCutoffDistance());
         c->addEnergyTerm(b, CustomGBForce::ParticlePairNoExclusions);
-        c->setNonbondedMethod(f.getNonbondedMethod() == GBSAOBCForce::NoCutoff ? CustomGBForce::NoCutoff : CustomGBForce::CutoffNonPeriodic);
+        c->setNonbondedMethod(f.getNonbondedMethod() == GBSAOBCForce::NoCutoff ? CustomGBForce::NoCutoff
+                                                                               : CustomGBForce::CutoffNonPeriodic);
         c->setCutoffDistance(f.getCutoffDistance());
-        for (int a = 0; a < f.getNumParticles(); a++) { double q, r, sc; f.getParticleParameters(a, q, r, sc); c->addParticle({q, r, sc}); }
+        for (int a = 0; a < f.getNumParticles(); a++) {
+            double q, r, sc;
+            f.getParticleParameters(a, q, r, sc);
+            c->addParticle({q, r, sc});
+        }
         return c;
     }
 };
-KernelImpl* createGBSAOBC(std::string name, const Platform& platform, CudaContext& cu, ContextImpl& context) { return new OmmCalcGBSAOBCKernel(name, platform, cu, context); }
+KernelImpl* createGBSAOBC(std::string name, const Platform& platform, CudaContext& cu, ContextImpl& context) {
+    return new OmmCalcGBSAOBCKernel(name, platform, cu, context);
+}
 
 }  // namespace OmmPlugin

@@ -1,5 +1,6 @@
 // ESP's long-range half on the GPU: spread the charges onto an n^3 mesh with a prolate window, FFT, multiply by the
-// influence function, inverse FFT, and interpolate each atom's force with the window's derivative (omm/ref/esp.py).
+// influence function, inverse FFT, and interpolate each atom's force with the window's derivative (omm's reference,
+// colabfold-cuda's omm/ref/esp.py).
 //
 // The window is phi(x) = prod_k psi_0^{c1}(2 x_k / (P h)), P points a dimension: atom at x touches the P mesh points
 // m with |x - m h| < P h / 2, the first m = floor(x/h - P/2) + 1. psi is a polynomial in u (Horner, as Pg is).
@@ -12,13 +13,14 @@
 
 namespace omm {
 
-constexpr int NWIN = 9;           // the window's polynomial terms (degree 8 in u: the fp32 floor - 9.2e-6 against numpy on DHFR, 8.1e-6 at degree 11)
+// the window's polynomial terms (degree 8 in u: the fp32 floor - 9.2e-6 against numpy on DHFR, 8.1e-6 at degree 11)
+constexpr int NWIN = 9;
 
 struct MeshConsts {
     int n[3], P;                  // mesh points along each axis; window points a dimension
     float h[3], inv_h[3], two_over_Ph[3];   // spacing along each axis; 2/(P h) - in mesh units (t: below), 1, 1 and 2/P
-    float tm[6];                  // a position's mesh coordinates t (the fractional ones times the point counts: t_x =
-                                  // x tm0 + y tm1 + z tm3, t_y = y tm2 + z tm4, t_z = z tm5) - a rectangular box's, x n / L
+    float tm[6];   // a position's mesh coordinates t (the fractional ones times the point counts: t_x =
+                   // x tm0 + y tm1 + z tm3, t_y = y tm2 + z tm4, t_z = z tm5) - a rectangular box's, x n / L
     float win[NWIN], dwin[NWIN];  // psi_0^{c1}(s) and dpsi/du as polynomials in u = s^2
 };
 __constant__ MeshConsts MC;
@@ -63,7 +65,8 @@ __global__ void spreadD(int nslots, const double4* spos, const int* slotAtom, do
     }
 }
 template <int P>
-__global__ void interpolateD(int nslots, const double4* spos, const int* slotAtom, const double* cgrid, double4* force, const float* wt) {
+__global__ void interpolateD(
+    int nslots, const double4* spos, const int* slotAtom, const double* cgrid, double4* force, const float* wt) {
     const int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= nslots || slotAtom[s] < 0) return;
     const double4 p = spos[s]; const double q = wt ? (double)wt[s] : p.w; if (q == 0.0) return;
     double tx, ty, tz; meshTD(p.x, p.y, p.z, tx, ty, tz);
@@ -77,11 +80,16 @@ __global__ void interpolateD(int nslots, const double4* spos, const int* slotAto
             const double* row = cgrid + ((size_t)ix * ny + wrapIndexD(my + b, 1)) * nz;
             double sx = 0, sz = 0;
 #pragma unroll
-            for (int c = 0; c < P; c++) { const double v = __ldg(row + wrapIndexD(mz + c, 2)); sx += wz[c] * v; sz += dz[c] * v; }
+            for (int c = 0; c < P; c++) {
+                const double v = __ldg(row + wrapIndexD(mz + c, 2));
+                sx += wz[c] * v;
+                sz += dz[c] * v;
+            }
             fx += dx[a] * wy[b] * sx; fy += wx[a] * dy[b] * sx; fz += wx[a] * wy[b] * sz;
         }
     }
-    const double gx = fx * MCD.tm[0], gy = fx * MCD.tm[1] + fy * MCD.tm[2], gz = fx * MCD.tm[3] + fy * MCD.tm[4] + fz * MCD.tm[5];
+    const double gx = fx * MCD.tm[0], gy = fx * MCD.tm[1] + fy * MCD.tm[2],
+                 gz = fx * MCD.tm[3] + fy * MCD.tm[4] + fz * MCD.tm[5];
     atomicAdd(&force[s].x, -q * gx); atomicAdd(&force[s].y, -q * gy); atomicAdd(&force[s].z, -q * gz);
 }
 template <bool ENERGY>
@@ -90,15 +98,24 @@ __global__ void applyInfluenceD(int total, const double* G, cufftDoubleComplex* 
     double e = 0;
     if (i < total) {
         const double g = G[i]; cufftDoubleComplex b = B[i];
-        if (ENERGY) { const int nh = MCD.n[2] / 2 + 1, kz = i % nh; const double mult = (kz == 0 || (MCD.n[2] % 2 == 0 && kz == MCD.n[2] / 2)) ? 1.0 : 2.0; e = 0.5 * mult * g * (b.x * b.x + b.y * b.y); }
+        if (ENERGY) {
+            const int nh = MCD.n[2] / 2 + 1, kz = i % nh;
+            const double mult = (kz == 0 || (MCD.n[2] % 2 == 0 && kz == MCD.n[2] / 2)) ? 1.0 : 2.0;
+            e = 0.5 * mult * g * (b.x * b.x + b.y * b.y);
+        }
         b.x *= g; b.y *= g; B[i] = b;
     }
-    if (ENERGY) { for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o); if ((threadIdx.x & 31) == 0) atomicAdd(energy, e); }
+    if (ENERGY) {
+        for (int o = 16; o; o >>= 1) e += __shfl_xor_sync(0xffffffffu, e, o);
+        if ((threadIdx.x & 31) == 0) atomicAdd(energy, e);
+    }
 }
 
-// a position's mesh coordinates (the window works along the box's own axes: a triclinic box's mesh is the fractional one)
+// a position's mesh coordinates (the window works along the box's own axes: a triclinic box's mesh is the fractional
+// one)
 __device__ __forceinline__ float3 meshT(const float4& p) {
-    return make_float3(p.x * MC.tm[0] + p.y * MC.tm[1] + p.z * MC.tm[3], p.y * MC.tm[2] + p.z * MC.tm[4], p.z * MC.tm[5]);
+    return make_float3(
+        p.x * MC.tm[0] + p.y * MC.tm[1] + p.z * MC.tm[3], p.y * MC.tm[2] + p.z * MC.tm[4], p.z * MC.tm[5]);
 }
 // window weights and their derivatives along axis k for coordinate x (wrapped into [0, L_k)): first mesh index m0
 template <int P>
@@ -116,28 +133,33 @@ __device__ __forceinline__ void windowAxis(float x, int k, int& m0, float* w, fl
     }
 }
 // m within a mesh's width of the box (a window start, a drifted atom's): two compares, no division
-__device__ __forceinline__ int wrapIndex(int m, int k) { int n = MC.n[k]; m += m < 0 ? n : 0; m -= m >= n ? n : 0; return m; }
-
-
-
+__device__ __forceinline__ int wrapIndex(int m, int k) {
+    int n = MC.n[k];
+    m += m < 0 ? n : 0;
+    m -= m >= n ? n : 0;
+    return m;
+}
 
 // Spreading through a shared-memory tile: a block a CG x CG group of columns over the mesh's whole height. Each atom's
 // window is computed once (an earlier design - a block a column and z slab, a dense product in shared memory - computed
-// every atom's z window once a slab, and its slabs met in ~20 global atomic adds a mesh point: 51 us on ApoA1, this 1-column
-// tile ~12 us less of the step); its P^3 products are added into the tile in shared memory, a thread a (atom, x-y
-// line); the tile is added into the mesh once, z contiguous (coalesced). Atoms are staged SPCH at a time. Groups of 2 x 2
-// columns (fewer, bigger tiles) were 2 us slower a step, 3 x 3 slower still.
-constexpr int SPCH = 96;    // (128: 9.2 KB of staging, and three blocks an SM on STMV - four at 96, the spread 324 -> 288 us;
-                            // 64-80 slower, 104-112 the same)
-constexpr float TILE_FIX = 4194304.f;    // the tile in fixed point, 2^-22 (a cell holds up to +-512 e): shared-memory float atomics are a compare-and-swap loop on sm_80
+// every atom's z window once a slab, and its slabs met in ~20 global atomic adds a mesh point: 51 us on ApoA1, this
+// 1-column tile ~12 us less of the step); its P^3 products are added into the tile in shared memory, a thread a (atom,
+// x-y line); the tile is added into the mesh once, z contiguous (coalesced). Atoms are staged SPCH at a time. Groups of
+// 2 x 2 columns (fewer, bigger tiles) were 2 us slower a step, 3 x 3 slower still. (128: 9.2 KB of staging, and three
+// blocks an SM on STMV - four at 96, the spread 324 -> 288 us;
+constexpr int SPCH = 96;
+// 64-80 slower, 104-112 the same)
+// the tile in fixed point, 2^-22 (a cell holds up to +-512 e): shared-memory float atomics are a compare-and-swap loop
+// on sm_80
+constexpr float TILE_FIX = 4194304.f;
 // ONE (a small mesh - fewer tiles than two an SM, where shared memory does not bound the blocks an SM): the first SPCH1
-// atoms' windows found in the pass that finds the tile's corner, and staged there (window starts absolute: the corner is
-// not known yet), so a column of up to SPCH1 atoms is read and its windows computed once, and spread in one round - not
-// read twice and staged SPCH at a time
+// atoms' windows found in the pass that finds the tile's corner, and staged there (window starts absolute: the corner
+// is not known yet), so a column of up to SPCH1 atoms is read and its windows computed once, and spread in one round -
+// not read twice and staged SPCH at a time
 constexpr int SPCH1 = 256;
 // the z-slabs' marks (S > 1): each slot's bit for every slab its atom's z window meets (windowAxis's own start, so
-// exact; an empty slot 0), each step before the tiles - a slab's block reads only its marked slots, not its whole column
-// (each slab reading and staging every atom of its column cost ~37 us a slab on Cellulose and STMV)
+// exact; an empty slot 0), each step before the tiles - a slab's block reads only its marked slots, not its whole
+// column (each slab reading and staging every atom of its column cost ~37 us a slab on Cellulose and STMV)
 template <int P>
 __global__ void slabMarks(int nslots, const float4* spos, const int* slotAtom, int H, unsigned char* mark) {
     const int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= nslots) return;
@@ -149,16 +171,18 @@ __global__ void slabMarks(int nslots, const float4* spos, const int* slotAtom, i
     }
     mark[s] = b;
 }
-constexpr int SLAB_LIST = 1024;   // a slab's marked slots listed in shared memory (past it: its column filtered slot by slot)
+// a slab's marked slots listed in shared memory (past it: its column filtered slot by slot)
+constexpr int SLAB_LIST = 1024;
 template <int P, bool ONE = false>
-__global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int TW, const int* colPadStart, const int* colPadEnd,
-                                                  const float4* spos, const int* slotAtom, float* grid, int* overflow, const float* wt,
-                                                  int S, int H, const unsigned char* mark) {
+__global__ void __launch_bounds__(256)
+    spreadTile(int ncx, int ncy, int cg, int TW, const int* colPadStart, const int* colPadEnd, const float4* spos,
+        const int* slotAtom, float* grid, int* overflow, const float* wt, int S, int H, const unsigned char* mark) {
     // (S, H: the column's height in S slabs of H points, a block a slab - a big box's tiles a slab high, not the mesh's
     // whole height: more blocks an SM. Each atom adds only its points inside the block's slab, so no point is added
     // twice. S = 1: the whole height, as before)
     // (wt: each slot's weight in place of its charge - LJPME's dispersion mesh spreads c = 2 sqrt(eps) sigma^3)
-    extern __shared__ float tile[];                       // TW x TW x zs, [x][y][z]: rows zs = Hs | 1 long (odd: an even
+    // TW x TW x zs, [x][y][z]: rows zs = Hs | 1 long (odd: an even
+    extern __shared__ float tile[];
                                                           // row put an atom's 25 lines in 2 banks at n = 80, 4 at 40)
     constexpr int CH = ONE ? SPCH1 : SPCH;
     __shared__ float sw[CH][3 * P]; __shared__ int sm[CH][3];
@@ -171,16 +195,38 @@ __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int 
     // the group's slots, column by column (at most 4 x 4 columns)
     int cs[16], ce[16], nc = 0, total = 0;
     for (int cx = gx * cg; cx < cx1; cx++)
-        for (int cy = gy * cg; cy < cy1; cy++) { const int c = cx * ncy + cy; cs[nc] = colPadStart[c]; ce[nc] = colPadEnd[c]; total += ce[nc] - cs[nc]; nc++; }
-    auto slotAt = [&](int f) { for (int k = 0; k < nc; k++) { const int m = ce[k] - cs[k]; if (f < m) return cs[k] + f; f -= m; } return -1; };
+        for (int cy = gy * cg; cy < cy1; cy++) {
+            const int c = cx * ncy + cy;
+            cs[nc] = colPadStart[c];
+            ce[nc] = colPadEnd[c];
+            total += ce[nc] - cs[nc];
+            nc++;
+        }
+    auto slotAt = [&](int f) {
+        for (int k = 0; k < nc; k++) {
+            const int m = ce[k] - cs[k];
+            if (f < m) return cs[k] + f;
+            f -= m;
+        }
+        return -1;
+    };
     if (threadIdx.x == 0) { lo[0] = lo[1] = 0x7fffffff; hi[0] = hi[1] = -0x7fffffff; cnt = 0; nl = 0; }
     __syncthreads();
     // (an atom's window, staged at k: weights in x (with its weight, in fixed point), y and z; its starts - x and y
-    // relative to the tile's corner ox, oy, or absolute (ONE's first round: ox = oy = 0, the corner taken off in the loops))
-    auto stage = [&](int k, float w, int mx, int my, int mz, const float* wx, const float* wy, const float* wz, int ox, int oy) {
+    // relative to the tile's corner ox, oy, or absolute (ONE's first round: ox = oy = 0, the corner taken off in the
+    // loops))
+    auto stage = [&](int k, float w, int mx, int my, int mz, const float* wx, const float* wy, const float* wz, int ox,
+                     int oy) {
 #pragma unroll
-        for (int a = 0; a < P; a++) { sw[k][a] = w * wx[a] * TILE_FIX; sw[k][P + a] = wy[a]; sw[k][2 * P + a] = wz[a]; }
-        sm[k][0] = mx - ox; sm[k][1] = my - oy; sm[k][2] = wrapIndex(mz, 2);   // (z drifts past L_z between re-sorts: a start past n would write the next rows)
+        for (int a = 0; a < P; a++) {
+            sw[k][a] = w * wx[a] * TILE_FIX;
+            sw[k][P + a] = wy[a];
+            sw[k][2 * P + a] = wz[a];
+        }
+        // (z drifts past L_z between re-sorts: a start past n would write the next rows)
+        sm[k][0] = mx - ox;
+        sm[k][1] = my - oy;
+        sm[k][2] = wrapIndex(mz, 2);
     };
     // the tile's corner and extent from the atoms' window starts (they drift from their columns between re-sorts)
     int l0 = 0x7fffffff, l1 = 0x7fffffff, h0 = -0x7fffffff, h1 = -0x7fffffff;
@@ -201,7 +247,12 @@ __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int 
         l0 = min(l0, __shfl_xor_sync(0xffffffffu, l0, o)); h0 = max(h0, __shfl_xor_sync(0xffffffffu, h0, o));
         l1 = min(l1, __shfl_xor_sync(0xffffffffu, l1, o)); h1 = max(h1, __shfl_xor_sync(0xffffffffu, h1, o));
     }
-    if ((threadIdx.x & 31) == 0) { atomicMin(&lo[0], l0); atomicMax(&hi[0], h0); atomicMin(&lo[1], l1); atomicMax(&hi[1], h1); }
+    if ((threadIdx.x & 31) == 0) {
+        atomicMin(&lo[0], l0);
+        atomicMax(&hi[0], h0);
+        atomicMin(&lo[1], l1);
+        atomicMax(&hi[1], h1);
+    }
     __syncthreads();
     if (hi[0] < lo[0]) return;                            // no charged atom
     const int zs = Hs | 1, bx = lo[0], by = lo[1], Wx = hi[0] - bx + P, Wy = hi[1] - by + P, cells = Wx * Wy * zs;
@@ -213,8 +264,10 @@ __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int 
     const bool direct = Wx > TW || Wy > TW;
     if (direct) { if (threadIdx.x == 0) atomicMax(overflow, 300000 + max(Wx, Wy)); }
     else for (int i = threadIdx.x; i < cells; i += blockDim.x) reinterpret_cast<int*>(tile)[i] = 0;
-    const int per = blockDim.x / (P * P), lk = threadIdx.x / (P * P), lline = threadIdx.x - lk * (P * P), la = lline / P, lb = lline - la * P;
-    const bool listed = S > 1 && nl <= SLAB_LIST;   // (the staging's slots: the slab's list, or the column's, filtered by their marks)
+    const int per = blockDim.x / (P * P), lk = threadIdx.x / (P * P), lline = threadIdx.x - lk * (P * P),
+              la = lline / P, lb = lline - la * P;
+    // (the staging's slots: the slab's list, or the column's, filtered by their marks)
+    const bool listed = S > 1 && nl <= SLAB_LIST;
     const int nf = listed ? nl : total;
     for (int base = 0; base < nf; base += CH) {
         const bool staged = ONE && base == 0;   // (staged with the corner's pass)
@@ -238,13 +291,16 @@ __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int 
             }
         __syncthreads();
         // a thread a fixed line (a, b) of the window, over every per-th staged atom: no division an item, and an atom
-        // whose z points do not cross the mesh's top (all but P - 1 of every n) adds them with no wrap test (the loop was
-        // 70 instructions an item, 14 a mesh point: the spread was issue-bound)
+        // whose z points do not cross the mesh's top (all but P - 1 of every n) adds them with no wrap test (the loop
+        // was 70 instructions an item, 14 a mesh point: the spread was issue-bound)
         if (direct) {
             if (lk < per)
                 for (int k = lk; k < cnt; k += per) {
                     const float v = sw[k][la] * sw[k][P + lb] * (1.f / TILE_FIX);
-                    float* row = grid + ((size_t)wrapIndex(bx - ox + sm[k][0] + la, 0) * MC.n[1] + wrapIndex(by - oy + sm[k][1] + lb, 1)) * n;
+                    float* row = grid +
+                        ((size_t)wrapIndex(bx - ox + sm[k][0] + la, 0) * MC.n[1] +
+                            wrapIndex(by - oy + sm[k][1] + lb, 1)) *
+                            n;
                     int z = sm[k][2];
 #pragma unroll
                     for (int c = 0; c < P; c++) {
@@ -269,7 +325,10 @@ __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int 
                     for (int c = 0; c < P; c++) atomicAdd(row + z + c, __float2int_rn(v * sw[k][2 * P + c]));
                 } else {
 #pragma unroll
-                    for (int c = 0; c < P; c++) { atomicAdd(row + z, __float2int_rn(v * sw[k][2 * P + c])); z = z + 1 == n ? 0 : z + 1; }
+                    for (int c = 0; c < P; c++) {
+                        atomicAdd(row + z, __float2int_rn(v * sw[k][2 * P + c]));
+                        z = z + 1 == n ? 0 : z + 1;
+                    }
                 }
             }
         __syncthreads();
@@ -280,7 +339,10 @@ __global__ void __launch_bounds__(256) spreadTile(int ncx, int ncy, int cg, int 
         const int lx = line / Wy, ly = line - lx * Wy;
         float* out = grid + ((size_t)wrapIndex(bx + lx, 0) * MC.n[1] + wrapIndex(by + ly, 1)) * n + z0;
         const int* in = reinterpret_cast<const int*>(tile) + line * zs;
-        for (int lz = threadIdx.x & 31; lz < Hs; lz += 32) { const int vi = in[lz]; if (vi != 0) atomicAdd(out + lz, vi * (1.f / TILE_FIX)); }
+        for (int lz = threadIdx.x & 31; lz < Hs; lz += 32) {
+            const int vi = in[lz];
+            if (vi != 0) atomicAdd(out + lz, vi * (1.f / TILE_FIX));
+        }
     }
 }
 
@@ -324,7 +386,8 @@ __global__ void applyInfluence(int total, const float* G, cufftComplex* B, doubl
 
 // a thread an atom: F = -q sum grad(phi) c, added into force (sorted slots)
 template <int P>
-__global__ void interpolateForces(int nslots, const float4* spos, const int* slotAtom, const float* cgrid, float4* force, const float* wt = nullptr) {
+__global__ void interpolateForces(
+    int nslots, const float4* spos, const int* slotAtom, const float* cgrid, float4* force, const float* wt = nullptr) {
     int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= nslots) return;
     if (slotAtom[s] < 0) return;
     float4 p = spos[s]; if (wt) p.w = wt[s]; if (p.w == 0.f) return;
@@ -342,12 +405,17 @@ __global__ void interpolateForces(int nslots, const float4* spos, const int* slo
             const float* row = cgrid + ((size_t)ix * ny + iy) * nz;
             float sx = 0, sz = 0;
 #pragma unroll
-            for (int c = 0; c < P; c++) { float v = __ldg(row + wrapIndex(mz + c, 2)); sx += wz[c] * v; sz += dz[c] * v; }
+            for (int c = 0; c < P; c++) {
+                float v = __ldg(row + wrapIndex(mz + c, 2));
+                sx += wz[c] * v;
+                sz += dz[c] * v;
+            }
             fx += dx[a] * wy[b] * sx; fy += wx[a] * dy[b] * sx; fz += wx[a] * wy[b] * sz;
         }
     }
     // (the gradient along the mesh's axes, into the box's: F = -q J^T g, J = dt/dr)
-    const float q = p.w, gx = fx * MC.tm[0], gy = fx * MC.tm[1] + fy * MC.tm[2], gz = fx * MC.tm[3] + fy * MC.tm[4] + fz * MC.tm[5];
+    const float q = p.w, gx = fx * MC.tm[0], gy = fx * MC.tm[1] + fy * MC.tm[2],
+                gz = fx * MC.tm[3] + fy * MC.tm[4] + fz * MC.tm[5];
     atomicAdd(&force[s].x, -q * gx); atomicAdd(&force[s].y, -q * gy); atomicAdd(&force[s].z, -q * gz);
 }
 

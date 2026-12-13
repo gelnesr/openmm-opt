@@ -27,29 +27,39 @@ bool ommStdEligible(const NonbondedForce& f, ContextImpl& context, std::string* 
     if (data.contexts.size() != 1) return no("a context over " + std::to_string(data.contexts.size()) + " GPUs");
     const System& system = context.getSystem();
     for (int i = 0; i < system.getNumForces(); i++)
-        if (dynamic_cast<const OmmNonbondedForce*>(&system.getForce(i))) return no("the System has an OmmNonbondedForce too");
+        if (dynamic_cast<const OmmNonbondedForce*>(&system.getForce(i)))
+            return no("the System has an OmmNonbondedForce too");
     if (system.getNumParticles() == 0) return no("no particles");
     const int method = f.getNonbondedMethod();
-    if (f.usesPeriodicBoundaryConditions()) {   // (the box's narrowest width: room for a pair list's skin past twice the cutoff - setup's own bound, OmmForce.cu)
+    // (the box's narrowest width: room for a pair list's skin past twice the cutoff - setup's own bound, OmmForce.cu)
+    if (f.usesPeriodicBoundaryConditions()) {
         Vec3 a, b, c; system.getDefaultPeriodicBoxVectors(a, b, c);
-        const double A = a[0], B = b[1], C = c[2], m10 = -b[0] / (A * B), m20 = (b[0] * c[1] - B * c[0]) / (A * B * C), m21 = -c[1] / (B * C);
-        const double w = std::min({1 / std::sqrt(1 / (A * A) + m10 * m10 + m20 * m20), 1 / std::sqrt(1 / (B * B) + m21 * m21), C});
-        if (0.9 * (w / 2 - f.getCutoffDistance()) < 0.005) return no("a box too narrow for a pair list's skin past twice the cutoff");
+        const double A = a[0], B = b[1], C = c[2], m10 = -b[0] / (A * B), m20 = (b[0] * c[1] - B * c[0]) / (A * B * C),
+                     m21 = -c[1] / (B * C);
+        const double w =
+            std::min({1 / std::sqrt(1 / (A * A) + m10 * m10 + m20 * m20), 1 / std::sqrt(1 / (B * B) + m21 * m21), C});
+        if (0.9 * (w / 2 - f.getCutoffDistance()) < 0.005)
+            return no("a box too narrow for a pair list's skin past twice the cutoff");
     }
     if (method == NonbondedForce::PME || method == NonbondedForce::Ewald || method == NonbondedForce::LJPME) {
         // (impliedTolerance reads only these, so no copy of the particles is made here)
-        OmmNonbondedForce o; o.method = method; o.cutoff = f.getCutoffDistance(); o.ewaldTolerance = f.getEwaldErrorTolerance();
+        OmmNonbondedForce o;
+        o.method = method;
+        o.cutoff = f.getCutoffDistance();
+        o.ewaldTolerance = f.getEwaldErrorTolerance();
         f.getPMEParameters(o.pmeAlpha, o.pmeGrid[0], o.pmeGrid[1], o.pmeGrid[2]);
         Vec3 a, b, c; system.getDefaultPeriodicBoxVectors(a, b, c); const double box[3] = {a[0], b[1], c[2]};
         const double tol = impliedTolerance(o, box);
-        if (tol < OMM_REACH) return no("forces good to " + std::to_string(tol) + " relative asked for, past openmm-opt's reach");
+        if (tol < OMM_REACH)
+            return no("forces good to " + std::to_string(tol) + " relative asked for, past openmm-opt's reach");
     }
     return true;
 }
 
 class OmmStdNonbondedKernel : public CalcNonbondedForceKernel {
 public:
-    OmmStdNonbondedKernel(std::string name, const Platform& platform, ContextImpl& context) : CalcNonbondedForceKernel(name, platform), context(context) {}
+    OmmStdNonbondedKernel(std::string name, const Platform& platform, ContextImpl& context)
+        : CalcNonbondedForceKernel(name, platform), context(context) {}
     ~OmmStdNonbondedKernel() { release(); }
     void initialize(const System& system, const NonbondedForce& force) override {
         release();
@@ -61,11 +71,14 @@ public:
             inner.getAs<OmmNonbondedKernel>().initialize(system, *ommForce);
             {
                 std::lock_guard<std::mutex> l(ommStdMu);
-                OmmStdEntry& e = ommStdForces[{(const void*)data.contexts[0], (const Force*)&force}]; e.force = ommForce; e.users++;
+                OmmStdEntry& e = ommStdForces[{(const void*)data.contexts[0], (const Force*)&force}];
+                e.force = ommForce;
+                e.users++;
             }
             key = {(const void*)data.contexts[0], (const Force*)&force};
             // what getPMEParameters reports: the parameters OpenMM's PME would have used (omm's split is its own)
-            if (force.getNonbondedMethod() == NonbondedForce::PME || force.getNonbondedMethod() == NonbondedForce::LJPME)
+            if (force.getNonbondedMethod() == NonbondedForce::PME ||
+                force.getNonbondedMethod() == NonbondedForce::LJPME)
                 NonbondedForceImpl::calcPMEParameters(system, force, pme[0], pmeN[0], pmeN[1], pmeN[2], false);
             if (force.getNonbondedMethod() == NonbondedForce::LJPME)
                 NonbondedForceImpl::calcPMEParameters(system, force, lj[0], ljN[0], ljN[1], ljN[2], true);
@@ -76,28 +89,39 @@ public:
         inner = Kernel(CudaKernelFactory().createKernelImpl(getName(), getPlatform(), context));
         inner.getAs<CalcNonbondedForceKernel>().initialize(system, force);
     }
-    double execute(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect, bool includeReciprocal) override {
-        // (omm's kernel is told when a step begins - OmmNonbondedForceImpl::updateContextState, as omm ships - to tell a
-        // step from positions set from outside. OpenMM's NonbondedForceImpl tells it nothing, so: the step count moved
-        // since the last evaluation - a step was taken from there, and its reorder count is that evaluation's. Not
-        // stepBegins at this one: a getState after a step is the first evaluation at the new count too, and a
+    double execute(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect,
+        bool includeReciprocal) override {
+        // (omm's kernel is told when a step begins - OmmNonbondedForceImpl::updateContextState, as omm ships - to tell
+        // a step from positions set from outside. OpenMM's NonbondedForceImpl tells it nothing, so: the step count
+        // moved since the last evaluation - a step was taken from there, and its reorder count is that evaluation's.
+        // Not stepBegins at this one: a getState after a step is the first evaluation at the new count too, and a
         // setPositions after it would then pass for a step. An evaluation it misses costs a check of the positions)
         if (ommForce) {
             const long long step = context.getStepCount();
-            // (by one: a step evaluates once. A count set - setStepCount, a checkpoint's - is no step: positions set with it are checked)
-            if (step != lastStep) { const bool after = lastStep >= 0 && step == lastStep + 1; lastStep = step; if (after) inner.getAs<OmmNonbondedKernel>().stepTaken(); }
+            // (by one: a step evaluates once. A count set - setStepCount, a checkpoint's - is no step: positions set
+            // with it are checked)
+            if (step != lastStep) {
+                const bool after = lastStep >= 0 && step == lastStep + 1;
+                lastStep = step;
+                if (after) inner.getAs<OmmNonbondedKernel>().stepTaken();
+            }
         }
-        if (ommForce) return inner.getAs<OmmNonbondedKernel>().execute(context, includeForces, includeEnergy, includeDirect, includeReciprocal);
-        return inner.getAs<CalcNonbondedForceKernel>().execute(context, includeForces, includeEnergy, includeDirect, includeReciprocal);
+        if (ommForce)
+            return inner.getAs<OmmNonbondedKernel>().execute(
+                context, includeForces, includeEnergy, includeDirect, includeReciprocal);
+        return inner.getAs<CalcNonbondedForceKernel>().execute(
+            context, includeForces, includeEnergy, includeDirect, includeReciprocal);
     }
 #ifdef OMMOPT_NO_RANGE_COPY   // (OpenMM 8.1: no particle/exception range)
     void copyParametersToContext(ContextImpl& context, const NonbondedForce& force) override {
         if (!ommForce) {
             inner.getAs<CalcNonbondedForceKernel>().copyParametersToContext(context, force);
 #else
-    void copyParametersToContext(ContextImpl& context, const NonbondedForce& force, int firstParticle, int lastParticle, int firstException, int lastException) override {
+    void copyParametersToContext(ContextImpl& context, const NonbondedForce& force, int firstParticle, int lastParticle,
+        int firstException, int lastException) override {
         if (!ommForce) {
-            inner.getAs<CalcNonbondedForceKernel>().copyParametersToContext(context, force, firstParticle, lastParticle, firstException, lastException);
+            inner.getAs<CalcNonbondedForceKernel>().copyParametersToContext(
+                context, force, firstParticle, lastParticle, firstException, lastException);
 #endif
             return;
         }
@@ -112,8 +136,10 @@ public:
             OmmNonbondedForce& o = *ommForce;
             o.q = changed.q; o.sig = changed.sig; o.eps = changed.eps; o.ei = changed.ei; o.ej = changed.ej;
             o.eqq = changed.eqq; o.esig = changed.esig; o.eeps = changed.eeps;
-            for (size_t k = 0; k < o.particleOffsets.size() && k < changed.particleOffsets.size(); k++) o.particleOffsets[k] = changed.particleOffsets[k];
-            for (size_t k = 0; k < o.exceptionOffsets.size() && k < changed.exceptionOffsets.size(); k++) o.exceptionOffsets[k] = changed.exceptionOffsets[k];
+            for (size_t k = 0; k < o.particleOffsets.size() && k < changed.particleOffsets.size(); k++)
+                o.particleOffsets[k] = changed.particleOffsets[k];
+            for (size_t k = 0; k < o.exceptionOffsets.size() && k < changed.exceptionOffsets.size(); k++)
+                o.exceptionOffsets[k] = changed.exceptionOffsets[k];
         }
     }
     void getPMEParameters(double& alpha, int& nx, int& ny, int& nz) const override {
@@ -158,10 +184,12 @@ public:
         own = Kernel(); stock = Kernel();
         std::string why;
         auto& data = *static_cast<CudaPlatform::PlatformData*>(context.getPlatformData());
-        // (omm's own integrator falling back to OpenMM's kernel - OmmLangevinMiddleIntegrator::initialize - has said why)
+        // (omm's own integrator falling back to OpenMM's kernel - OmmLangevinMiddleIntegrator::initialize - has said
+        // why)
         const bool quiet = dynamic_cast<OmmLangevinMiddleIntegrator*>(&context.getIntegrator()) != nullptr;
         bool ommForce = false;
-        for (int i = 0; i < system.getNumForces(); i++) ommForce |= asOmm(&system.getForce(i), data.contexts[0]) != nullptr;
+        for (int i = 0; i < system.getNumForces(); i++)
+            ommForce |= asOmm(&system.getForce(i), data.contexts[0]) != nullptr;
         if (quiet) why = "openmm-opt's own integrator";
         else if (!ommForce) why = "no force in the System that openmm-opt computes";
         else if (data.contexts.size() != 1) why = "a context over several GPUs";
@@ -170,13 +198,15 @@ public:
             mirror.noiseUsed = 0;
             mirror.tuneList = !data.deterministicForces;
             try {
-                own = Kernel(createIntegrator(IntegrateOmmLangevinMiddleKernel::Name(), getPlatform(), *data.contexts[0]));
+                own = Kernel(
+                    createIntegrator(IntegrateOmmLangevinMiddleKernel::Name(), getPlatform(), *data.contexts[0]));
                 own.getAs<IntegrateOmmLangevinMiddleKernel>().initialize(system, mirror);
                 return;
             } catch (OmmNotNative& e) { why = e.what(); own = Kernel(); }
         }
         if (!quiet && ommForce)
-            fprintf(stderr, "openmm-opt: OpenMM's LangevinMiddleIntegrator kernel steps this context (%s)\n", why.c_str());
+            fprintf(
+                stderr, "openmm-opt: OpenMM's LangevinMiddleIntegrator kernel steps this context (%s)\n", why.c_str());
         stock = Kernel(CudaKernelFactory().createKernelImpl(getName(), getPlatform(), context));
         stock.getAs<IntegrateLangevinMiddleStepKernel>().initialize(system, integ);
     }
@@ -194,7 +224,8 @@ public:
         return true;
     }
     double computeKineticEnergy(ContextImpl& context, const LangevinMiddleIntegrator& integ) override {
-        if (stock.isValid()) return stock.getAs<IntegrateLangevinMiddleStepKernel>().computeKineticEnergy(context, integ);
+        if (stock.isValid())
+            return stock.getAs<IntegrateLangevinMiddleStepKernel>().computeKineticEnergy(context, integ);
         return own.getAs<IntegrateOmmLangevinMiddleKernel>().kineticEnergy();
     }
     void stateChanged(State::DataType changed) override {
@@ -213,22 +244,27 @@ public:
         s.read(tag, sizeof tag);
         if (s.gcount() == (std::streamsize)sizeof tag && std::equal(tag, tag + sizeof tag, CKPT_TAG)) {
             s.read((char*)&used, sizeof used);
-            if (s.gcount() != (std::streamsize)sizeof used) throw OpenMMException("openmm-opt: the checkpoint ends inside the integrator's noise counter");
+            if (s.gcount() != (std::streamsize)sizeof used)
+                throw OpenMMException("openmm-opt: the checkpoint ends inside the integrator's noise counter");
         } else {
-            // (no counter in the checkpoint - written where this kernel wrote nothing: what was read is the next's, given
-            // back; and the noise started far along the counter, somewhere no run has drawn from)
+            // (no counter in the checkpoint - written where this kernel wrote nothing: what was read is the next's,
+            // given back; and the noise started far along the counter, somewhere no run has drawn from)
             s.clear(); if (at != std::streampos(-1)) s.seekg(at);
             used = (long long)(std::mt19937_64{std::random_device{}()}() >> 4) | (1LL << 40);
         }
-        mirror.noiseUsed = used;   // (the checkpoint's counter as it was: a run continued from it draws what the first would have)
+        // (the checkpoint's counter as it was: a run continued from it draws what the first would have)
+        mirror.noiseUsed = used;
     }
 private:
     static constexpr char CKPT_TAG[8] = {'o', 'm', 'm', 'n', 'o', 'i', 's', '1'};
     // the LangevinMiddleIntegrator's settings, read as each run of steps begins, into the OmmLangevinMiddleIntegrator
     // omm's kernel reads them from (it is never bound to a context)
     void sync(const LangevinMiddleIntegrator& integ) {
-        mirror.temperature = integ.getTemperature(); mirror.friction = integ.getFriction(); mirror.setStepSize(integ.getStepSize());
-        mirror.setConstraintTolerance(integ.getConstraintTolerance()); mirror.setIntegrationForceGroups(integ.getIntegrationForceGroups());
+        mirror.temperature = integ.getTemperature();
+        mirror.friction = integ.getFriction();
+        mirror.setStepSize(integ.getStepSize());
+        mirror.setConstraintTolerance(integ.getConstraintTolerance());
+        mirror.setIntegrationForceGroups(integ.getIntegrationForceGroups());
         mirror.seed = integ.getRandomNumberSeed();
     }
     ContextImpl& context;
@@ -236,10 +272,14 @@ private:
     Kernel own, stock;
 };
 
-KernelImpl* createStdIntegrator(std::string name, const Platform& platform, ContextImpl& context) { return new OmmStdIntegrateKernel(name, platform, context); }
+KernelImpl* createStdIntegrator(std::string name, const Platform& platform, ContextImpl& context) {
+    return new OmmStdIntegrateKernel(name, platform, context);
+}
 #endif  // OMMOPT_HOOKS
 
 // (outside the hook block: the drop-in force needs no patched OpenMM)
-KernelImpl* createStdNonbonded(std::string name, const Platform& platform, ContextImpl& context) { return new OmmStdNonbondedKernel(name, platform, context); }
+KernelImpl* createStdNonbonded(std::string name, const Platform& platform, ContextImpl& context) {
+    return new OmmStdNonbondedKernel(name, platform, context);
+}
 
 }  // namespace OmmPlugin
