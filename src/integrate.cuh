@@ -44,7 +44,10 @@ __device__ __forceinline__ double3 gauss3(unsigned seed, int atom, unsigned long
 }
 
 // (off: a triclinic box's b_x, c_x, c_y)
-struct IntegratorConsts { double dt, inv_dt, a, kT, L[3], invL[3]; unsigned seed; float tol; double off[3]; };
+// (bn: sqrt(kT (1 - a^2)), the noise's scale before an atom's sqrt(1/m) - the step kernels' per-atom sqrt off the path)
+struct IntegratorConsts {
+    double dt, inv_dt, a, kT, L[3], invL[3]; unsigned seed; float tol; double off[3]; double bn;
+};
 __constant__ IntegratorConsts IC;
 
 // (a double divide was a quarter of the step kernel's instructions)
@@ -301,7 +304,8 @@ __global__ void kinetic(int n, const double3* v, const double* mass, double* ke)
 // length and mass) in a table every warp has in cache - where a Cluster a unit and an inverse mass an atom were 30 and
 // 8 bytes an atom of a kernel bound by the bytes it moves
 struct Unit { int atom[4]; int shape; };   // (atoms past the unit's count repeat the first: loaded, not used)
-struct UnitShape { int na, nc, water; double d2[3]; double dOH, dHH, w[4]; };
+// (m: the atoms' masses, 0 where w is; sw: sqrt(w) - a double divide and a double sqrt an atom a step, precomputed)
+struct UnitShape { int na, nc, water; double d2[3]; double dOH, dHH, w[4], m[4], sw[4]; };
 struct StepArgs {
     int nunits; const Unit* units; const UnitShape* shapes; double3 *x, *v; const float4 *f, *fslot; const int* slotOf;
     float4* posq;
@@ -435,15 +439,15 @@ __device__ __forceinline__ void stepUnitsBody(StepArgs& A) {
     const UnitShape S = A.shapes[up->shape];
     const double cx = A.Pprev[0] * A.invM, cy = A.Pprev[1] * A.invM, cz = A.Pprev[2] * A.invM;
     const unsigned long long st = *A.step;
-    int ia[NA]; bool own[NA]; double wa[NA]; double3 x0a[NA], v0a[NA]; float4 r0[NA], r1[NA];
+    int ia[NA]; bool own[NA]; double wa[NA], ma[NA], swa[NA]; double3 x0a[NA], v0a[NA]; float4 r0[NA], r1[NA];
 #pragma unroll
     for (int j = 0; j < NA; j++) {
         const int a = a0 + j;
         const int i = up->atom[a];   // (atoms past the unit's count repeat the first: loaded, not used)
         ia[j] = i; own[j] = live && a < S.na;
-        wa[j] = 0;   // (S.w[a] by selects: a runtime index put S in local memory)
+        wa[j] = ma[j] = swa[j] = 0;   // (S.w[a] by selects: a runtime index put S in local memory)
 #pragma unroll
-        for (int k = 0; k < 4; k++) if (own[j] && a == k) wa[j] = S.w[k];
+        for (int k = 0; k < 4; k++) if (own[j] && a == k) { wa[j] = S.w[k]; ma[j] = S.m[k]; swa[j] = S.sw[k]; }
         x0a[j] = A.x[i]; v0a[j] = A.v[i];
         float4 fg = make_float4(0, 0, 0, 0); int so = 0;
         if (PH != 2) {
@@ -495,7 +499,7 @@ __device__ __forceinline__ void stepUnitsBody(StepArgs& A) {
 #pragma unroll
         for (int j = 0; j < NA; j++) if (own[j]) {
             A.v[ia[j]] = vm[j];
-            if (wa[j] != 0) ke += 0.5 * (vm[j].x * vm[j].x + vm[j].y * vm[j].y + vm[j].z * vm[j].z) / wa[j];
+            ke += 0.5 * (vm[j].x * vm[j].x + vm[j].y * vm[j].y + vm[j].z * vm[j].z) * ma[j];   // (m 0 where w is)
         }
         for (int o = 16; o; o >>= 1) ke += __shfl_xor_sync(0xffffffffu, ke, o);
         if ((threadIdx.x & 31) == 0) atomicAdd(A.keBins + ((t >> 5) & (PBINS - 1)), ke);
@@ -513,7 +517,7 @@ __device__ __forceinline__ void stepUnitsBody(StepArgs& A) {
                 if (PH == 2) { const double sc = *A.nhScale; vv.x *= sc; vv.y *= sc; vv.z *= sc; }
                 else {
                 double3 gn = gauss3(IC.seed, ia[j], st);
-                double b = sqrt(IC.kT * (1 - IC.a * IC.a) * wa[j]);
+                const double b = IC.bn * swa[j];
                 vv.x = IC.a * vv.x + b * gn.x; vv.y = IC.a * vv.y + b * gn.y; vv.z = IC.a * vv.z + b * gn.z;
                 }
                 p.x += vv.x * hdt; p.y += vv.y * hdt; p.z += vv.z * hdt;
@@ -543,7 +547,7 @@ __device__ __forceinline__ void stepUnitsBody(StepArgs& A) {
         float3 pf = make_float3((float)xq.x, (float)xq.y, (float)xq.z);
         float4* q4 = A.posq + i; q4->x = pf.x; q4->y = pf.y; q4->z = pf.z;
         if (DBL) { double4* qd = A.posqD + i; qd->x = xq.x; qd->y = xq.y; qd->z = xq.z; }
-        const double m = wa[j] != 0 ? 1 / wa[j] : 0; px += m * vv.x; py += m * vv.y; pz += m * vv.z;
+        const double m = ma[j]; px += m * vv.x; py += m * vv.y; pz += m * vv.z;
         if (A.ref) {   // (a pair list's bookkeeping; none in the sorted layout)
             float dx = pf.x - r0[j].x, dy = pf.y - r0[j].y, dz = pf.z - r0[j].z;
             // (a blown run: a NaN or a far position indexed past the engine's arrays)
