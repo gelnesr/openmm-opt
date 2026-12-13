@@ -24,6 +24,7 @@ constexpr int SPREAD_CG = 1;   // columns a side of a spread tile
 #include <memory>
 #include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <functional>
 #include <cstdio>
 #include <cstdarg>
@@ -46,6 +47,18 @@ namespace omm {
 // per step: the slots' positions from the system-order ones, minus the image fixed at the rebuild; and (one kernel, not
 // three memsets) the slot forces, a system-order force array (zero) and the mesh zeroed
 constexpr int PBINS = 256;   // the momentum's bins (integrate.cuh)
+// a blown run (a position not finite, or half the box from the list's reference for it): blown[0] set, and the first
+// atom to set it kept for the error (Nonbonded::checkFlags) - blown[1] its system index, blown[2..7] the position and
+// the reference, as floats
+constexpr int BLOWN_INTS = 8;
+__device__ __forceinline__ void markBlown(
+    int* blown, int atom, float x, float y, float z, float rx, float ry, float rz) {
+    if (!blown || atomicCAS(blown, 0, 1) != 0) return;
+    blown[1] = atom;
+    float* f = (float*)(blown + 2);
+    f[0] = x; f[1] = y; f[2] = z; f[3] = rx; f[4] = ry; f[5] = rz;
+}
+
 struct StepStart {
     int* clear;
     unsigned long long* step;
@@ -413,7 +426,41 @@ struct Nonbonded {
     // context's constants with another (two omm forces in one OpenMM context), at the start of each of its evaluations
     PairConsts* hPC = nullptr; MeshConsts* hMC = nullptr;
     PairConstsD* hPCD = nullptr; MeshConstsD* hMCD = nullptr;   // (the double kernels': uploaded with PC, MC)
+    // the box's constants written on the device (a graph's barostat moves: boxConstsFrom, replayed) since the host's
+    // mirrors last had the box (setBox): an upload of the mirrors would put an older box back under the positions the
+    // moves scaled - a mid-run change of the list's skins (setSkins) did, and a JAC run under NPT went to NaN in 2 of
+    // 100 (the pairs' images and columns from one box, the positions in another). So every upload first takes the
+    // box's constants from the device into the mirrors (mirrorDeviceBox); the owner sets it when it launches moves
+    bool deviceBox = false;
+    void mirrorDeviceBox(cudaStream_t st) {
+        if (!deviceBox) return;
+        cudaStreamCaptureStatus cs; CK(cudaStreamIsCapturing(st, &cs));
+        if (cs != cudaStreamCaptureStatusNone)
+            omm::fail("openmm-opt: the pair constants uploaded inside a capture while a graph's barostat moves hold the "
+                      "box on the device");
+        CK(cudaDeviceSynchronize());
+        PairConsts d; CK(cudaMemcpyFromSymbol(&d, PC, sizeof d));
+        for (int k = 0; k < 3; k++) { hPC->L[k] = d.L[k]; hPC->invL[k] = d.invL[k]; }
+        hPC->colw[0] = d.colw[0]; hPC->colw[1] = d.colw[1];
+        hPC->bx = d.bx; hPC->cx = d.cx; hPC->cy = d.cy; hPC->tric = d.tric;
+        hPC->m10 = d.m10; hPC->m20 = d.m20; hPC->m21 = d.m21; hPC->gfx = d.gfx; hPC->gfy = d.gfy;
+        if (prm.dbl) {
+            PairConstsD e; CK(cudaMemcpyFromSymbol(&e, PCD, sizeof e));
+            for (int k = 0; k < 3; k++) { hPCD->L[k] = e.L[k]; hPCD->invL[k] = e.invL[k]; }
+            hPCD->bx = e.bx; hPCD->cx = e.cx; hPCD->cy = e.cy;
+        }
+        if (meshOn()) {
+            MeshConsts m; CK(cudaMemcpyFromSymbol(&m, MC, sizeof m));
+            for (int k = 0; k < 6; k++) hMC->tm[k] = m.tm[k];
+            if (prm.dbl) {
+                MeshConstsD md; CK(cudaMemcpyFromSymbol(&md, MCD, sizeof md));
+                for (int k = 0; k < 6; k++) hMCD->tm[k] = md.tm[k];
+            }
+        }
+        deviceBox = false;
+    }
     void uploadPC(cudaStream_t st) {
+        mirrorDeviceBox(st);
         CK(cudaMemcpyToSymbolAsync(PC, hPC, sizeof(PairConsts), 0, cudaMemcpyHostToDevice, st));
     }
     void uploadConsts(cudaStream_t st) {
@@ -422,6 +469,7 @@ struct Nonbonded {
         if (prm.dbl) uploadD(st);
     }
     void uploadD(cudaStream_t st) {
+        mirrorDeviceBox(st);
         CK(cudaMemcpyToSymbolAsync(PCD, hPCD, sizeof(PairConstsD), 0, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyToSymbolAsync(MCD, hMCD, sizeof(MeshConstsD), 0, cudaMemcpyHostToDevice, st));
     }
@@ -792,7 +840,10 @@ struct Nonbonded {
             up(inv, id); up(slotAtom, id);
             CK(dmalloc(&img, n * sizeof(int4))); CK(cudaMemset(img, 0, n * sizeof(int4)));
             CK(dmalloc(&spos, n * sizeof(float4))); CK(dmalloc(&fslot, n * sizeof(float4))); CK(dmalloc(&energy, 8));
-            for (int** q : {&ovf, &spov, &moved, &blown}) { CK(dmalloc(q, 4)); CK(cudaMemset(*q, 0, 4)); }
+            for (int** q : {&ovf, &spov, &moved, &blown}) {
+                const size_t b = q == &blown ? 4 * BLOWN_INTS : 4;
+                CK(dmalloc(q, b)); CK(cudaMemset(*q, 0, b));
+            }
             allPairSetup(hs);
             CK(cudaMemset(fslot, 0, n * sizeof(float4)));
             if (p.dbl) {
@@ -902,7 +953,10 @@ struct Nonbonded {
         CK(dmalloc(&driftBits, 4));
         CK(cudaMemset(driftBits, 0, 4));
         CK(dmalloc(&maxHz, 4)); CK(dmalloc(&sortZ, maxGroups * sizeof(float)));
-        for (int** q : {&ovf, &spov, &moved, &blown}) { CK(dmalloc(q, 4)); CK(cudaMemset(*q, 0, 4)); }
+        for (int** q : {&ovf, &spov, &moved, &blown}) {
+            const size_t b = q == &blown ? 4 * BLOWN_INTS : 4;
+            CK(dmalloc(q, b)); CK(cudaMemset(*q, 0, b));
+        }
         CK(dmalloc(&energy, 8));
         if (p.sorted) {
             sorted = true;
@@ -1217,15 +1271,16 @@ struct Nonbonded {
     // reach under half the width; stock's bound is the cutoff alone) - a barostat squeezing a small box - with a tenth
     // to spare, and back up as it widens. The list must be rebuilt (a box change is). Past twice the cutoff, refused.
     double skin0 = 0, skinH0 = 0; std::vector<char> heavy;
-    void fitSkins(cudaStream_t st) {
+    bool fitSkins(cudaStream_t st) {   // (true: the skins changed)
         double w = width(0); for (int k = 1; k < 3; k++) w = std::min(w, width(k));
         const double room = w / 2 - rc;
         if (room <= 0) omm::fail("openmm-opt: the box is %.3f nm across, under twice the %.3f nm cutoff", w, rc);
         const double s1 = std::min(skin0, 0.9 * room), s2 = std::min(skinH0, 0.9 * room);
-        if (s1 == prm.skin && s2 == prm.skinH) return;
+        if (s1 == prm.skin && s2 == prm.skinH) return false;
         prm.skin = s1; prm.skinH = s2; reach = rc + std::max(s1, s2); hPC->reach = (float)reach;
         for (int i = 0; i < n; i++) halfSkinH[i] = (float)(0.5 * (heavy[i] ? s1 : s2));
         CK(cudaMemcpyAsync(halfSkin, halfSkinH.data(), n * 4, cudaMemcpyHostToDevice, st));
+        return true;
     }
     // a new box (rectangular; the mesh's point counts and the columns' counts stay, their spacings follow): the
     // constants, the influence function (on the device: a 48-point quadrature a wavevector) and the background term.
@@ -1243,6 +1298,7 @@ struct Nonbonded {
     // (on st: ordered after the work before it, no synchronisation)
     void setBox(const double* b, cudaStream_t st = 0, const double* o = nullptr, bool deviceHas = false) {
         if (prm.allPairs) return;
+        deviceBox = false;   // (the mirrors take this box: the device's own when deviceHas, or the one uploaded below)
         for (int k = 0; k < 3; k++) { box[k] = b[k]; off[k] = o ? o[k] : 0; }
         if (sorted && triclinic()) { omm::fail("openmm-opt: the sorted layout takes a rectangular box"); }
         // (the mirror changes under work still queued that may read it - an upload a shared context's evaluation
@@ -1254,7 +1310,9 @@ struct Nonbonded {
             CK(cudaStreamIsCapturing(st, &cs));
             if (sharedConsts || cs == cudaStreamCaptureStatusNone) CK(cudaStreamSynchronize(st));
         }
-        if (!heavy.empty()) fitSkins(st);   // (the reach uploaded with the box below)
+        // (the reach uploaded with the box below - and with deviceHas too when the skins were cut: the device has the
+        // box, not the reach, and the mirrors now hold the device's box)
+        const bool refit = !heavy.empty() && fitSkins(st);
         float L[3], invL[3]; for (int k = 0; k < 3; k++) { L[k] = (float)box[k]; invL[k] = (float)(1 / box[k]); }
         colwx = box[0] / ncx; colwy = box[1] / ncy;
         for (int k = 0; k < 3; k++) { hPC->L[k] = L[k]; hPC->invL[k] = invL[k]; }
@@ -1274,7 +1332,7 @@ struct Nonbonded {
             hPCD->cx = off[1];
             hPCD->cy = off[2];
         }
-        if (!deviceHas) uploadPC(st);
+        if (!deviceHas || refit) uploadPC(st);
         if (!meshOn()) { eBg = 0; if (prm.dbl && !deviceHas) uploadD(st); return; }
         MeshConsts& mc = *hMC;
         for (int k = 0; k < 3; k++) { mc.h[k] = 1; mc.inv_h[k] = 1; mc.two_over_Ph[k] = 2.0 / prm.P; }   // (mesh units)
@@ -1336,6 +1394,7 @@ struct Nonbonded {
     // the box as a device array has it (B: boxTransform's six), inside a graph: the constants, and the influence
     // function (the host's mirrors are the capture's until setBox is called with the same box, after the graph)
     void boxConstsFrom(const double* B, cudaStream_t st) {
+        deviceBox = true;
         void *pc, *pcd, *mc, *mcd;
         CK(cudaGetSymbolAddress(&pc, PC));
         CK(cudaGetSymbolAddress(&pcd, PCD));
@@ -1777,13 +1836,28 @@ struct Nonbonded {
         growLists();
         int a = 0, b = 0;
         CK(cudaMemcpy(&a, ovf, 4, cudaMemcpyDeviceToHost)); CK(cudaMemcpy(&b, spov, 4, cudaMemcpyDeviceToHost));
-        if (blown) { int z = 0; CK(cudaMemcpy(&z, blown, 4, cudaMemcpyDeviceToHost));
-            if (z) {
-                int o = 0;
-                CK(cudaMemcpy(blown, &o, 4, cudaMemcpyHostToDevice));
+        if (blown) { int z[BLOWN_INTS] = {}; CK(cudaMemcpy(z, blown, sizeof z, cudaMemcpyDeviceToHost));
+            if (z[0]) {
+                const int o[BLOWN_INTS] = {};
+                CK(cudaMemcpy(blown, o, sizeof o, cudaMemcpyHostToDevice));
+                // (which atom, where, and against what: a NaN, a jump of a whole box (an image's bookkeeping), or a
+                // real flight)
+                float f[6]; std::memcpy(f, z + 2, sizeof f);
+                const double d[3] = {f[0] - f[3], f[1] - f[4], f[2] - f[5]};
+                const double dist = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+                char what[200];
+                std::snprintf(what, sizeof what, "%s", !std::isfinite(dist) ? "not a number" : "far from it");
+                if (std::isfinite(dist)) {
+                    bool image = true;
+                    for (int k = 0; k < 3; k++) {
+                        const double s = d[k] / width(k);
+                        image &= std::fabs(s - std::round(s)) < 0.05;
+                    }
+                    if (image) std::snprintf(what, sizeof what, "a whole box away: an image's shift, not a flight");
+                }
                 omm::fail(
-                    "openmm-opt (%s): a particle's position is not a number, or it moved more than half the box between two builds of the pair list - the simulation is unstable (the time step, the constraints, the starting structure)",
-                    where);
+                    "openmm-opt (%s): a particle's position is not a number, or it moved more than half the box between two builds of the pair list - the simulation is unstable (the time step, the constraints, the starting structure) [atom %d at (%.4g, %.4g, %.4g), the list's reference (%.4g, %.4g, %.4g), %.4g nm (%s); box %.4f x %.4f x %.4f nm]",
+                    where, z[1], f[0], f[1], f[2], f[3], f[4], f[5], dist, what, width(0), width(1), width(2));
             }
         }
         // a layout past its room (a column past what its sort takes, the slots past theirs) was not taken

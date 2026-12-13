@@ -15,7 +15,7 @@ __device__ __forceinline__ float ommNatOut(const omm::StepArgs& A, int at, doubl
         const float4 r0 = A.ref[at], r1 = A.sortRef[at];
         float dx = pf.x - r0.x, dy = pf.y - r0.y, dz = pf.z - r0.z;
         if (!(dx * dx + dy * dy + dz * dz < A.far2)) {
-            if (A.blown) *A.blown = 1;
+            omm::markBlown(A.blown, at, pf.x, pf.y, pf.z, r0.x, r0.y, r0.z);
             pf = make_float3(r0.x, r0.y, r0.z);
             dx = dy = dz = 0.f;
         }
@@ -255,7 +255,7 @@ __global__ void ommIntegrate(int nunits, const omm::Cluster* units, const int* i
             float dx = e.x - r.x, dy = e.y - r.y, dz = e.z - r.z;
             if (!(fabsf(e.x) < 1e6f && fabsf(e.y) < 1e6f && fabsf(e.z) < 1e6f) ||
                 !(dx * dx + dy * dy + dz * dz < N.far2)) {
-                *N.blown = 1;
+                omm::markBlown(N.blown, ia[a], e.x, e.y, e.z, r.x, r.y, r.z);
                 e.x = r.x;
                 e.y = r.y;
                 e.z = r.z;

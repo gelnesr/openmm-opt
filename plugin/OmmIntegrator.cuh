@@ -5,6 +5,7 @@
 #include "openmm/cuda/CudaQueue.h"
 #endif
 #include "openmm/OpenMMException.h"
+#include <algorithm>
 #include "openmm/CMMotionRemover.h"
 #include "openmm/MonteCarloBarostat.h"
 #include "openmm/MonteCarloAnisotropicBarostat.h"
@@ -590,7 +591,7 @@ private:
             ommBaroCentresSorted<double3><<<G256, 256, 0, s1>>>(n, nat.x, baroOrder, nat.ident, baroMol, baroCentre);
             ommBaroTrial<double3><<<G256, 256, 0, s1>>>(n, nat.x, nullptr, nat.ident, baroMol, baroCentre, baroInv,
                 baroS, const_cast<float4*>(nb->sysPos), dbl ? const_cast<double4*>(nb->sysPosD) : nullptr,
-                nb->halfSkin);
+                nb->halfSkin, nb->blown);
             const void* tpos = dc() ? (const void*)nb->sysPosD : (const void*)nb->sysPos;
             for (const Native::ExtForce& E : nat.ext)
                 if (E.arity == 1)
@@ -601,13 +602,13 @@ private:
             const double4* p = (const double4*)cu.getPosq().getDevicePointer();
             ommBaroCentresSorted<double4><<<G256, 256, 0, s1>>>(n, p, baroOrder, internal, baroMol, baroCentre);
             ommBaroTrial<double4><<<G256, 256, 0, s1>>>(n, p, nullptr, atomIndex, baroMol, baroCentre, baroInv, baroS,
-                const_cast<float4*>(nb->sysPos), const_cast<double4*>(nb->sysPosD), nb->halfSkin);
+                const_cast<float4*>(nb->sysPos), const_cast<double4*>(nb->sysPosD), nb->halfSkin, nb->blown);
         } else {
             const float4* p = (const float4*)cu.getPosq().getDevicePointer();
             ommBaroCentresSorted<float4><<<G256, 256, 0, s1>>>(n, p, baroOrder, internal, baroMol, baroCentre);
             ommBaroTrial<float4><<<G256, 256, 0, s1>>>(n, p, (const float4*)cu.getPosqCorrection().getDevicePointer(),
                 atomIndex, baroMol, baroCentre, baroInv, baroS, const_cast<float4*>(nb->sysPos),
-                dbl ? const_cast<double4*>(nb->sysPosD) : nullptr, nb->halfSkin);
+                dbl ? const_cast<double4*>(nb->sysPosD) : nullptr, nb->halfSkin, nb->blown);
         }
         nb->boxConstsFrom(box, s1); nb->influenceFrom(box, s1);
         nb->gatherAndClear(nb->sysPos, nullptr, 0, s1);
@@ -663,11 +664,12 @@ private:
     // the force's list by timing (omm-md's, md.cu, inside a run): where the pair kernel's cost (growing with the skins)
     // and the rebuilds' (fewer with them) balance depends on the system, the step, the hydrogens' mass and the card,
     // and the force's own choice is a table by size and step. With one omm force whose skins and overflow cap were left
-    // out and no barostat, the run's first graphs are timed under candidates - the table's skins and the eight around
-    // them (x0.8, x1.25), then the other overflow caps at the best, then once more around a best that moved - and the
-    // fastest kept. Every step taken is the run's own: a candidate changes the list, not the forces. Each candidate:
-    // two direct steps (the force rebuilds), a graph captured and one run untimed, then graphs for 0.05 s (two at
-    // least).
+    // out (a barostat or none), the run's first graphs are timed under candidates - the table's skins and the eight
+    // around them (x0.8, x1.25), then the other overflow caps at the best, then once more around a best that moved -
+    // then the best, its nearest rival and the force's own settings timed again in turn, the force's kept unless
+    // beaten by 0.5%. Every step taken is the run's own: a candidate changes the list, not the forces. Each
+    // candidate: two direct steps (the force rebuilds), a graph captured and one run untimed, then graphs for 0.12 s
+    // (four at least).
     struct Tune {
         int state = 0 /* 0 not begun, 1 timing, 2 done */, phase = 1 /* 1: the next graph untimed, 2: timed */,
             stage = 0, count = 0;
@@ -676,8 +678,16 @@ private:
         std::array<double, 3> base{}, bestC{}, centre{};
         double best = 1e30, t = 0;
         int rings = 0;
+        long long appliedAt = -1;   // (the step the current candidate was set at: tests' messages)
         std::chrono::steady_clock::time_point t0;
+        // (the stage's timings, for the runner-up; the confirmation's settings and summed times)
+        std::vector<std::pair<double, std::array<double, 3>>> seen;
+        std::vector<std::array<double, 3>> conf;
+        std::vector<double> confT;
+        std::vector<int> capsNear;   // (the caps stage's caps within 2% of its best)
     } tune;
+    const bool checkEach = std::getenv("OPENMM_OPT_CHECK_EACH") != nullptr;   // (tests only)
+    long long stepNow = 0;   // (the context's step count at the last graph's end: tests' messages)
     void tuneRing(const std::array<double, 3>& c, bool withCentre) {
         tune.cand.clear(); tune.i = 0; tune.centre = c;
         for (double fa : {0.8, 1.0, 1.25})
@@ -689,6 +699,10 @@ private:
     }
     void tuneApply(const std::array<double, 3>& c) {
         shared->links[0]->setList(c[0], c[1], (int)c[2]);
+        tune.appliedAt = stepNow;
+        if (checkEach)
+            fprintf(stderr, "openmm-opt: list timing sets skins %.3f / %.3f cap %d at step %lld\n", c[0], c[1], (int)c[2],
+                stepNow);
         warm = 0;
         tune.count = 0;
         tune.t = 0;
@@ -701,18 +715,39 @@ private:
         tune.t += std::chrono::duration<double>(now - tune.t0).count(); tune.t0 = now; tune.count++;
         if (tune.count < 4 || tune.t < 0.12) return;
         const double per = tune.t / (tune.count * (double)len);
+        if (tune.stage == 3) {
+            for (size_t k = 0; k < tune.conf.size(); k++)
+                if (tune.conf[k] == tune.cand[tune.i]) tune.confT[k] += per;
+            if (++tune.i < tune.cand.size()) { tuneApply(tune.cand[tune.i]); return; }
+            // (the force's own settings kept unless another is faster by more than half a percent: a near tie
+            // otherwise goes to whichever window read lower)
+            size_t w = 0;
+            for (size_t k = 1; k < tune.conf.size(); k++) if (tune.confT[k] < tune.confT[w]) w = k;
+            for (size_t k = 0; k < tune.conf.size(); k++)
+                if (tune.conf[k] == tune.base && tune.confT[k] <= 1.005 * tune.confT[w]) w = k;
+            tune.bestC = tune.conf[w];
+            tune.best = tune.confT[w] / (tune.cand.size() / tune.conf.size());
+            tuneDone();
+            return;
+        }
+        tune.seen.push_back({per, tune.cand[tune.i]});
         if (per < tune.best) { tune.best = per; tune.bestC = tune.cand[tune.i]; }
         if (++tune.i == tune.cand.size()) {
             // (each stage times its own centre again and is judged among its own candidates: a best carried from an
             // earlier stage was the least of that stage's timings, and of an earlier moment - JAC kept 128 overflow
             // atoms against none, 1.3% slower, by that)
             const bool moved = tune.bestC[0] != tune.centre[0] || tune.bestC[1] != tune.centre[1];
+            if (tune.stage == 1) {
+                tune.capsNear.clear();
+                for (auto& [t, c] : tune.seen)
+                    if (c[2] != tune.bestC[2] && t <= 1.02 * tune.best) tune.capsNear.push_back((int)c[2]);
+            }
             const auto caps = [&] {
                 tune.cand.clear();
                 tune.i = 0;
                 for (int c : {0, 128, 1024, 4096, 8192}) tune.cand.push_back({tune.bestC[0], tune.bestC[1], (double)c});
             };
-            if (tune.stage == 0) { tune.stage = 1; caps(); tune.best = 1e30;
+            if (tune.stage == 0) { tune.stage = 1; caps(); tune.best = 1e30; tune.seen.clear();
             }
             // (then rings around a best that moved, two at most: JAC's 0.136 / 0.136 is two rings from the force's
             // 0.094 / 0.109)
@@ -721,19 +756,52 @@ private:
                 tune.rings = 1;
                 tuneRing(tune.bestC, true);
                 tune.best = 1e30;
+                tune.seen.clear();
             } else if (tune.stage == 2 && tune.rings < 2 && moved) {
                 tune.rings++;
                 tuneRing(tune.bestC, true);
                 tune.best = 1e30;
+                tune.seen.clear();
             } else {
-                tune.state = 2; tuneApply(tune.bestC);
-                fprintf(stderr,
-                    "openmm-opt: list by timing: skins %.3f nm (hydrogens %.3f), overflow atoms up to %d, %.1f us a step\n",
-                    tune.bestC[0], tune.bestC[1], (int)tune.bestC[2], tune.best * 1e6);
-                return;
+                // a confirmation: each stage's best is the least of single windows, and a window reads ~1% from the
+                // next - DHFR's pick moved between runs, Cellulose's cap between 4096 and 8192 (8192 then 1.2% slower
+                // in the run). The best, the stage's nearest runner-up (within 2%) and the force's own settings timed
+                // again, in turn, three times each, and judged by their sums (DHFR NPT then kept the force's own in
+                // three runs of three, 113.2-113.8 us; Cellulose NVT and ApoA1 the same pick each time)
+                tune.conf = {tune.bestC};
+                const std::array<double, 3>* ru = nullptr; double ruT = 1e30;
+                for (auto& [t, c] : tune.seen)
+                    if (c != tune.bestC && t < ruT) { ruT = t; ru = &c; }
+                const auto add = [&](const std::array<double, 3>& c) {
+                    if (std::find(tune.conf.begin(), tune.conf.end(), c) == tune.conf.end()) tune.conf.push_back(c);
+                };
+                if (ru && ruT <= 1.02 * tune.best) add(*ru);
+                // (and the best's skins at a cap the caps stage could not tell from its pick: the rings after it
+                // follow that pick - Cellulose NPT's 8192 at the caps stage, 0.083 / 0.200 after two rings, 1.1%
+                // slower in the run than the 0.104 / 0.200 at 4096 the other runs ended on)
+                for (int cap : tune.capsNear) add({tune.bestC[0], tune.bestC[1], (double)cap});
+                add(tune.base);
+                tune.confT.assign(tune.conf.size(), 0.0);
+                if (tune.conf.size() == 1) { tuneDone(); return; }
+                tune.cand.clear();
+                for (int r = 0; r < 3; r++) for (auto& c : tune.conf) tune.cand.push_back(c);
+                tune.i = 0;
+                tune.stage = 3;
             }
         }
         tuneApply(tune.cand[tune.i]);
+    }
+    void tuneDone() {
+        tune.state = 2; tuneApply(tune.bestC);
+        if (std::getenv("OPENMM_OPT_TUNE_SAY"))   // (tests only: the confirmation's times)
+            for (size_t k = 0; k < tune.conf.size(); k++)
+                fprintf(stderr, "openmm-opt: list confirmation: skins %.3f / %.3f, cap %d: %.2f us a step%s\n",
+                    tune.conf[k][0], tune.conf[k][1], (int)tune.conf[k][2],
+                    tune.confT[k] / (tune.cand.size() / tune.conf.size()) * 1e6,
+                    tune.conf[k] == tune.base ? " (the force's own)" : "");
+        fprintf(stderr,
+            "openmm-opt: list by timing: skins %.3f nm (hydrogens %.3f), overflow atoms up to %d, %.1f us a step\n",
+            tune.bestC[0], tune.bestC[1], (int)tune.bestC[2], tune.best * 1e6);
     }
     // omm-md's loop in the graphs (OmmIntegrator.h's nativeLoop; md.cu's capture): the state its own - x, v in double,
     // system order - read from OpenMM's arrays before a call's first such graph (and after a step taken directly) and

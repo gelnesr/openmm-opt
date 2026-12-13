@@ -30,6 +30,11 @@ def nvtx():
     import glob
     names = ['libnvToolsExt.so.1', 'libnvToolsExt.so', ctypes.util.find_library('nvToolsExt')]
     names += glob.glob(os.path.join(sys.prefix, 'lib', 'libnvToolsExt.so*'))
+    # (the CUDA toolkit nsys came from, where the environment has none: $NSYS is .../bin/nsys)
+    if os.environ.get('NSYS'):
+        root = os.path.dirname(os.path.dirname(os.path.realpath(os.environ['NSYS'])))
+        for r in (root, os.path.dirname(root)):
+            for sub in ('lib64', 'targets/*/lib'): names += glob.glob(os.path.join(r, sub, 'libnvToolsExt.so*'))
     for name in names:
         if not name: continue
         try: return ctypes.CDLL(name)
@@ -49,7 +54,8 @@ integ = LangevinMiddleIntegrator(300 * u.kelvin, 1 / u.picosecond, 4 * u.femtose
 integ.setRandomNumberSeed(1)
 c = mm.Context(s, integ, mm.Platform.getPlatformByName('CUDA'), {'Precision': 'mixed', 'DeterministicForces': 'true'})
 c.setPositions(pos); c.setVelocitiesToTemperature(300 * u.kelvin, 1)
-integ.step(5000)                                   # warm-up: graphs captured, pair list tuned
+integ.step(5000)                                   # warm-up: graphs captured
+while not openmm_opt.list_tuned(c): integ.step(500)   # (the pair list's timing done: the settings the benchmark runs)
 c.getState(getEnergy=True)
 nv = nvtx()
 if nv: nv.nvtxRangePushA(b'profile')

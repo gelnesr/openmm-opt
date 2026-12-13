@@ -609,7 +609,8 @@ __global__ void ommIn(int n, const P* pos, const float4* corr, const int* atomIn
             bad = !(dx * dx + dy * dy + dz * dz < X.far2);
         }
         if (bad) {
-            if (X.blown) *X.blown = 1;
+            if (from) { const float4 r = from[a]; omm::markBlown(X.blown, a, pq.x, pq.y, pq.z, r.x, r.y, r.z); }
+            else omm::markBlown(X.blown, a, pq.x, pq.y, pq.z, 0.f, 0.f, 0.f);
             if (from) { const float4 r = from[a]; pq.x = r.x; pq.y = r.y; pq.z = r.z; } else pq.x = pq.y = pq.z = 0.f;
             x = pq.x; y = pq.y; z = pq.z;
         }

@@ -22,7 +22,7 @@ __global__ void ommNativeIn(int n, const int* internal, const P* posq, const flo
         x[i] = r; v[i] = make_double3(u.x, u.y, u.z);
         float3 e = make_float3((float)r.x, (float)r.y, (float)r.z);
         if (!(fabsf(e.x) < 1e6f && fabsf(e.y) < 1e6f && fabsf(e.z) < 1e6f)) {
-            *blown = 1;
+            omm::markBlown(blown, i, e.x, e.y, e.z, 0.f, 0.f, 0.f);
             e = make_float3(0.f, 0.f, 0.f);
         }
         *(float3*)&out[i] = e;   // (its w, the charge, as it is)

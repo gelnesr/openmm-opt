@@ -1356,7 +1356,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
                 // (a move the graph's last step: the list is rebuilt after an accepted one by the step that follows,
                 // which may be any - a re-sort there, whichever way the move went)
                 if ((phase + len) % baroFreq == 0) *shared->links[0]->sinceSort = OMM_RESORT;
-                baroStale = true;
+                baroStale = true; shared->links[0]->nb->deviceBox = true;   // (Nonbonded::mirrorDeviceBox)
             }
             if (dev) sinceMove = (phase + len) % baroFreq;
             if (native) { nat.chain = len % 2 == 0; nat.sortAt = *shared->links[0]->sinceSort; }
@@ -1370,7 +1370,22 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
             }
             // (the force's flags - a list or spread tile past its room - every few graphs: a synchronisation, ~0.1% of
             // the run)
-            ++launches; sinceCheck += len; const bool checkNow = !shared->links.empty() && sinceCheck >= 4 * K;
+            ++launches; sinceCheck += len;
+            // (tests only, OPENMM_OPT_CHECK_EACH: the flags after every graph, and the step and the list timing's state
+            // said with a blown run's error - where a NaN begins)
+            const bool checkNow = !shared->links.empty() && (sinceCheck >= 4 * K || checkEach);
+            if (checkEach && checkNow) {
+                CK(cudaStreamSynchronize(gs)); int z = 0;
+                CK(cudaMemcpy(&z, shared->links[0]->nb->blown, 4, cudaMemcpyDeviceToHost));
+                const bool ci = tune.i < tune.cand.size();
+                if (z)
+                    fprintf(stderr,
+                        "openmm-opt: blown in the graph of steps %lld-%lld (list timing: state %d stage %d candidate %zu, "
+                        "skins %.3f / %.3f cap %d, applied at step %lld; warm %d)\n",
+                        (long long)context.getStepCount(), (long long)context.getStepCount() + len, tune.state,
+                        tune.stage, tune.i, ci ? tune.cand[tune.i][0] : 0.0, ci ? tune.cand[tune.i][1] : 0.0,
+                        ci ? (int)tune.cand[tune.i][2] : 0, tune.appliedAt, warm);
+            }
             if (checkNow) {
                 sinceCheck = 0; CK(cudaStreamSynchronize(gs));
                 if (spanDue) { spanDue = false; nativeSpanRead(); }   // (an earlier call's span, read with the flags)
@@ -1404,6 +1419,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
             }
             // (as the run's last step would have left it: OmmForce.cu)
             for (OmmLink* l : shared->links) *l->seenReorder = cu.getStepsSinceReorder() - 1;
+            stepNow = context.getStepCount();
             if (tuning) {
                 if (tune.state == 0) {
                     int c; shared->links[0]->getList(tune.base[0], tune.base[1], c); tune.base[2] = c;

@@ -458,6 +458,42 @@ for mode in ('device', 'openmm') if want('npt-forces') else ():
            f'(rebuilt against rebuilt {wctl:.1e}), energy within {edif:.3f} kJ/mol')
     del c, integ
 
+if want('npt-tuning'):
+    # the list's settings changed by its timing in the middle of an NPT run whose moves are on the device: the forces
+    # every 20 steps against a fresh context's at the same box and positions. A change of skins uploaded the host's copy
+    # of the pair constants - the box in it as the host last read it, older than the moves' - and the pairs ran on that
+    # box until the next accepted move (JAC from rest went to NaN in 2 runs of 100: Nonbonded::mirrorDeviceBox). The
+    # control is the same run with the timing off: what a fresh context's own list and order give.
+    sb, _ = build(barostat=True)
+    fu = u.kilojoule_per_mole / u.nanometer
+    rel = lambda x, y: np.sqrt(((x - y) ** 2).sum() / (y ** 2).sum())
+    def records(tune):
+        c, integ = ctx(sb, tune=tune); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities())
+        rec = []
+        for blk in range(400):
+            integ.step(20)
+            st = c.getState(getPositions=True, getForces=True)
+            rec.append((st.getPeriodicBoxVectors(), st.getPositions(asNumpy=True), arr(st.getForces(asNumpy=True), fu)))
+        tuned = omm_openmm.list_tuned(c) if tune else None
+        del c, integ
+        return rec, tuned
+    runs = {t: records(t) for t in (True, False)}
+    c, integ = ctx(S)   # (no barostat, no timing: each record's box and positions set, its list built there)
+    def errs(rec):
+        out = []
+        for box, pos, f in rec:
+            c.setPeriodicBoxVectors(*box); c.setPositions(pos)
+            out.append(rel(f, arr(c.getState(getForces=True).getForces(asNumpy=True), fu)))
+        return out
+    et, ec = errs(runs[True][0]), errs(runs[False][0])
+    del c, integ
+    vol = lambda b: b[0][0].value_in_unit(u.nanometer) * b[1][1].value_in_unit(u.nanometer) * b[2][2].value_in_unit(u.nanometer)
+    v0, v1 = vol(runs[True][0][0][0]), vol(runs[True][0][-1][0])
+    bar = 3 * wmax(ec) + 1e-6; bad = sum(not e <= bar for e in et)
+    report('npt-tuning', bad == 0 and abs(v1 - v0) > 1e-3,
+           f'list timing over 8000 NPT steps (volume {v0:.2f} -> {v1:.2f} nm^3, timing done: {runs[True][1]}): forces every 20 '
+           f'steps against a fresh context at that box, worst rel RMS {wmax(et):.1e} (timing off {wmax(ec):.1e}), {bad} of 400 past 3x')
+
 if want('barostat-move'):
     # the device's move (OmmBarostat.cuh) against the same move made from the host.
     def scaled(x, mols, f):
