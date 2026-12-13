@@ -25,22 +25,22 @@ the `openmm_opt` Python package, so there is nothing else to install.
 
 ## Speed
 
-With its integrator, openmm-opt runs **2.4–3.2× faster than stock OpenMM** (8.2 and 8.4) on an A100:
+With its integrator, openmm-opt runs **2.4–3.3× faster than stock OpenMM** (8.2 and 8.4) on an A100:
 
 <img alt="Speedup over stock OpenMM for openmm-opt on DHFR, JAC, ApoA1, Cellulose and STMV, NPT and NVT, on OpenMM 8.4, and on OpenMM 8.2 (hatched)" src="docs/speed.svg">
 
 | system | ensemble | stock (µs/step) | openmm-opt (µs/step) | speedup |
 |---|---|---|---|---|
-| DHFR (23,558 atoms) | NPT | 338.0 | 113.3 | 2.98× |
-| DHFR | NVT | 281.6 | 103.6 | 2.72× |
-| JAC (23,558 atoms) | NPT | 338.1 | 112.2 | 3.01× |
-| JAC | NVT | 278.1 | 101.0 | 2.75× |
-| ApoA1 (92,224 atoms) | NPT | 908.3 | 343.5 | 2.64× |
-| ApoA1 | NVT | 772.6 | 316.5 | 2.44× |
-| Cellulose (408,609 atoms) | NPT | 3366.5 | 1260.8 | 2.67× |
-| Cellulose | NVT | 2884.2 | 1171.4 | 2.46× |
-| STMV (1,067,095 atoms) | NPT | 10137.9 | 3350.9 | 3.03× |
-| STMV | NVT | 8143.2 | 3080.5 | 2.64× |
+| DHFR (23,558 atoms) | NPT | 350.3 | 114.1 | 3.07× |
+| DHFR | NVT | 286.5 | 105.1 | 2.73× |
+| JAC (23,558 atoms) | NPT | 349.2 | 110.4 | 3.16× |
+| JAC | NVT | 282.9 | 101.7 | 2.78× |
+| ApoA1 (92,224 atoms) | NPT | 935.8 | 341.0 | 2.74× |
+| ApoA1 | NVT | 789.1 | 317.2 | 2.49× |
+| Cellulose (408,609 atoms) | NPT | 3307.5 | 1261.4 | 2.62× |
+| Cellulose | NVT | 2902.6 | 1175.5 | 2.47× |
+| STMV (1,067,095 atoms) | NPT | 10066.9 | 3200.3 | 3.15× |
+| STMV | NVT | 8190.4 | 3020.9 | 2.71× |
 
 Speedup over stock OpenMM 8.4 on the same machine; higher is faster. The benchmarks follow OpenMM's standard
 benchmarking, with the systems and settings of OpenMM's own benchmark script (`examples/benchmark.py`):
@@ -56,16 +56,16 @@ On OpenMM 8.2 (conda-forge, CUDA 11.8; the hatched bars, against stock 8.2), the
 
 | system | ensemble | stock (µs/step) | openmm-opt (µs/step) | speedup |
 |---|---|---|---|---|
-| DHFR | NPT | 352.3 | 110.9 | 3.18× |
-| DHFR | NVT | 284.9 | 101.4 | 2.81× |
-| JAC | NPT | 343.5 | 108.9 | 3.15× |
-| JAC | NVT | 274.7 | 97.8 | 2.81× |
-| ApoA1 | NPT | 957.2 | 340.8 | 2.81× |
-| ApoA1 | NVT | 771.5 | 312.5 | 2.47× |
-| Cellulose | NPT | 3363.1 | 1251.7 | 2.69× |
-| Cellulose | NVT | 2805.3 | 1155.8 | 2.43× |
-| STMV | NPT | 10204.6 | 3326.3 | 3.07× |
-| STMV | NVT | 8245.8 | 3044.0 | 2.71× |
+| DHFR | NPT | 355.8 | 112.0 | 3.18× |
+| DHFR | NVT | 282.9 | 101.9 | 2.78× |
+| JAC | NPT | 362.3 | 108.5 | 3.34× |
+| JAC | NVT | 278.3 | 97.8 | 2.85× |
+| ApoA1 | NPT | 968.0 | 337.1 | 2.87× |
+| ApoA1 | NVT | 789.4 | 313.7 | 2.52× |
+| Cellulose | NPT | 3455.1 | 1232.2 | 2.80× |
+| Cellulose | NVT | 2835.9 | 1156.5 | 2.45× |
+| STMV | NPT | 10334.8 | 3170.1 | 3.26× |
+| STMV | NVT | 8242.4 | 2974.1 | 2.77× |
 
 Relative RMS force error on DHFR at cutoff 1.0 against stock PME at 1e-6 in double precision: stock PME 5.71e-4,
 openmm-opt 2.75e-4.
