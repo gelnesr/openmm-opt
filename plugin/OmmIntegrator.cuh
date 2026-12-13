@@ -793,7 +793,8 @@ private:
     }
     void tuneDone() {
         tune.state = 2; tuneApply(tune.bestC);
-        if (std::getenv("OPENMM_OPT_TUNE_SAY"))   // (tests only: the confirmation's times)
+        // (tests only: the confirmation's times - none when there was nothing to confirm)
+        if (std::getenv("OPENMM_OPT_TUNE_SAY") && tune.stage == 3)
             for (size_t k = 0; k < tune.conf.size(); k++)
                 fprintf(stderr, "openmm-opt: list confirmation: skins %.3f / %.3f, cap %d: %.2f us a step%s\n",
                     tune.conf[k][0], tune.conf[k][1], (int)tune.conf[k][2],

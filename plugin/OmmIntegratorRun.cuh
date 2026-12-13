@@ -1334,8 +1334,8 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
                 cu.restoreDefaultQueue();
 #endif
                 // (omm-md's loop below NATIVE_PRIORITY_MIN atoms without the streams' priorities, as md.cu's graph:
-                // with them the mesh runs beside the pairs and both slow - ApoA1 566 against 580; from there with them
-                // - Cellulose 148.6 against 145.5)
+                // with them the mesh runs beside the pairs and both slow - ApoA1 566 against 580, and again on the split
+                // cutoff: NVT 317 against 324, NPT 340 against 347; from there with them - Cellulose 1169 against 1186)
                 if (!ok || e != cudaSuccess ||
                     instantiateGraph(&graph, g, !(native && n < NATIVE_PRIORITY_MIN)) != cudaSuccess) {
                     cudaGetLastError(); if (g) cudaGraphDestroy(g); graphs.erase(key); dropGraphs(); graphable = false;
