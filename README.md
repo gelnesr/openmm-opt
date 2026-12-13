@@ -1,0 +1,215 @@
+# openmm-opt
+
+Faster OpenMM on NVIDIA GPUs, as a plugin for a stock OpenMM. Install it next to OpenMM and existing scripts run
+faster without changes. To get the full speedup, change one line to use its integrator.
+
+openmm-opt was inspired by the [colabfold-cuda](https://github.com/sokrypton/colabfold-cuda) effort and its
+implementation of omm, a CUDA MD engine for OpenMM systems, on which it is built.
+
+What it does:
+- computes OpenMM's own `NonbondedForce` with ESP electrostatics (Ewald summation with prolate spheroidal windows,
+  arXiv:2505.09727) in place of PME, with its own pair list, so scripts run unchanged (the drop-in);
+- offers a `LangevinMiddleIntegrator` that replays whole runs of steps, forces included, as CUDA graphs;
+- makes Monte Carlo barostat moves on the GPU.
+
+It was built to bring that speed to the OpenMM installs people already have: the versions on university clusters and
+HPC systems, and older environments (OpenMM 8.1 or later, CUDA 11.7 or later), without rewriting simulation code.
+
+Everything is included in this repository: `pip install .` compiles the GPU code into an OpenMM plugin and installs
+the `openmm_opt` Python package, so there is nothing else to install.
+
+> **Status: early.** Tested on an A100 with OpenMM 8.2 (conda-forge, CUDA 11.8): the tests pass, temperature and
+> volume match stock, and forces are about twice as accurate as stock PME at its default tolerance (relative RMS error
+> 2.75e-4 against 5.71e-4 on DHFR). Benchmarked on OpenMM 8.4 (pip, CUDA 13) as well. Not yet tested on other GPUs or
+> in long production runs.
+
+## Speed
+
+With its integrator, openmm-opt runs **2.4–3.2× faster than stock OpenMM** (8.2 and 8.4) on an A100:
+
+<img alt="Speedup over stock OpenMM for openmm-opt on DHFR, JAC, ApoA1, Cellulose and STMV, NPT and NVT, on OpenMM 8.4, and on OpenMM 8.2 (hatched)" src="docs/speed.svg">
+
+| system | ensemble | stock (µs/step) | openmm-opt (µs/step) | speedup |
+|---|---|---|---|---|
+| DHFR (23,558 atoms) | NPT | 338.0 | 113.3 | 2.98× |
+| DHFR | NVT | 281.6 | 103.6 | 2.72× |
+| JAC (23,558 atoms) | NPT | 338.1 | 112.2 | 3.01× |
+| JAC | NVT | 278.1 | 101.0 | 2.75× |
+| ApoA1 (92,224 atoms) | NPT | 908.3 | 343.5 | 2.64× |
+| ApoA1 | NVT | 772.6 | 316.5 | 2.44× |
+| Cellulose (408,609 atoms) | NPT | 3366.5 | 1260.8 | 2.67× |
+| Cellulose | NVT | 2884.2 | 1171.4 | 2.46× |
+| STMV (1,067,095 atoms) | NPT | 10137.9 | 3350.9 | 3.03× |
+| STMV | NVT | 8143.2 | 3080.5 | 2.64× |
+
+Speedup over stock OpenMM 8.4 on the same machine; higher is faster. The benchmarks follow OpenMM's standard
+benchmarking, with the systems and settings of OpenMM's own benchmark script (`examples/benchmark.py`):
+DHFR in amber99sb and ApoA1 in amber14 from OpenMM's benchmark files, cutoff 0.9 nm, Ewald tolerance 5e-4, HBonds,
+hydrogen mass 1.5 amu, 4 fs, Langevin middle at 300 K and 1/ps, the CMMotionRemover every step, velocities from zero,
+3,000 steps timed after 500, repeated until two runs agree within 5%; NPT adds a Monte Carlo barostat at 1 bar every 25
+steps. JAC (Joint AMBER–CHARMM, lighter in the figure) is the same DHFR system from the Amber20 benchmark suite's
+prmtop/inpcrd files, at the same settings; Cellulose and STMV (satellite tobacco mosaic virus) are from the same suite,
+also at the same settings. OpenMM 8.4 (pip, CUDA 13 runtime), A100-SXM4-80GB, mixed precision. Stock ran with
+`DeterministicForces` (about 1% of its speed); openmm-opt did not, and is timed after its pair-list timing.
+
+On OpenMM 8.2 (conda-forge, CUDA 11.8; the hatched bars, against stock 8.2), the same benchmark:
+
+| system | ensemble | stock (µs/step) | openmm-opt (µs/step) | speedup |
+|---|---|---|---|---|
+| DHFR | NPT | 352.3 | 110.9 | 3.18× |
+| DHFR | NVT | 284.9 | 101.4 | 2.81× |
+| JAC | NPT | 343.5 | 108.9 | 3.15× |
+| JAC | NVT | 274.7 | 97.8 | 2.81× |
+| ApoA1 | NPT | 957.2 | 340.8 | 2.81× |
+| ApoA1 | NVT | 771.5 | 312.5 | 2.47× |
+| Cellulose | NPT | 3363.1 | 1251.7 | 2.69× |
+| Cellulose | NVT | 2805.3 | 1155.8 | 2.43× |
+| STMV | NPT | 10204.6 | 3326.3 | 3.07× |
+| STMV | NVT | 8245.8 | 3044.0 | 2.71× |
+
+Relative RMS force error on DHFR at cutoff 1.0 against stock PME at 1e-6 in double precision: stock PME 5.71e-4,
+openmm-opt 2.75e-4.
+
+## Install
+
+You need a CUDA toolkit with `nvcc` (11.7 or later; the same major version as the environment's CUDA runtime, which the build checks), and OpenMM **8.1 or later** with its CUDA platform and C++
+headers. conda-forge's `openmm` has both. There's no need to upgrade an existing install: the build checks which
+API your OpenMM has and compiles the matching code (on 8.1/8.2: OpenMM's stream in place of the newer compute
+queues, no `SymmetrySite`, the older barostat and, on 8.1, `copyParametersToContext` signatures).
+
+The build also needs CMake 3.24+ (`pip install cmake`, or a cluster module) and `scikit-build-core`, and a host gcc
+that your `nvcc` accepts (CUDA 11.x: gcc 11 or older). conda-forge's `cudatoolkit` has no `nvcc`: on a cluster, load
+a CUDA module of the same major version as the env's runtime. The compiler is only needed to build; the plugin then
+runs on the env's own CUDA libraries.
+
+```bash
+conda install -c conda-forge openmm
+pip install scikit-build-core "cmake>=3.24"
+pip install --no-build-isolation .
+```
+
+A full build compiles one large file for several GPU architectures and takes a few minutes. For a quicker test build
+for one GPU: `pip install --no-build-isolation . -Ccmake.define.CMAKE_CUDA_ARCHITECTURES=80-real` (80 = A100).
+
+`--no-build-isolation` makes the plugin build against the OpenMM in your environment, the one it will load into.
+
+One build covers every GPU from Turing on:
+- machine code for RTX 20/30/40, A100 and H100;
+- PTX for newer GPUs, which the driver compiles the first time it runs. RTX 50 is covered this way, or gets machine
+  code when built with CUDA 12.8+.
+
+## Use
+
+**Drop-in (no script changes).** Once it's installed, any script that does `import openmm` loads the plugin. On
+the CUDA platform, every `NonbondedForce` is then computed by the plugin's engine.
+
+Where the plugin can't take a force, OpenMM's own kernel computes it and a line on stderr says why. That happens with
+several GPUs, or when the accuracy asked for is past its reach (an Ewald tolerance under 1e-7).
+
+**Full speed (one line).** Step with openmm-opt's integrator, which keeps whole runs of steps on the GPU. Change one import:
+
+```python
+from openmm_opt import LangevinMiddleIntegrator   # in place of: from openmm import LangevinMiddleIntegrator
+integrator = LangevinMiddleIntegrator(300 * kelvin, 1 / picosecond, 4 * femtoseconds)
+```
+
+It takes the same arguments as OpenMM's (with or without units, OpenMM's keyword names too) and has the same methods:
+`getTemperature`/`setTemperature` (a heating ramp works), `getFriction`/`setFriction`, `getRandomNumberSeed`/
+`setRandomNumberSeed`, plus everything `openmm.Integrator` has. It never breaks a script: on a platform other than
+CUDA, or a System openmm-opt's integrator can't take, OpenMM's own LangevinMiddle kernel steps the context (one line on stderr says
+why); if the plugin isn't installed or doesn't load, you get `openmm.LangevinMiddleIntegrator` with a warning.
+
+It takes OpenMM's force fields, constraints (HBonds, AllBonds, HAngles), `CMMotionRemover` and Monte Carlo
+barostats. `openmm_opt.VerletIntegrator` and `openmm_opt.NoseHooverIntegrator` work the same way.
+
+**Checking it's active:**
+
+```python
+import openmm, openmm_opt
+print(openmm_opt.loaded())
+```
+
+`OPENMM_OPT_DISABLE=1` leaves OpenMM stock in that process, for comparisons in the same environment.
+
+**A known limit.** An integrator that comes back from OpenMM rather than from your own variable
+(`context.getIntegrator()`, `XmlSerializer.clone()` or `deserialize()`) is OpenMM's base class, not openmm-opt's Python
+wrapper. It still steps with openmm-opt, but the wrapper's own methods and unit handling are not on it. Keep a
+reference to the integrator you made.
+
+## What changes in the results
+
+- **Electrostatics are ESP, not PME.** Forces match OpenMM's PME to within the Ewald error tolerance you set, which
+  is the same contract OpenMM's PME has.
+  - Results are not bitwise identical to stock OpenMM.
+  - Energies follow OpenMM's convention for a system with a net charge: like OpenMM's PME, the reported energy leaves
+    out the neutralising background term at the Ewald parameter OpenMM would use. So it matches stock at the same
+    settings, and, as in stock, it shifts with the tolerance (e.g. ~6 kJ/mol between 5e-4 and 1e-6 for a protein with
+    a net charge of -11). Forces are unaffected.
+- **Smooth at the cutoff.** The split between the pair kernel and the mesh is built so that both a pair's energy and
+  its force go continuously to zero at the cutoff (the force's jump there is ~1e-8 of qq/rc^2; OpenMM's PME at its default
+  tolerance jumps by 3.2e-3 in force and 2.0e-4 in energy). This helps energy conservation in long runs, and costs ~4% in
+  force error (still under the tolerance).
+- **Coulomb's real space is shorter than your cutoff.** At a cutoff of 0.9 nm or more and the default tolerance,
+  electrostatics are split at 0.7 nm between the pair kernel and a finer mesh. Lennard-Jones still runs to your cutoff.
+  The Coulomb sum is the same; only where it is split changes. This is both faster and more accurate than splitting at
+  the cutoff: on an A100, the relative RMS force error is 2.75e-4 instead of 3.35e-4 on DHFR and 2.22e-4 instead of
+  2.78e-4 on ApoA1 (stock PME at 5e-4: 5.71e-4 and 4.93e-4). It is off for LJPME, double precision and reaction field.
+- **Pair-list timing.** openmm-opt's integrator tunes its pair-list settings by timing the first graphs of a run, so the
+  last digits of the forces can differ from run to run. For repeatable runs pass
+  `openmm_opt.LangevinMiddleIntegrator(..., tune_list=False)`. In the step-hook build, the CUDA platform's
+  `DeterministicForces` property turns the tuning off.
+
+## The step hook (optional)
+
+A plugin can't change how `openmm.LangevinMiddleIntegrator.step()` loops, so drop-in mode gets openmm-opt's force but takes
+steps one at a time. `patches/openmm-step-hook.patch` (against OpenMM 8.6.1, API only) adds the hook that lets a
+plugin take many steps at once. Build OpenMM with it, and openmm-opt detects it at build time: then the standard
+`LangevinMiddleIntegrator` runs openmm-opt's graphs too, with no script changes. The plan is to propose the hook upstream.
+
+The patch adds virtual methods to two of OpenMM's kernel classes, which changes their binary layout. Every plugin
+loaded into a patched OpenMM must be built against the patched headers, openmm-opt included. A plugin built against
+stock OpenMM can crash in a patched one.
+
+## Tests
+
+The tests need a CUDA GPU and the installed plugin (they import `openmm_opt`, as your scripts would).
+
+`tests/test_dropin.py` is the main one. It runs the same production-style script three ways in one process: stock
+OpenMM, with the plugin (drop-in), and with `from openmm_opt import LangevinMiddleIntegrator`. The script loads its
+System from XML, runs an `app.Simulation` with unit arguments, and writes a StateDataReporter CSV and a DCD every
+100 ps. It checks forces against stock, temperature and volume, and `setTemperature` mid-run, and prints ns/day for
+each arm:
+
+```bash
+python -u tests/test_dropin.py          # NPT
+python -u tests/test_dropin.py --nvt    # no barostat
+```
+
+The other scripts come from omm: `test_parity.py` (forces and energies against OpenMM), `test_integrator.py`,
+`test_npt.py` and `test_plugin.py`. Run them as `python tests/test_parity.py --system=dhfr`.
+
+## Acknowledgements
+
+openmm-opt is a plugin for [OpenMM](https://openmm.org), and depends on it throughout: it loads through OpenMM's plugin
+API, takes its Systems, force fields and parameters from OpenMM, hands anything it can't compute back to OpenMM's own
+kernels, and is tested against them. Please cite OpenMM in work that uses openmm-opt.
+
+openmm-opt is built on **omm**, Sergey Ovchinnikov's CUDA MD engine from
+[colabfold-cuda](https://github.com/sokrypton/colabfold-cuda). The engine (`src/`), most of the plugin (`plugin/`)
+and several tests started as omm's code (colabfold-cuda commit e401c16). openmm-opt adds:
+- the drop-in layer, so OpenMM's own `NonbondedForce` is computed by the engine and existing scripts need no changes,
+  and the optional step hook for OpenMM itself (`patches/`);
+- builds against OpenMM 8.1 or later (the build detects the API it has) and CUDA 11.7 or later, as a pip package with
+  OpenMM-compatible Python integrators (units, OpenMM's keyword names, Verlet and Nose-Hoover too) that fall back to
+  OpenMM's own when they can't take a System;
+- a split between the pair kernel and the mesh whose force and energy go smoothly to zero at the cutoff;
+- speed for the way OpenMM's `Simulation` steps (10 steps a call): graphs chained from one call to the next without
+  a re-sort or a wait on the host, barostat moves placed where the list is already fresh, and a constraint and
+  integration kernel that runs four threads per unit;
+- fixes, among them: GPUs in exclusive-process mode, waters split across the box edge, pairs lost in triclinic boxes,
+  the barostat's handling of non-finite energies, Nose-Hoover state in checkpoints, and parameter updates.
+
+## Licence
+
+openmm-opt's own work is Coffee-Ware. omm keeps its Beer-Ware notice, and OpenMM its own licences. See
+[LICENSE](LICENSE).

@@ -1,0 +1,21 @@
+[build-system]
+requires = ["scikit-build-core>=0.9"]
+build-backend = "scikit_build_core.build"
+
+[project]
+name = "openmm-opt"
+version = "0.1.0"
+description = "Faster OpenMM on CUDA GPUs: a plugin for stock OpenMM (omm's ESP electrostatics, pair list and graph-stepped integrator)"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.9"
+dependencies = ["openmm>=8.1", "numpy"]
+
+[tool.scikit-build]
+cmake.version = ">=3.24"
+wheel.packages = ["python/openmm_opt"]
+# the plugin links against the OpenMM already installed in this environment: build in it, not in an isolated one
+build.verbose = false
+
+[tool.scikit-build.cmake.define]
+CMAKE_BUILD_TYPE = "Release"
