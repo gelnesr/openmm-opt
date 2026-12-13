@@ -1,0 +1,186 @@
+From 362bf1f25cb6174f1fd1fdae020853cbea9bd932 Mon Sep 17 00:00:00 2001
+From: Gina El Nesr <gelnesr@stanford.edu>
+Date: Wed, 9 Dec 2026 14:46:03 -0800
+Subject: [PATCH] API hooks for kernel plugins: batch LangevinMiddle steps,
+ stateChanged/checkpoint to the step kernel, NonbondedForce stepBegins
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ olla/include/openmm/Kernel.h                  |  6 +++
+ olla/include/openmm/kernels.h                 | 38 +++++++++++++++++++
+ .../include/openmm/LangevinMiddleIntegrator.h |  9 +++++
+ .../openmm/internal/NonbondedForceImpl.h      |  4 +-
+ openmmapi/src/LangevinMiddleIntegrator.cpp    | 18 +++++++++
+ openmmapi/src/NonbondedForceImpl.cpp          |  5 +++
+ 6 files changed, 77 insertions(+), 3 deletions(-)
+
+diff --git a/olla/include/openmm/Kernel.h b/olla/include/openmm/Kernel.h
+index f080412..7038dff 100644
+--- a/olla/include/openmm/Kernel.h
++++ b/olla/include/openmm/Kernel.h
+@@ -75,6 +75,12 @@ public:
+      * Get the name of this Kernel.
+      */
+     std::string getName() const;
++    /**
++     * openmm-opt: whether this Kernel wraps a KernelImpl (a default-constructed one does not).
++     */
++    bool isValid() const {
++        return impl != NULL;
++    }
+     /**
+      * Get the object which implements this Kernel.
+      */
+diff --git a/olla/include/openmm/kernels.h b/olla/include/openmm/kernels.h
+index ac47f4c..a2fba3b 100644
+--- a/olla/include/openmm/kernels.h
++++ b/olla/include/openmm/kernels.h
+@@ -66,6 +66,7 @@
+ #include "openmm/RMSDForce.h"
+ #include "openmm/NonbondedForce.h"
+ #include "openmm/System.h"
++#include "openmm/State.h"
+ #include "openmm/VariableLangevinIntegrator.h"
+ #include "openmm/VariableVerletIntegrator.h"
+ #include "openmm/VerletIntegrator.h"
+@@ -685,6 +686,13 @@ public:
+      * @param nz      the number of grid points along the Z axis
+      */
+     virtual void getLJPMEParameters(double& alpha, int& nx, int& ny, int& nz) const = 0;
++    /**
++     * openmm-opt: called from NonbondedForceImpl::updateContextState() as each step begins.  A kernel that keeps
++     * state across steps (a neighbor list it checks itself) can tell a step from positions set from outside.
++     * The default does nothing.
++     */
++    virtual void stepBegins() {
++    }
+ };
+ 
+ /**
+@@ -1417,6 +1425,36 @@ public:
+      * @param integrator the LangevinMiddleIntegrator this kernel is being used for
+      */
+     virtual double computeKineticEnergy(ContextImpl& context, const LangevinMiddleIntegrator& integrator) = 0;
++    /**
++     * openmm-opt: take several whole steps at once (force evaluations, barostat and CMMotionRemover included), as
++     * LangevinMiddleIntegrator::step() would.  Return false, having done nothing, to have step() take them one at a
++     * time; the default always does.
++     *
++     * @param context    the context in which to execute this kernel
++     * @param integrator the LangevinMiddleIntegrator this kernel is being used for
++     * @param steps      the number of steps to take
++     */
++    virtual bool executeSteps(ContextImpl& context, const LangevinMiddleIntegrator& integrator, int steps) {
++        return false;
++    }
++    /**
++     * openmm-opt: the integrator's stateChanged(), passed on: something outside the integrator changed this part
++     * of the context's state.  The default does nothing.
++     */
++    virtual void stateChanged(State::DataType changed) {
++    }
++    /**
++     * openmm-opt: write any state of the kernel's own that a checkpoint must keep (after everything else in the
++     * checkpoint).  The default writes nothing.
++     */
++    virtual void createCheckpoint(std::ostream& stream) const {
++    }
++    /**
++     * openmm-opt: read what createCheckpoint() wrote.  The stream may end before it (a checkpoint from a build
++     * whose kernel wrote nothing); the default reads nothing.
++     */
++    virtual void loadCheckpoint(std::istream& stream) {
++    }
+ };
+ 
+ /**
+diff --git a/openmmapi/include/openmm/LangevinMiddleIntegrator.h b/openmmapi/include/openmm/LangevinMiddleIntegrator.h
+index 13a5b41..92d814d 100644
+--- a/openmmapi/include/openmm/LangevinMiddleIntegrator.h
++++ b/openmmapi/include/openmm/LangevinMiddleIntegrator.h
+@@ -117,6 +117,15 @@ public:
+      */
+     void step(int steps);
+ protected:
++    /**
++     * openmm-opt: passed on to the step kernel (see IntegrateLangevinMiddleStepKernel::stateChanged()).
++     */
++    void stateChanged(State::DataType changed);
++    /**
++     * openmm-opt: the step kernel's own state (see IntegrateLangevinMiddleStepKernel::createCheckpoint()).
++     */
++    void createCheckpoint(std::ostream& stream) const;
++    void loadCheckpoint(std::istream& stream);
+     /**
+      * This will be called by the Context when it is created.  It informs the Integrator
+      * of what context it will be integrating, and gives it a chance to do any necessary initialization.
+diff --git a/openmmapi/include/openmm/internal/NonbondedForceImpl.h b/openmmapi/include/openmm/internal/NonbondedForceImpl.h
+index afeac29..1859d87 100644
+--- a/openmmapi/include/openmm/internal/NonbondedForceImpl.h
++++ b/openmmapi/include/openmm/internal/NonbondedForceImpl.h
+@@ -53,9 +53,7 @@ public:
+     const NonbondedForce& getOwner() const {
+         return owner;
+     }
+-    void updateContextState(ContextImpl& context, bool& forcesInvalid) {
+-        // This force field doesn't update the state directly.
+-    }
++    void updateContextState(ContextImpl& context, bool& forcesInvalid);
+     double calcForcesAndEnergy(ContextImpl& context, bool includeForces, bool includeEnergy, int groups);
+     std::map<std::string, double> getDefaultParameters();
+     std::vector<std::string> getKernelNames();
+diff --git a/openmmapi/src/LangevinMiddleIntegrator.cpp b/openmmapi/src/LangevinMiddleIntegrator.cpp
+index bb624e7..290c0f8 100644
+--- a/openmmapi/src/LangevinMiddleIntegrator.cpp
++++ b/openmmapi/src/LangevinMiddleIntegrator.cpp
+@@ -75,6 +75,21 @@ vector<string> LangevinMiddleIntegrator::getKernelNames() {
+     return {IntegrateLangevinMiddleStepKernel::Name()};
+ }
+ 
++void LangevinMiddleIntegrator::stateChanged(State::DataType changed) {
++    if (context != NULL && kernel.isValid())
++        kernel.getAs<IntegrateLangevinMiddleStepKernel>().stateChanged(changed);
++}
++
++void LangevinMiddleIntegrator::createCheckpoint(std::ostream& stream) const {
++    if (context != NULL && kernel.isValid())
++        kernel.getAs<IntegrateLangevinMiddleStepKernel>().createCheckpoint(stream);
++}
++
++void LangevinMiddleIntegrator::loadCheckpoint(std::istream& stream) {
++    if (context != NULL && kernel.isValid())
++        kernel.getAs<IntegrateLangevinMiddleStepKernel>().loadCheckpoint(stream);
++}
++
+ double LangevinMiddleIntegrator::computeKineticEnergy() {
+     return kernel.getAs<IntegrateLangevinMiddleStepKernel>().computeKineticEnergy(*context, *this);
+ }
+@@ -86,6 +101,9 @@ bool LangevinMiddleIntegrator::kineticEnergyRequiresForce() const {
+ void LangevinMiddleIntegrator::step(int steps) {
+     if (context == NULL)
+         throw OpenMMException("This Integrator is not bound to a context!");  
++    // openmm-opt: a kernel may take all the steps at once (on CUDA, omm's: plugins/omm).
++    if (kernel.getAs<IntegrateLangevinMiddleStepKernel>().executeSteps(*context, *this, steps))
++        return;
+     for (int i = 0; i < steps; ++i) {
+         context->updateContextState();
+         context->calcForcesAndEnergy(true, false, getIntegrationForceGroups());
+diff --git a/openmmapi/src/NonbondedForceImpl.cpp b/openmmapi/src/NonbondedForceImpl.cpp
+index 2e7a91d..0aa45c9 100644
+--- a/openmmapi/src/NonbondedForceImpl.cpp
++++ b/openmmapi/src/NonbondedForceImpl.cpp
+@@ -139,6 +139,11 @@ void NonbondedForceImpl::initialize(ContextImpl& context) {
+     kernel.getAs<CalcNonbondedForceKernel>().initialize(context.getSystem(), owner);
+ }
+ 
++void NonbondedForceImpl::updateContextState(ContextImpl& context, bool& forcesInvalid) {
++    // This force doesn't update the state.  openmm-opt: tell the kernel a step is beginning.
++    kernel.getAs<CalcNonbondedForceKernel>().stepBegins();
++}
++
+ double NonbondedForceImpl::calcForcesAndEnergy(ContextImpl& context, bool includeForces, bool includeEnergy, int groups) {
+     bool includeDirect = (includeDirectSpace && (groups&(1<<forceGroup)) != 0);
+     bool includeReciprocal = ((groups&(1<<recipForceGroup)) != 0);
+-- 
+2.39.5 (Apple Git-154)
+
