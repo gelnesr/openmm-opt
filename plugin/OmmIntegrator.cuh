@@ -1067,7 +1067,7 @@ public:
     void executeIn(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
     double kineticEnergy();
     void retune() { tune = Tune{}; }
-    bool tunePending() const { return graphable && !(needLoop && !nativeOn()) && tuneOn && tune.state < 2 && !baro && !barostat && shared->links.size() == 1 && shared->links[0]->tunable && shared->links[0]->tunable(); }   // (the list's settings still being timed)   // (the next graphs time the list again, around the settings it has)
+    bool tunePending() const { return graphable && !(needLoop && !nativeOn()) && tuneOn && tune.state < 2 && (tuneNpt || (!baro && !barostat)) && shared->links.size() == 1 && shared->links[0]->tunable && shared->links[0]->tunable(); }   // (the list's settings still being timed)   // (the next graphs time the list again, around the settings it has)
     // a Nose-Hoover chain's state (its beads and scale: 17 doubles) for a checkpoint, and back
     bool nhGet(double* out) { if (!nhState) return false; ContextSelector selector(cu); CK(cudaStreamSynchronize(gs)); CK(cudaMemcpy(out, nhState, 17 * 8, cudaMemcpyDeviceToHost)); return true; }
     void nhSet(const double* in) { if (!nhState) return; ContextSelector selector(cu); CK(cudaStreamSynchronize(gs)); CK(cudaMemcpy(nhState, in, 17 * 8, cudaMemcpyHostToDevice)); }
@@ -1214,6 +1214,7 @@ private:
     // ~25 us a step of DHFR's 163)
     long long devCtx = -1, devNoise = -1; int sinceCheck = 0; bool spanDue = false;
     int n = 0, nunits = 0, warm = 0, K = 50, launches = 0, cmFreq = 0; bool graphable = true, tuneOn = true, vsites = false, nh = false;
+    const bool tuneNpt = !(std::getenv("OPENMM_OPT_TUNE_NPT") && std::atoi(std::getenv("OPENMM_OPT_TUNE_NPT")) == 0);   // (the list timed beside a barostat too: its moves' energies match a fresh list's at the timed skins - JAC 0.203/0.200, rms 0.0085 kJ/mol; tests only, OPENMM_OPT_TUNE_NPT=0: not timed with one)
     OmmBig big{}; size_t bigShared = 0; std::vector<void*> bigMem; std::function<void(const std::vector<Vec3>&)> bigBuild; OmmGrid grid{}; int gridTail[2] = {0, 0}, gridSteps = 0;   // (the constraint components past a water or a star: ommBigStep)
     void gridPairs(double tol) { const int extra = tol < 1e-5 ? (int)std::ceil(std::log10(1e-5 / std::max(tol, 1e-30)) / 0.65) : 0; grid.P[0] = std::min(OMM_GRIDW - 2, 6 + extra); grid.P[1] = std::min(OMM_GRIDW - 2, 5 + extra); }
     void checkBig() { int f = 0, g = 0; if (big.ncomp) CK(cudaMemcpy(&f, big.flag, 4, cudaMemcpyDeviceToHost)); if (grid.NC) CK(cudaMemcpy(&g, grid.flag, 4, cudaMemcpyDeviceToHost)); if (f || g) { int z = 0; if (f) CK(cudaMemcpy(big.flag, &z, 4, cudaMemcpyHostToDevice)); if (g) CK(cudaMemcpy(grid.flag, &z, 4, cudaMemcpyHostToDevice)); throw OpenMMException("openmm-opt: the constraints did not converge (to the constraint tolerance, in its passes): the time step, or a structure far from its constraints"); } }
@@ -3219,7 +3220,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(ContextImpl& context, const Omm
                 CK(cudaGraphDestroy(g));
             }
             CK(cudaGraphLaunch(graph, gs)); nat.used = native;
-            const bool tuning = tuneOn && tune.state < 2 && len == K && !baro && shared->links.size() == 1 && shared->links[0]->tunable && shared->links[0]->tunable();
+            const bool tuning = tuneOn && tune.state < 2 && len == K && (tuneNpt || !baro) && shared->links.size() == 1 && shared->links[0]->tunable && shared->links[0]->tunable();
             for (size_t i = 0; i < since.size(); i++) *shared->links[i]->sinceSort = sortFirst ? (native ? len - 1 : (len - 1) % OMM_RESORT) : since[i] + len;   // (omm-md's loop re-sorts only at a graph's start)
             if (moves) {
                 // (a move the graph's last step: the list is rebuilt after an accepted one by the step that follows, which
