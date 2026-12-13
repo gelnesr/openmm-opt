@@ -36,6 +36,6 @@ bs = omm_openmm.barostat_state(c) if a.integrator == 'omm' else None
 q = len(vols) // 4; d = [rho(v) for v in vols[q:]]
 # (the mean's error from blocks of the samples after the first quarter)
 nb_ = 8; blocks = [np.mean(d[i * len(d) // nb_:(i + 1) * len(d) // nb_]) for i in range(nb_)]
-print(f'  density after the first quarter {np.mean(d):.2f} +- {np.std(blocks) / np.sqrt(nb_ - 1):.2f} kg/m^3 (sd {np.std(d):.2f})' + (f"; device barostat: {bs['accepted']} of {bs['tried']} accepted, {bs['tight']} not taken, largest change {max(bs['volume_scale']):.3f} nm^3" if bs else ''))
+print(f'  density after the first quarter {np.mean(d):.2f} +- {np.std(blocks) / np.sqrt(nb_ - 1):.2f} kg/m^3 (sd {np.std(d):.2f})' + (f"; device barostat: {bs['accepted']} of {bs['tried']} accepted, {bs['tight']} not taken, trial size now {', '.join(f'{v:.3f}' for v in bs['volume_scale'])} nm^3 (an isotropic barostat's the first)" if bs else ''))
 print(f'{a.system} {a.arm} ({a.integrator}\'s integrator) NPT {a.kind}: {a.steps} steps {dt:.1f} s -> {a.steps*a.dt*1e-6/dt*86400:.1f} ns/day; volume {vols[0]:.2f} -> {vols[-1]:.2f} nm^3, '
       f'second half mean density {np.mean([rho(v) for v in vols[h:]]):.1f} kg/m^3, potential {np.mean(pes[h:]):.0f} kJ/mol', flush=True)
