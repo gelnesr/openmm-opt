@@ -1,9 +1,11 @@
 ----------------------------------------------------------------------------
-"THE COFFEE-WARE LICENSE" (Revision 1):
+"THE COFFEE-WARE LICENSE" (Revision 2):
 
 Gina El Nesr wrote this. As long as you retain this notice you can do
 whatever you want with this stuff. If we meet some day, and you think this
 stuff is worth it, you can buy me a coffee in return.
+
+This license was inspired by "THE BEER-WARE LICENSE", described below.
 ----------------------------------------------------------------------------
 
 What this covers: openmm-opt's own work: the drop-in adapter
