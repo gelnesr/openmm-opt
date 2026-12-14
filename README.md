@@ -47,6 +47,9 @@ Time per step in µs on an A100, each OpenMM version against its own stock build
 | STMV (1,067,095 atoms) | NPT | 10113.1 | 3203.7 | **3.16×** | 10421.0 | 3166.4 | **3.29×** |
 | STMV | NVT | 8229.4 | 3015.9 | **2.73×** | 8269.1 | 2973.1 | **2.78×** |
 
+Stock's time varies from session to session: against the slowest stock time measured in two sweeps, openmm-opt's
+speedup reaches up to **3.4×** (JAC NPT on 8.2: 362.3 µs against 105.9). The table above pairs times from one session.
+
 How it was measured: OpenMM's standard benchmarking, with the systems and settings of OpenMM's own benchmark script
 (`examples/benchmark.py`). `benchmarks/benchmark.py` runs it (the loop over every system is in its header).
 - **Systems:** DHFR (amber99sb) and ApoA1 (amber14) from OpenMM's benchmark files; JAC (Joint AMBER–CHARMM, the same
