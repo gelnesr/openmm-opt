@@ -1,22 +1,31 @@
+MIT License
+
+Copyright (c) 2026 Gina El Nesr
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
 ----------------------------------------------------------------------------
-"THE COFFEE-WARE LICENSE" (Revision 2):
+Third-party notices
 
-Gina El Nesr wrote this. As long as you retain this notice you can do
-whatever you want with this stuff. If we meet some day, and you think this
-stuff is worth it, you can buy me a coffee in return.
-
-This license was inspired by "THE BEER-WARE LICENSE", described below.
-----------------------------------------------------------------------------
-
-What this covers: openmm-opt's own work: the drop-in adapter
-(plugin/OmmStd.cuh), the changes made to omm to turn it into this package,
-the Python loader, the build files and the documentation.
-
-What it does not cover:
-
-- omm, the engine (src/), the plugin (plugin/) and its tests (tests/), from
-  colabfold-cuda by Sergey Ovchinnikov. It keeps its Beer-Ware notice,
-  reproduced here as that licence requires:
+- omm, the engine (src/), the plugin (plugin/) and its tests (tests/), started
+  as code from colabfold-cuda by Sergey Ovchinnikov. Its notice is kept here,
+  as that licence requires:
 
   "THE BEER-WARE LICENSE" (Revision 42):
   Sergey Ovchinnikov <https://github.com/sokrypton> wrote this. As long as you
@@ -24,10 +33,7 @@ What it does not cover:
   some day, and you think this stuff is worth it, you can buy me a beer in
   return.
 
-- OpenMM, which this package is built against and links to, under its own
+- OpenMM, which this package is built against and links to, is under its own
   licences. patches/openmm-step-hook.patch changes OpenMM files, which stay
-  under those files' licences.
-  tests/data/5dfr_*.pdb are OpenMM's DHFR benchmark structures
-  (examples/benchmarks), under OpenMM's MIT licence.
-
-So if you meet both of us, you owe one coffee and one beer.
+  under those files' licences. tests/data/5dfr_*.pdb are OpenMM's DHFR
+  benchmark structures (examples/benchmarks), under OpenMM's MIT licence.

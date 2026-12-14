@@ -6,6 +6,17 @@ faster without changes. To get the full speedup, change one line to use its inte
 openmm-opt was inspired by the [colabfold-cuda](https://github.com/sokrypton/colabfold-cuda) effort and its
 implementation of omm, a CUDA MD engine for OpenMM systems, on which it is built.
 
+**Quick install:**
+
+```bash
+conda install -c conda-forge openmm                  # OpenMM, if you don't have it (8.1 or later)
+pip install scikit-build-core "cmake>=3.24"          # needed to compile the plugin
+pip install --no-build-isolation git+https://github.com/gelnesr/openmm-opt.git
+```
+
+Compiling needs a CUDA toolkit with `nvcc` (11.7 or later) and an NVIDIA GPU from RTX 20 (sm_75) on; see
+[Install](#install) for the details.
+
 What it does:
 - computes OpenMM's own `NonbondedForce` with ESP electrostatics (Ewald summation with prolate spheroidal windows,
   arXiv:2505.09727) in place of PME, with its own pair list, so scripts run unchanged (the drop-in);
@@ -15,16 +26,11 @@ What it does:
 It was built to bring that speed to the OpenMM installs people already have: the versions on university clusters and
 HPC systems, and older environments (OpenMM 8.1 or later, CUDA 11.7 or later), without rewriting simulation code.
 
-Everything is included in this repository: `pip install .` compiles the GPU code into an OpenMM plugin and installs
+Everything is included in this repository: `pip install` compiles the GPU code into an OpenMM plugin and installs
 the `openmm_opt` Python package, so there is nothing else to install.
 
 **Requirements:** an NVIDIA GPU from Turing (RTX 20 series, sm_75) onward, OpenMM 8.1 or later with its CUDA platform,
 and a CUDA toolkit 11.7 or later to build it (see [Install](#install)).
-
-> **Status: early.** Tested on an A100 with OpenMM 8.2 (conda-forge, CUDA 11.8) and 8.4 (pip, CUDA 13): the tests
-> pass, temperature and density match stock, and forces are about twice as accurate as stock PME at its default
-> tolerance (see [What changes in the results](#what-changes-in-the-results)). Not yet tested on other GPUs or in long
-> production runs.
 
 ## Speed
 
@@ -75,11 +81,8 @@ that your `nvcc` accepts (CUDA 11.x: gcc 11 or older). conda-forge's `cudatoolki
 a CUDA module of the same major version as the env's runtime. The compiler is only needed to build; the plugin then
 runs on the env's own CUDA libraries.
 
-```bash
-conda install -c conda-forge openmm
-pip install scikit-build-core "cmake>=3.24"
-pip install --no-build-isolation .
-```
+The commands are the quick install at the top of this page. To change the code, clone the repository and install
+from it instead: `pip install --no-build-isolation .`
 
 A full build compiles one large file for several GPU architectures and takes a few minutes. For a quicker test build
 for one GPU: `pip install --no-build-isolation . -Ccmake.define.CMAKE_CUDA_ARCHITECTURES=80-real` (80 = A100).
@@ -216,5 +219,5 @@ and several tests started as omm's code (colabfold-cuda commit e401c16). openmm-
 
 ## Licence
 
-openmm-opt's own work is Coffee-Ware. omm keeps its Beer-Ware notice, and OpenMM its own licences. See
+openmm-opt is under the MIT licence. omm's Beer-Ware notice is kept, and OpenMM keeps its own licences. See
 [LICENSE](LICENSE).
