@@ -56,7 +56,7 @@ def volumeOf(s): b = [_v(v) for v in s.getDefaultPeriodicBoxVectors()]; return b
 def asStock(Er, nbRef, alphaOm, V, lam=None):
     """the reference's energy (stock at nbRef's settings) as stock gives it at omm's force's alpha"""
     if not OMITS_BG or nbRef.getNonbondedMethod() not in (mm.NonbondedForce.PME, mm.NonbondedForce.Ewald, mm.NonbondedForce.LJPME): return Er
-    Q = netCharge(nbRef, lam); bg = lambda al: -138.935456 * np.pi * Q * Q / (2 * V * al * al)
+    Q = netCharge(nbRef, lam); bg = lambda al: -138.93545764438198 * np.pi * Q * Q / (2 * V * al * al)
     return Er + bg(alphaOf(nbRef)) - bg(alphaOm)
 ALPHA0, V0 = alphaOf(nbOf(S0)[1]), volumeOf(S0)   # (omm's forces here: the system's own settings)
 
@@ -426,7 +426,7 @@ if want('ljpme'):
 if want('groups'):
     # the reciprocal space in a force group of its own (setReciprocalSpaceForceGroup: multiple-time-step integrators) - the
     # NonbondedForce in group 1, its reciprocal space in 2, the rest of the System in 0. omm's two parts are its own split
-    # (the ESP's), not OpenMM's erfc one, so each group's share is omm's and differs from OpenMM's (reported); what holds
+    # (the prolate split's), not OpenMM's erfc one, so each group's share is omm's and differs from OpenMM's (reported); what holds
     # is that the two groups sum to the whole, and the whole to OpenMM's. And setIncludeDirectSpace(false): the reciprocal
     # part alone, in both groups
     def grp(nb): nb.setForceGroup(1); nb.setReciprocalSpaceForceGroup(2)

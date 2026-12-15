@@ -167,8 +167,9 @@ __global__ void __launch_bounds__(128)
             const float rs = on ? r2 : PC.rc2;
             const float ir = rsqrtf(rs), ir2 = ir * ir, u = rs * PC.inv_rc2;
             const float qq = on ? p.w * pj.w : 0.f;
-            float fr = qq * (ir * ir2 + horner<NPG - 1>(PC.dpgs, u));
-            if (ENERGY) e += qq * (ir - horner<NPG>(PC.pg, u) * PC.inv_rc);
+            float pgRc, dps; splitAt<NPG>(PC, rs, ir, u, pgRc, dps);
+            float fr = qq * (ir * ir2 + dps);
+            if (ENERGY) e += qq * (ir - pgRc);
             const float2 li = il[wl][a];
             if (li.y != 0.f) {
                 const float ep24 = on ? li.y * lj.y : 0.f;

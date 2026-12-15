@@ -502,7 +502,7 @@ private:
     std::unique_ptr<CustomGBForce> custom;
     static std::unique_ptr<CustomGBForce> asCustom(const GBSAOBCForce& f) {
         auto c = std::make_unique<CustomGBForce>();
-        char b[512]; const double pre = 138.935456 * (1 / f.getSoluteDielectric() - 1 / f.getSolventDielectric());
+        char b[512]; const double pre = omm::K_COUL * (1 / f.getSoluteDielectric() - 1 / f.getSolventDielectric());
         c->addPerParticleParameter("q"); c->addPerParticleParameter("radius"); c->addPerParticleParameter("scale");
         c->addComputedValue("I",
             "step(r+sr2-or1)*0.5*(1/L-1/U+0.25*(1/U^2-1/L^2)*(r-sr2*sr2/r)+0.5*log(L/U)/r+C);"

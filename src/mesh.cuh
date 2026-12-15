@@ -1,6 +1,5 @@
-// ESP's long-range half on the GPU: spread the charges onto an n^3 mesh with a prolate window, FFT, multiply by the
-// influence function, inverse FFT, and interpolate each atom's force with the window's derivative (omm's reference,
-// colabfold-cuda's omm/ref/esp.py).
+// The prolate split's long-range half on the GPU: spread the charges onto an n^3 mesh with a prolate window, FFT, multiply by the
+// influence function, inverse FFT, and interpolate each atom's force with the window's derivative.
 //
 // The window is phi(x) = prod_k psi_0^{c1}(2 x_k / (P h)), P points a dimension: atom at x touches the P mesh points
 // m with |x - m h| < P h / 2, the first m = floor(x/h - P/2) + 1. psi is a polynomial in u (Horner, as Pg is).
@@ -22,18 +21,48 @@ struct MeshConsts {
     float tm[6];   // a position's mesh coordinates t (the fractional ones times the point counts: t_x =
                    // x tm0 + y tm1 + z tm3, t_y = y tm2 + z tm4, t_z = z tm5) - a rectangular box's, x n / L
     float win[NWIN], dwin[NWIN];  // psi_0^{c1}(s) and dpsi/du as polynomials in u = s^2
+    int pme;                      // OpenMM's PME: the order-5 B-spline window (bspline5) in place of the prolate one
 };
 __constant__ MeshConsts MC;
 
 // the mesh's constants in double (the double-precision kernels: the window to degree 20)
 constexpr int NWIND = 21;
-struct MeshConstsD { int n[3], P; double tm[6]; double win[NWIND], dwin[NWIND]; };
+struct MeshConstsD { int n[3], P; double tm[6]; double win[NWIND], dwin[NWIND]; int pme; };
 __constant__ MeshConstsD MCD;
+// OpenMM's PME window: the order-5 cardinal B-spline, its weights and their derivatives at fractional offset u (OpenMM's
+// own recursion - Essmann et al. 1995, as its CUDA kernels compute it). OpenMM weights point floor(t) + a by w[a]; here
+// point floor(t) - 2 + a - the mesh relabelled two points down, the same sum on a periodic mesh - so the window's
+// footprint falls where the prolate one's does (the spread's tiles, sized for it)
+template <class R>
+__device__ __forceinline__ void bspline5(R u, R* w, R* dw) {
+    R d[5]; d[4] = 0; d[1] = u; d[0] = 1 - u;
+#pragma unroll
+    for (int j = 3; j < 5; j++) {
+        const R div = R(1) / (j - 1);
+        d[j - 1] = div * u * d[j - 2];
+#pragma unroll
+        for (int k = 1; k < j - 1; k++) d[j - k - 1] = div * ((u + k) * d[j - k - 2] + (j - k - u) * d[j - k - 1]);
+        d[0] = div * (1 - u) * d[0];
+    }
+    dw[0] = -d[0];
+#pragma unroll
+    for (int k = 1; k < 5; k++) dw[k] = d[k - 1] - d[k];
+    const R div = R(1) / 4;
+    d[4] = div * u * d[3];
+#pragma unroll
+    for (int k = 1; k < 4; k++) d[4 - k] = div * ((u + k) * d[3 - k] + (5 - k - u) * d[4 - k]);
+    d[0] = div * (1 - u) * d[0];
+#pragma unroll
+    for (int k = 0; k < 5; k++) w[k] = d[k];
+}
 __device__ __forceinline__ void meshTD(double x, double y, double z, double& tx, double& ty, double& tz) {
     tx = x * MCD.tm[0] + y * MCD.tm[1] + z * MCD.tm[3]; ty = y * MCD.tm[2] + z * MCD.tm[4]; tz = z * MCD.tm[5];
 }
 template <int P>
 __device__ __forceinline__ void windowAxisD(double t, int& m0, double* w, double* dw) {
+    if constexpr (P == 5) {
+        if (MCD.pme) { const double f = floor(t); m0 = (int)f - 2; bspline5<double>(t - f, w, dw); return; }
+    }
     m0 = (int)floor(t - 0.5 * P) + 1;
 #pragma unroll
     for (int a = 0; a < P; a++) {
@@ -117,11 +146,25 @@ __device__ __forceinline__ float3 meshT(const float4& p) {
     return make_float3(
         p.x * MC.tm[0] + p.y * MC.tm[1] + p.z * MC.tm[3], p.y * MC.tm[2] + p.z * MC.tm[4], p.z * MC.tm[5]);
 }
+// a window's first mesh point at mesh coordinate t (the prolate window's, or PME's B-spline's: bspline5)
+template <int P>
+__device__ __forceinline__ int windowStart(float t) {
+    if constexpr (P == 5) { if (MC.pme) return (int)floorf(t) - 2; }
+    return (int)floorf(t - 0.5f * P) + 1;
+}
 // window weights and their derivatives along axis k for coordinate x (wrapped into [0, L_k)): first mesh index m0
 template <int P>
 __device__ __forceinline__ void windowAxis(float x, int k, int& m0, float* w, float* dw) {
     float xs = x * MC.inv_h[k];
-    m0 = (int)floorf(xs - 0.5f * P) + 1;
+    if constexpr (P == 5) {
+        if (MC.pme) {
+            const float f = floorf(xs); m0 = (int)f - 2; bspline5<float>(xs - f, w, dw);
+#pragma unroll
+            for (int a = 0; a < P; a++) dw[a] *= MC.inv_h[k];
+            return;
+        }
+    }
+    m0 = windowStart<P>(xs);
 #pragma unroll
     for (int a = 0; a < P; a++) {
         float s = (xs - (float)(m0 + a)) * MC.h[k] * MC.two_over_Ph[k];        // in (-1, 1)
@@ -166,7 +209,7 @@ __global__ void slabMarks(int nslots, const float4* spos, const int* slotAtom, i
     unsigned char b = 0;
     if (slotAtom[s] >= 0) {
         const float xs = meshT(spos[s]).z * MC.inv_h[2];
-        int z = wrapIndex((int)floorf(xs - 0.5f * P) + 1, 2), z1 = z + P - 1; if (z1 >= MC.n[2]) z1 -= MC.n[2];
+        int z = wrapIndex(windowStart<P>(xs), 2), z1 = z + P - 1; if (z1 >= MC.n[2]) z1 -= MC.n[2];
         b = (unsigned char)((1u << (z / H)) | (1u << (z1 / H)));   // (H >= 2P: a window meets at most two slabs)
     }
     mark[s] = b;
@@ -240,7 +283,7 @@ __global__ void __launch_bounds__(256)
             int mz; float wx[P], wy[P], wz[P], d[P];
             windowAxis<P>(t.x, 0, mx, wx, d); windowAxis<P>(t.y, 1, my, wy, d); windowAxis<P>(t.z, 2, mz, wz, d);
             stage(atomicAdd(&cnt, 1), w, mx, my, mz, wx, wy, wz, 0, 0);
-        } else { mx = (int)floorf(t.x - 0.5f * P) + 1; my = (int)floorf(t.y - 0.5f * P) + 1; }
+        } else { mx = windowStart<P>(t.x); my = windowStart<P>(t.y); }
         l0 = min(l0, mx); h0 = max(h0, mx); l1 = min(l1, my); h1 = max(h1, my);
     }
     for (int o = 16; o; o >>= 1) {

@@ -1,5 +1,5 @@
 // omm as an OpenMM force: OmmNonbondedForce stands in for a NonbondedForce (PME, rectangular box) on the CUDA platform,
-// computing the same physics with omm's ESP electrostatics and pair list (omm/src). Made from a NonbondedForce - in
+// computing the same physics with omm's prolate electrostatics and pair list (omm/src). Made from a NonbondedForce - in
 // Python with omm_openmm.NonbondedForce(force), which goes through OpenMM's XmlSerializer and needs no wrapper build.
 #pragma once
 #include "openmm/Force.h"
@@ -31,7 +31,7 @@ public:
     int method = OpenMM::NonbondedForce::PME;
     bool useSwitching = false; double switchingDistance = -1;   // (OpenMM's LJ switching function)
     // OpenMM's reciprocal-space force group (negative: the force's own) and setIncludeDirectSpace. omm's direct and
-    // mesh parts are its own split (the ESP's), not OpenMM's erfc one: each group's share differs from OpenMM's, their
+    // mesh parts are its own split (the prolate split's), not OpenMM's erfc one: each group's share differs from OpenMM's, their
     // sum does not. The self and background energies go with the mesh, the dispersion correction with the direct space,
     // as OpenMM puts them
     int reciprocalGroup = -1; bool includeDirectSpace = true;

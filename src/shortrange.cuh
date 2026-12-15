@@ -7,8 +7,13 @@
 #include <cuda_runtime.h>
 #include <cub/cub.cuh>
 #include <cstdint>
+#include <type_traits>
 
 namespace omm {
+// OpenMM's 1/(4 pi eps0) in kJ nm / (mol e^2): ONE_4PI_EPS0 from CODATA 2018's eps0, e and N_A (SimTKOpenMMRealType.h,
+// 8.1 on) - every Coulomb term here. (138.935456, OpenMM 7's rounded value, was 1.18e-8 small: openmm-opt's PME then
+// 1.2e-8 from OpenMM's Reference platform, all of it this)
+constexpr double K_COUL = 138.93545764438198;
 
 // LJPME's direct-space dispersion g(beta r)/r^6 as a polynomial in u (degree 11: ~1e-5 of its largest in fp32
 constexpr int NP6 = 12;
@@ -18,7 +23,7 @@ constexpr int NPG = 8;
                                   // (force rel RMS 8e-6 on DHFR against 5e-6 at degree 9; 6e-5 at degree 6)
 
 struct PairConsts {
-    float rc, rc2, inv_rc, two_inv_rc3, k_coul;   // k_coul = 138.935456 (OpenMM's 1/(4 pi eps0))
+    float rc, rc2, inv_rc, two_inv_rc3, k_coul;   // k_coul = K_COUL (OpenMM's 1/(4 pi eps0))
     float L[3], invL[3];                          // the box's diagonal (a_x, b_y, c_z) and its inverse; with
     // OpenMM's reduced triclinic form's off-diagonal (b = (bx, by, 0), c = (cx, cy, cz),
     float bx, cx, cy;
@@ -45,7 +50,7 @@ struct PairConsts {
                                                   // so a captured graph survives a box change)
     // OpenMM's LJ switching function: on, from rsw to rc (invSw = 1 / (rc - rsw))
     int swOn; float rsw, invSw;
-    // the mesh holds the long range (ESP): an exception gives it back its share of the
+    // the mesh holds the long range (the prolate split's or PME's): an exception gives it back its share of the
     int meshOn;
     // pair (0: a reaction field - Pg is its polynomial, and an exception is its own term alone)
     int excPBC;   // an exception's own term at the nearest image (OpenMM's
@@ -56,6 +61,9 @@ struct PairConsts {
     // the list's reach by role: a pair of two atoms with Lennard-Jones reaches the LJ's
     float dR;
     // cutoff, any other the Coulomb's, dR shorter (rcLJ - rcC; 0: one reach, today's)
+    // OpenMM's PME (Nonbonded's p.pme): its alpha, and 2 alpha / sqrt pi - the float kernels' split computed with erf
+    float pmeA, pmeG;
+    // directly (splitAt), not Pg's polynomial (0: the polynomial's)
 };
 __constant__ PairConsts PC;
 
@@ -72,6 +80,7 @@ struct PairConstsD {
     int ljpme; double p6[NP6D], dp6s[NP6D], inv_rc6;
     int meshOn, excPBC;
     double rcLJ2;   // (PairConsts': the LJ cutoff squared; rc the Coulomb's)
+    double pmeA, pmeG;   // (PairConsts': OpenMM's PME alpha and 2 alpha / sqrt pi; 0 the prolate split)
 };
 __constant__ PairConstsD PCD;
 // the constants a precision's kernels read, and their polynomials' lengths
@@ -113,6 +122,30 @@ template <int N, class R> __device__ __forceinline__ R hornerT(const R* c, R u) 
 #pragma unroll
     for (int j = N - 2; j >= 0; j--) s = s * u + c[j];
     return s;
+}
+// PME's real-space split at r^2 = r2 (ir = 1/r): pgRc = erf(alpha r)/r and dps = (1/r) d/dr erf(alpha r)/r (g: 2 alpha /
+// sqrt pi), in R's own erf - OpenMM's exclusion term (pmeExclusions.cc), at any distance; below alpha r = 1e-6 its limit,
+// 2 alpha / sqrt pi, as OpenMM's
+template <class R>
+__device__ __forceinline__ void erfSplit(R alpha, R g, R r2, R ir, R& pgRc, R& dps) {
+    const R x = alpha * r2 * ir, ef = erf(x), ex = g * exp(-x * x);
+    const bool z = !(x > R(1e-6));
+    pgRc = z ? g : ef * ir;
+    dps = z ? R(0) : (ex - ef * ir) * ir * ir;
+}
+// the split's two terms for a pair at r^2 = r2 (ir = 1/r, u = r2/rc^2): pgRc = Pg(u)/rc, the energy's (qq (1/r -
+// pgRc)), and dps = dPg/du 2/rc^3, the force over r's (qq (1/r^3 + dps)). Pg's polynomial; or, OpenMM's PME in float
+// (C.pmeA its alpha), erf(alpha r)/r and its derivative over r from erff - the degree-7 polynomial holds erf's split
+// only to 6e-5 of 1/r, erff to float's rounding, as OpenMM's own kernel (coincident atoms: 2 alpha / sqrt pi, its
+// limit, as OpenMM's exclusions). PMEM: 0 the polynomial, 1 erf, 2 whichever C says (a uniform branch); the double
+// kernels' degree-20 polynomial holds erf's split to 1e-13 and is theirs always
+template <int NG, int PMEM = 2, class R, class CT>
+__device__ __forceinline__ void splitAt(const CT& C, R r2, R ir, R u, R& pgRc, R& dps) {
+    if constexpr (std::is_same<R, float>::value && PMEM != 0) {
+        if (PMEM == 1 || C.pmeA > 0.f) { erfSplit<float>(C.pmeA, C.pmeG, r2, ir, pgRc, dps); return; }
+    }
+    pgRc = hornerT<NG>(C.pg, u) * C.inv_rc;
+    dps = hornerT<NG - 1>(C.dpgs, u);
 }
 // OpenMM's reduction (wrap3), and i a + j b + k c, at a precision
 template <class R> __device__ __forceinline__ void wrap3T(R& dx, R& dy, R& dz) {
@@ -218,7 +251,11 @@ __global__ void exceptionForces(int nexc, const int* ei, const int* ej, const fl
             if (r2 < C.rc2) {
                 const R u = r2 * C.inv_rc2;
                 // -d/dr(-qm Pg/rc) = +qm 2r Pg'/rc^3
-                ee -= qm * hornerT<NG>(C.pg, u) * C.inv_rc; fr += qm * hornerT<NG - 1>(C.dpgs, u);
+                R pgRc, dps; splitAt<NG>(C, r2, ir, u, pgRc, dps);
+                ee -= qm * pgRc; fr += qm * dps;
+            } else if (C.pmeA > 0) {   // (OpenMM's PME: erf at any distance, as its exclusion term)
+                R pgRc, dps; erfSplit<R>(R(C.pmeA), R(C.pmeG), r2, ir, pgRc, dps);
+                ee -= qm * pgRc; fr += qm * dps;
             } else { ee -= qm * ir; fr -= qm * ir * ir2; }   // past the cutoff g = 1: the mesh holds all of qm/r
         }
         if (sc6) {   // (LJPME: the dispersion mesh's share of the pair given back)
