@@ -29,9 +29,9 @@ HPC systems, and older environments (OpenMM 8.1 or later, CUDA 11.7 or later), w
 Everything is included in this repository: `pip install` compiles the GPU code into an OpenMM plugin and installs
 the `openmm_opt` Python package, so there is nothing else to install.
 
-**Requirements:** an NVIDIA GPU from Turing (RTX 20 series, sm_75) onward, OpenMM 8.1 or later with its CUDA platform,
-and a CUDA toolkit 11.7 or later to build it (see [Install](#install)). Builds also include code for Pascal (P100, TITAN Xp,
-GTX 10: sm_60/61) and Volta (V100: sm_70), which has not been tested yet.
+**Requirements:** an NVIDIA GPU from Pascal (P100, TITAN Xp, GTX 10: sm_60) onward, OpenMM 8.1 or later with its CUDA
+platform, and a CUDA toolkit 11.7 or later to build it (see [Install](#install)). Tested on P100, TITAN Xp, V100, A100 and
+H100.
 
 ## Speed
 
@@ -107,8 +107,8 @@ for one GPU: `pip install --no-build-isolation . -Ccmake.define.CMAKE_CUDA_ARCHI
 `--no-build-isolation` makes the plugin build against the OpenMM in your environment, the one it will load into.
 
 One build covers every GPU from Pascal on:
-- machine code for P100, TITAN Xp and GTX 10, and V100 (not yet tested), and for RTX 20/30/40, A100 and H100 (CUDA 13
-  no longer compiles for Pascal or Volta);
+- machine code for P100, TITAN Xp and GTX 10, V100, RTX 20/30/40, A100 and H100 (CUDA 13 no longer compiles for
+  Pascal or Volta: build with CUDA 11 or 12 for those);
 - PTX for newer GPUs, which the driver compiles the first time it runs. RTX 50 is covered this way, or gets machine
   code when built with CUDA 12.8+.
 
