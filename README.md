@@ -1,5 +1,7 @@
 # openmm-opt
 
+// Disclaimer: Claude and Gemini Neon were used in the building of this plug-in. 
+
 Faster OpenMM on NVIDIA GPUs, as a plugin for a stock OpenMM. Install it next to OpenMM and existing scripts run
 faster without changes. To get the full speedup, change one line to use its integrator.
 
