@@ -3,7 +3,7 @@
 #   pip install --no-build-isolation .   # needs nvcc (CUDA 11.7 or later) and OpenMM in the same environment
 # Settings (-C cmake.define.X=... with pip, -DX=... with cmake):
 #   OPENMM_DIR                 OpenMM's prefix (its lib/ and include/); default: found from Python's openmm
-#   CMAKE_CUDA_ARCHITECTURES   default: every GPU from Turing (RTX 20) on, PTX for newer ones
+#   CMAKE_CUDA_ARCHITECTURES   default: every GPU from Pascal (P100, TITAN Xp) on, PTX for newer ones
 cmake_minimum_required(VERSION 3.24)
 # (whether the GPU targets were chosen by whoever builds: read before project(), which sets CMAKE_CUDA_ARCHITECTURES to the
 # compiler's default - sm_52 up to CUDA 12, sm_75 from CUDA 13 - so its value afterwards cannot tell a choice from a default)
@@ -76,15 +76,20 @@ if(OMMOPT_COMPAT)
     message(STATUS "openmm-opt: older OpenMM API, building with ${OMMOPT_COMPAT}")
 endif()
 
-# ---- GPU targets: machine code for Turing..Hopper (RTX 20/30/40, A100, H100), PTX for anything newer (RTX 50: the
-# driver compiles it on first use); with CUDA 12.8 or later, machine code for Blackwell too
+# ---- GPU targets: machine code for Pascal..Hopper (P100, TITAN Xp and GTX 10, V100, RTX 20/30/40, A100, H100), PTX
+# for anything newer (RTX 50: the driver compiles it on first use); with CUDA 12.8 or later, machine code for Blackwell
+# too, and from CUDA 13 (which compiles nothing older than Turing) none for Pascal or Volta. A GPU a build has no code
+# for runs OpenMM's own kernels (ommNoGpuCode, OmmForce.cu)
 if(NOT OMMOPT_ARCHS_GIVEN)
-    if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 12.8)
+    if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 13.0)
         set(CMAKE_CUDA_ARCHITECTURES 75-real 80-real 86-real 89-real 90-real 100-real 120-real 120-virtual)
+    elseif(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 12.8)
+        set(CMAKE_CUDA_ARCHITECTURES
+            60-real 61-real 70-real 75-real 80-real 86-real 89-real 90-real 100-real 120-real 120-virtual)
     elseif(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 11.8)
-        set(CMAKE_CUDA_ARCHITECTURES 75-real 80-real 86-real 89-real 90-real 90-virtual)
+        set(CMAKE_CUDA_ARCHITECTURES 60-real 61-real 70-real 75-real 80-real 86-real 89-real 90-real 90-virtual)
     else()   # (CUDA 11.1-11.7: no Ada/Hopper machine code; their driver JIT-compiles the PTX)
-        set(CMAKE_CUDA_ARCHITECTURES 75-real 80-real 86-real 86-virtual)
+        set(CMAKE_CUDA_ARCHITECTURES 60-real 61-real 70-real 75-real 80-real 86-real 86-virtual)
     endif()
 endif()
 

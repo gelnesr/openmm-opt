@@ -14,8 +14,8 @@ pip install scikit-build-core "cmake>=3.24"          # needed to compile the plu
 pip install --no-build-isolation git+https://github.com/gelnesr/openmm-opt.git
 ```
 
-Compiling needs a CUDA toolkit with `nvcc` (11.7 or later) and an NVIDIA GPU from RTX 20 (sm_75) on; see
-[Install](#install) for the details.
+Compiling needs a CUDA toolkit with `nvcc` (11.7 or later, the same major version as your OpenMM's CUDA) and a host
+compiler that `nvcc` accepts (GCC 9-11 for CUDA 11, up to 12 for CUDA 12.0); see [Install](#install) for the details.
 
 What it does:
 - computes OpenMM's own `NonbondedForce` with ESP electrostatics (Ewald summation with prolate spheroidal windows,
@@ -30,13 +30,14 @@ Everything is included in this repository: `pip install` compiles the GPU code i
 the `openmm_opt` Python package, so there is nothing else to install.
 
 **Requirements:** an NVIDIA GPU from Turing (RTX 20 series, sm_75) onward, OpenMM 8.1 or later with its CUDA platform,
-and a CUDA toolkit 11.7 or later to build it (see [Install](#install)).
+and a CUDA toolkit 11.7 or later to build it (see [Install](#install)). Builds also include code for Pascal (P100, TITAN Xp,
+GTX 10: sm_60/61) and Volta (V100: sm_70), which has not been tested yet.
 
 ## Speed
 
-With its integrator, openmm-opt runs **2.4–3.3× faster than stock OpenMM** (8.2 and 8.4) on an A100:
+With its integrator, openmm-opt runs **2.2–3.5× faster than stock OpenMM** (8.2 and 8.4) on an A100 and an H100:
 
-<img alt="Speedup over stock OpenMM for openmm-opt on DHFR, JAC, ApoA1, Cellulose and STMV, NPT and NVT, on OpenMM 8.4, and on OpenMM 8.2 (hatched)" src="docs/speed.svg">
+<img alt="Speedup over stock OpenMM for openmm-opt on DHFR, JAC, ApoA1, Cellulose and STMV, NPT and NVT: on an A100 (blue) and an H100 (orange), each with OpenMM 8.4 and with OpenMM 8.2 (hatched)" src="docs/speed.svg">
 
 Time per step in µs on an A100, each OpenMM version against its own stock build; speedup is stock / openmm-opt.
 
@@ -53,8 +54,23 @@ Time per step in µs on an A100, each OpenMM version against its own stock build
 | STMV (1,067,095 atoms) | NPT | 10113.1 | 3203.7 | **3.16×** | 10421.0 | 3166.4 | **3.29×** |
 | STMV | NVT | 8229.4 | 3015.9 | **2.73×** | 8269.1 | 2973.1 | **2.78×** |
 
-Stock's time varies from session to session: against the slowest stock time measured in two sweeps, openmm-opt's
-speedup reaches up to **3.4×** (JAC NPT on 8.2: 362.3 µs against 105.9). The table above pairs times from one session.
+On an H100 SXM, the same (time per step in µs, each OpenMM version against its own stock build):
+
+| system | ensemble | 8.4 stock | 8.4 openmm-opt | 8.4 speedup | 8.2 stock | 8.2 openmm-opt | 8.2 speedup |
+|---|---|---|---|---|---|---|---|
+| DHFR (23,558 atoms) | NPT | 279.0 | 84.1 | **3.32×** | 261.7 | 83.5 | **3.13×** |
+| DHFR | NVT | 215.6 | 76.6 | **2.81×** | 208.2 | 76.5 | **2.72×** |
+| JAC (23,558 atoms) | NPT | 267.2 | 80.3 | **3.33×** | 262.9 | 80.5 | **3.27×** |
+| JAC | NVT | 219.4 | 74.7 | **2.94×** | 208.2 | 74.4 | **2.80×** |
+| ApoA1 (92,224 atoms) | NPT | 639.8 | 234.8 | **2.72×** | 636.0 | 238.2 | **2.67×** |
+| ApoA1 | NVT | 510.0 | 219.6 | **2.32×** | 485.1 | 221.0 | **2.20×** |
+| Cellulose (408,609 atoms) | NPT | 2350.8 | 818.3 | **2.87×** | 2203.8 | 820.4 | **2.69×** |
+| Cellulose | NVT | 1814.3 | 770.4 | **2.35×** | 1688.7 | 774.7 | **2.18×** |
+| STMV (1,067,095 atoms) | NPT | 7139.0 | 2020.9 | **3.53×** | 6962.1 | 2033.7 | **3.42×** |
+| STMV | NVT | 5743.6 | 1915.2 | **3.00×** | 5330.3 | 1926.1 | **2.77×** |
+
+Stock's time varies from session to session: on the A100, against the slowest stock time measured in two sweeps,
+openmm-opt's speedup reaches up to **3.4×** (JAC NPT on 8.2: 362.3 µs against 105.9). Each table pairs times from one session.
 
 How it was measured: OpenMM's standard benchmarking, with the systems and settings of OpenMM's own benchmark script
 (`examples/benchmark.py`). `benchmarks/benchmark.py` runs it (the loop over every system is in its header).
@@ -66,7 +82,8 @@ How it was measured: OpenMM's standard benchmarking, with the systems and settin
   25 steps.
 - **Timing:** velocities from zero, 3,000 steps timed after 500, repeated until two runs agree within 5%. openmm-opt is
   timed after its pair-list timing finishes. Stock runs with `DeterministicForces` (about 1% of its speed).
-- **Hardware and builds:** A100-SXM4-80GB; OpenMM 8.4 from pip (CUDA 13 runtime), OpenMM 8.2 from conda-forge (CUDA 11.8).
+- **Hardware and builds:** A100-SXM4-80GB and H100 SXM; OpenMM 8.4 from pip (CUDA 13 runtime), OpenMM 8.2 from
+  conda-forge (CUDA 11.8).
 
 ## Install
 
@@ -89,8 +106,9 @@ for one GPU: `pip install --no-build-isolation . -Ccmake.define.CMAKE_CUDA_ARCHI
 
 `--no-build-isolation` makes the plugin build against the OpenMM in your environment, the one it will load into.
 
-One build covers every GPU from Turing on:
-- machine code for RTX 20/30/40, A100 and H100;
+One build covers every GPU from Pascal on:
+- machine code for P100, TITAN Xp and GTX 10, and V100 (not yet tested), and for RTX 20/30/40, A100 and H100 (CUDA 13
+  no longer compiles for Pascal or Volta);
 - PTX for newer GPUs, which the driver compiles the first time it runs. RTX 50 is covered this way, or gets machine
   code when built with CUDA 12.8+.
 
@@ -100,7 +118,8 @@ One build covers every GPU from Turing on:
 the CUDA platform, every `NonbondedForce` is then computed by the plugin's engine.
 
 Where the plugin can't take a force, OpenMM's own kernel computes it and a line on stderr says why. That happens with
-several GPUs, or when the accuracy asked for is past its reach (an Ewald tolerance under 1e-7).
+several GPUs, or when the accuracy asked for is past its reach (an Ewald tolerance under 1e-7). The same goes for a
+GPU the build has no code for: OpenMM's own kernels then run the whole context.
 
 **Full speed (one line).** Step with openmm-opt's integrator, which keeps whole runs of steps on the GPU. Change
 one import:

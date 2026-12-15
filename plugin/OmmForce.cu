@@ -1587,10 +1587,55 @@ KernelImpl* createStdNonbonded(std::string name, const Platform& platform, Conte
 #ifdef OMMOPT_HOOKS
 KernelImpl* createStdIntegrator(std::string name, const Platform& platform, ContextImpl& context);  // (OmmStd.cuh)
 #endif
+// whether this library's GPU code loads on a context's GPU: "" when it does, else why not - a GPU the build has no
+// machine code or PTX for (a V100 under a build for sm_75 on), or a driver too old for the PTX. Asked before any of
+// omm's kernels is made, so such a GPU gets OpenMM's own kernels in the same context: an error inside the Context's
+// construction would leave its CUDA context made and never freed (OpenMM frees it in ~ContextImpl, which a constructor
+// that throws never reaches), and on a GPU in exclusive-process mode every later Context in the process, OpenMM's
+// own included, would find no device. Once a device, and said once on stderr.
+__global__ void ommProbeKernel() {}
+static std::string ommNoGpuCode(CudaContext& cu) {
+    static std::mutex m; static std::map<int, std::string> seen;
+    std::lock_guard<std::mutex> lock(m);
+    const int dev = cu.getDeviceIndex();
+    auto it = seen.find(dev);
+    if (it != seen.end()) return it->second;
+    std::string why;
+    {
+        ContextSelector selector(cu);
+        cudaFuncAttributes fa;
+        const cudaError_t e = cudaFuncGetAttributes(&fa, (const void*)ommProbeKernel);
+        if (e != cudaSuccess) {
+            cudaGetLastError();   // (not a sticky error: cleared, so OpenMM's kernels start clean)
+            int major = 0, minor = 0; char name[256] = "this GPU";
+            cuDeviceGetAttribute(&major, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, cu.getDevice());
+            cuDeviceGetAttribute(&minor, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, cu.getDevice());
+            cuDeviceGetName(name, sizeof name, cu.getDevice());
+            why = std::string("no GPU code of this build loads on ") + name + " (sm_" + std::to_string(major) +
+                  std::to_string(minor) + ": " + cudaGetErrorString(e) + ")";
+            fprintf(stderr,
+                "openmm-opt: %s; OpenMM's own kernels compute this context. To use openmm-opt on this GPU, rebuild "
+                "with -C cmake.define.CMAKE_CUDA_ARCHITECTURES=%d%d-real\n",
+                why.c_str(), major, minor);
+        }
+    }
+    seen[dev] = why;
+    return why;
+}
 class OmmKernelFactory : public KernelFactory {
 public:
     KernelImpl* createKernelImpl(std::string name, const Platform& platform, ContextImpl& context) const override {
         auto& data = *static_cast<CudaPlatform::PlatformData*>(context.getPlatformData());
+        // (a GPU this build has no code for: every kernel OpenMM's own, and omm's integrator falling back to OpenMM's
+        // LangevinMiddleIntegrator kernel - OmmLangevinMiddleIntegrator::initialize)
+        { const std::string noCode = ommNoGpuCode(*data.contexts[0]);
+          if (!noCode.empty()) {
+              if (name == ApplyMonteCarloBarostatKernel::Name())
+                  return new CommonApplyMonteCarloBarostatKernel(name, platform, *data.contexts[0]);
+              if (name == OmmNonbondedKernel::Name()) return new DelegateOmmNonbondedKernel(name, platform, context);
+              if (name == "IntegrateOmmLangevinMiddle") throw OmmNotNative(noCode);
+              return CudaKernelFactory().createKernelImpl(name, platform, context);
+          } }
         // openmm-opt: OpenMM's own NonbondedForce and LangevinMiddleIntegrator, by omm where it can (OmmStd.cuh)
         if (name == CalcNonbondedForceKernel::Name()) return createStdNonbonded(name, platform, context);
 #ifdef OMMOPT_HOOKS

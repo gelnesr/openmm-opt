@@ -47,6 +47,23 @@ constexpr int LCAP = 1536;
 constexpr int EXG = 16;           // (group, mask) pairs of exception partners a slot holds (slotExclusions)
 
 // column key: column id in the high 16 bits (65536 columns: a box ~115 nm square at 0.45 nm), z quantised in the low 16
+// the lanes of mask whose v is this lane's: __match_any_sync from Volta (sm_70) on; before it (Pascal: P100, TITAN Xp,
+// GTX 10) the same from shuffles and ballots, one round a distinct value - every lane of mask takes every round (left
+// is the same in all), so the warp stays converged as Pascal's *_sync need
+__device__ __forceinline__ unsigned ommMatchAny(unsigned mask, int v) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
+    unsigned left = mask, peers = 0;
+    while (left) {
+        const int lv = __shfl_sync(mask, v, __ffs(left) - 1);
+        const unsigned eq = __ballot_sync(mask, v == lv);
+        if (v == lv) peers = eq;
+        left &= ~eq;
+    }
+    return peers;
+#else
+    return __match_any_sync(mask, v);
+#endif
+}
 // (L/65536: it orders a column's atoms, and finds its gaps - layoutColumn - to picometres)
 __global__ void columnKeys(
     int n, const float4* pos, int ncx, int ncy, float colwx, float colwy, unsigned* key, int* idx, int* colCount) {
@@ -61,7 +78,7 @@ __global__ void columnKeys(
     key[i] = ((unsigned)col << 16) | zq; idx[i] = i;
     // (one atomic a column a warp: neighbours in the system's order share columns - a residue's atoms, a water's - and
     // ~150 atomics on each of DHFR's 169 counters were most of this kernel's 11.8 us)
-    const unsigned peers = __match_any_sync(act, col);
+    const unsigned peers = ommMatchAny(act, col);
     if ((int)(threadIdx.x & 31) == __ffs(peers) - 1) atomicAdd(&colCount[col], __popc(peers));
 }
 // the slot order without a radix sort: atoms counted into columns (columnKeys), scattered by column (an atomic cursor a
@@ -74,9 +91,11 @@ __global__ void scatterByColumn(
     unsigned k = key[i]; int col = (int)(k >> 16);
     // (one atomic a column a warp, as columnKeys: the bucket's order is any - the atomics' before too - and sortColumns
     // orders a column by key, then atom, so the slots come out the same)
-    const unsigned peers = __match_any_sync(act, col); const int lane = threadIdx.x & 31, lead = __ffs(peers) - 1;
+    const unsigned peers = ommMatchAny(act, col); const int lane = threadIdx.x & 31, lead = __ffs(peers) - 1;
     int base = 0; if (lane == lead) base = atomicAdd(&cursor[col], __popc(peers));
-    base = __shfl_sync(peers, base, lead);
+    // (every active lane takes this shuffle, each from its own group's lead: the mask is all of them, which Pascal's
+    // shuffles need - one mask for the converged warp - and gives Volta on the same)
+    base = __shfl_sync(act, base, lead);
     int at = colStart[col] + base + __popc(peers & ((1u << lane) - 1));
     bkey[at] = k; border[at] = i;
 }
