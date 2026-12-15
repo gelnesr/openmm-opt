@@ -1,4 +1,4 @@
-// omm's nonbonded force: the pair list (pairlist.cuh), the pair and exception kernels (shortrange.cuh) and the ESP mesh
+// omm's nonbonded force: the pair list (pairlist.cuh), the pair and exception kernels (shortrange.cuh) and the prolate mesh
 // (mesh.cuh), as one object a driver owns. Host side: the parameters, the device buffers, the cuFFT plans.
 //
 // Order of things. Atoms keep their system order everywhere outside this object; inside, they live in SLOTS (the
@@ -215,6 +215,11 @@ struct NonbondedParams {
     // where anything else reads the list for its own pairs (a CustomNonbondedForce: the plugin decides)
     // a non-periodic system (CutoffNonPeriodic) in a box no image comes within the cutoff of: the
     bool internalBox = false;
+    // OpenMM's PME itself in place of the prolate split: Ewald's Gaussian split at alpha (1/nm), the order-5 B-spline window,
+    // and OpenMM's mesh (pmeN points an axis) - the same sum as OpenMM's PME kernel, by its parameters (the plugin
+    // finds them as OpenMM does: NonbondedForceImpl::calcPMEParameters and the platform's legal FFT sizes). P is 5; one
+    // cutoff; no LJPME
+    bool pme = false; double pmeAlpha = 0; int pmeN[3] = {0, 0, 0};
     // caller sets fallback (device) for an evaluation whose atoms have spread past that, and the
     // pairs are allPairForces' then, from sysPos (the system-order positions)
 };
@@ -223,7 +228,7 @@ struct NonbondedParams {
 // in float
 inline bool splitApplies(const NonbondedParams& p) {
     return p.rcC > 0 && !p.reactionField && !p.allPairs && !p.allPairsCut && !p.ljpme && !p.sorted && !p.internalBox &&
-        !p.dbl;
+        !p.dbl && !p.pme;
 }
 
 // the influence function at a box: G = k_coul 4 pi / k^2 chihat(|k| rc) / (V (W_x W_y W_z)^2) (k = 0: zero), W the
@@ -333,6 +338,49 @@ inline std::vector<double> fitP6(double beta, double rc, int K = NP6) {
     }
     return a;
 }
+// PME's real-space split in the engine's form, Pg(u) = erf(beta sqrt u) / sqrt u (u = r^2/rc^2, beta = alpha rc: the
+// pair term qq (1/r - Pg/rc) = qq erfc(alpha r)/r), fitted by Chebyshev interpolation in u on [0, 1] and returned as
+// monomials (as fitP6) - the double kernels' (degree 20: to double's rounding); the float kernels compute erf itself
+// (splitAt: degree 7 held it only to 6e-5 of 1/r at tolerance 5e-4), and hold the fit only as a placeholder
+inline std::vector<double> fitErfSplit(double beta, int K) {
+    auto f = [&](double u) {
+        if (u < 1e-14) return 2 * beta / std::sqrt(M_PI);
+        const double r = std::sqrt(u); return std::erf(beta * r) / r;
+    };
+    std::vector<double> fv(K), ch(K, 0.0), a(K, 0.0), T0(K, 0.0), T1(K, 0.0), T2(K);
+    for (int j = 0; j < K; j++) fv[j] = f(0.5 * (std::cos(M_PI * (j + 0.5) / K) + 1));
+    for (int m = 0; m < K; m++) {
+        double s = 0;
+        for (int j = 0; j < K; j++) s += fv[j] * std::cos(M_PI * m * (j + 0.5) / K);
+        ch[m] = s * (m == 0 ? 1.0 : 2.0) / K;
+    }
+    T0[0] = 1; T1[0] = -1; T1[1] = 2;
+    for (int j = 0; j < K; j++) a[j] += ch[0] * T0[j] + (K > 1 ? ch[1] * T1[j] : 0);
+    for (int m = 2; m < K; m++) {
+        for (int j = 0; j < K; j++) T2[j] = -2 * T1[j] - T0[j] + (j ? 4 * T1[j - 1] : 0);
+        for (int j = 0; j < K; j++) a[j] += ch[m] * T2[j];
+        T0 = T1;
+        T1 = T2;
+    }
+    return a;
+}
+// OpenMM's B-spline moduli along an axis of n points (the order-5 B-spline at the integers 1..4, its discrete transform's
+// squared magnitude; one under 1e-7 the mean of its neighbours') - CommonCalcNonbondedForceKernel's: PME's W^2
+inline std::vector<double> bsplineModuli(int n) {
+    const double b[5] = {0, 1.0 / 24, 11.0 / 24, 11.0 / 24, 1.0 / 24};
+    std::vector<double> m(n);
+    for (int i = 0; i < n; i++) {
+        double sc = 0, ss = 0;
+        for (int j = 0; j < 5 && j < n; j++) {
+            const double arg = 2 * M_PI * (double)i * j / n;
+            sc += b[j] * std::cos(arg); ss += b[j] * std::sin(arg);
+        }
+        m[i] = sc * sc + ss * ss;
+    }
+    for (int i = 0; i < n; i++)
+        if (m[i] < 1e-7) m[i] = (m[(i - 1 + n) % n] + m[(i + 1) % n]) * 0.5;
+    return m;
+}
 // each slot's LJPME coefficient (c = 2 sqrt(eps) sigma^3, system order) into its slot
 __global__ void slotC6(int n, const int* inv, const float* c6, float* sc6, const int* when = nullptr) {
     if (when && !*when) return;
@@ -344,25 +392,34 @@ __global__ void slotC6(int n, const int* inv, const float* c6, float* sc6, const
 constexpr int INFL = 8;
 template <class T>
 __global__ void influence(int nx, int ny, int nz, double M00, double M10, double M11, double M20, double M21,
-    double M22, double rc, double invV, const double* quad, int nq, const double* w1, T* G, const double* B = nullptr) {
+    double M22, double rc, double invV, const double* quad, int nq, const double* w1, T* G, const double* B = nullptr,
+    double ewA = 0) {
     // (a wavevector's lanes are in one warp: 256 a block)
     const int t = blockIdx.x * blockDim.x + threadIdx.x, sub = t % INFL, nh = nz / 2 + 1, i = t / INFL;
     if (B) boxTransform(B, M00, M10, M11, M20, M21, M22, invV);
     const int z = i % nh, y = (i / nh) % ny, x = i / (nh * ny);
     const bool rect = M10 == 0 && M20 == 0 && M21 == 0;
-    const int fx = x <= nx / 2 ? x : x - nx, fy = y <= ny / 2 ? y : y - ny;
-    const double kx = M00 * fx, ky = M10 * fx + M11 * fy, kz = M20 * fx + M21 * fy + M22 * z,
+    // (PME: OpenMM's frequencies, an even mesh's Nyquist point at -n/2 - k < (n+1)/2 ? k : k - n, pme.cc - where a
+    // triclinic box's |k| depends on the sign. The prolate split's: +n/2)
+    const int fx = ewA > 0 ? (x < (nx + 1) / 2 ? x : x - nx) : (x <= nx / 2 ? x : x - nx),
+              fy = ewA > 0 ? (y < (ny + 1) / 2 ? y : y - ny) : (y <= ny / 2 ? y : y - ny),
+              fz = ewA > 0 && z >= (nz + 1) / 2 ? z - nz : z;
+    const double kx = M00 * fx, ky = M10 * fx + M11 * fy, kz = M20 * fx + M21 * fy + M22 * fz,
                  k2 = 4 * M_PI * M_PI * (kx * kx + ky * ky + kz * kz);
     // (every lane reaches the sum below: a wavevector past the mesh, or a rectangular box's mirrored one -
     // influenceMirror - adds nothing and writes nothing)
     const bool live = i < nx * ny * nh && !(rect && (x > nx / 2 || y > ny / 2));
     const double kr = sqrt(k2) * rc; double ch = 0;
-    if (live && k2 != 0) for (int q = sub; q < nq; q += INFL) ch += quad[q] * cos(kr * quad[nq + q]);
+    // (PME, ewA its alpha: the Gaussian's transform, exp(-k^2 / 4 alpha^2), on lane 0 - no quadrature)
+    if (live && k2 != 0) {
+        if (ewA > 0) { if (sub == 0) ch = exp(-k2 / (4 * ewA * ewA)); }
+        else for (int q = sub; q < nq; q += INFL) ch += quad[q] * cos(kr * quad[nq + q]);
+    }
     for (int o = 1; o < INFL; o <<= 1) ch += __shfl_xor_sync(0xffffffffu, ch, o);
     if (sub || !live) return;
     if (k2 == 0) { G[i] = 0.f; return; }   // (x = y = z = 0: no mirror)
     const double Wk = w1[x] * w1[nx + y] * w1[nx + ny + z];
-    const T g = (T)(138.935456 * 4 * M_PI / k2 * ch * invV / (Wk * Wk));
+    const T g = (T)(K_COUL * 4 * M_PI / k2 * ch * invV / (Wk * Wk));
     G[i] = g; if (rect) influenceMirror(G, g, x, y, z, nx, ny, nh);
 }
 
@@ -618,7 +675,7 @@ struct Nonbonded {
         // outside it - a report's force evaluation - would leave the two out of step)
         CK(cudaMemcpyAsync(slotAtom, slotAtomB, (size_t)maxSlots * 4, cudaMemcpyDeviceToDevice, st));
     }
-    bool meshOn() const { return !prm.reactionField && !prm.allPairs; }   // (the long range on a mesh: ESP)
+    bool meshOn() const { return !prm.reactionField && !prm.allPairs; }   // (the long range on a mesh)
     // all pairs: tiles a side, the grid, the exclusion masks (allpairs.cuh)
     int T = 0, apGrid = 0, apRun = 1; int* excIdx = nullptr; unsigned* excMask = nullptr;
     int* fallback = nullptr; const float4* sysPos = nullptr;
@@ -717,18 +774,20 @@ struct Nonbonded {
         for (int k = 0; k < 3; k++) { box[k] = hs.box[k]; off[k] = hs.boxOff[k]; }
         if (p.sorted && triclinic()) { omm::fail("openmm-opt: the sorted layout takes a rectangular box"); }
 
+        if (p.pme && (p.P != 5 || p.ljpme || p.pmeAlpha <= 0 || rcC != rc))
+            omm::fail("openmm-opt: PME takes 5 window points, one cutoff, alpha > 0 and no LJPME");
         if (!(p.P == 5 || p.P == 6 || (p.dbl && (p.P == 8 || p.P == 10))))
             omm::fail("openmm-opt: the window takes 5 or 6 points (8 or 10 in double), not %d", p.P);
         // (double: its own split below, the prolate to degree 20)
         Prolate S = smoothSplit(p.c, p.dbl ? 0 : 1, p.degree);
-        auto pg = S.pg();
+        auto pg = p.pme ? fitErfSplit(p.pmeAlpha * rcC, NPG) : S.pg();
         if ((int)pg.size() != NPG) { omm::fail("openmm-opt: --degree must be %d (the kernels' NPG - 1)", NPG - 1); }
         PairConsts pc{};
         pc.rc = rcC;
         pc.rc2 = rcC * rcC;
         pc.inv_rc = 1 / rcC;
         pc.two_inv_rc3 = 2 / (rcC * rcC * rcC);
-        pc.k_coul = 138.935456f;
+        pc.k_coul = (float)K_COUL;
         pc.rcLJ2 = (float)(rc * rc);
         pc.dR = p.roles && rcC < rc ? (float)(rc - rcC) : 0.f;
         if (pc.dR > 0) { CK(dmalloc(&arole, n)); roleH.assign(n, 0); rolesFrom(hs.eps); }
@@ -747,6 +806,7 @@ struct Nonbonded {
             std::fill(pg.begin(), pg.end(), 0.0); pg[0] = rc * crf; pg[1] = -krf * rc * rc * rc;
         }
         pc.meshOn = meshOn(); pc.excPBC = p.excPBC && !p.allPairs;
+        pc.pmeA = p.pme ? (float)p.pmeAlpha : 0.f; pc.pmeG = p.pme ? (float)(2 * p.pmeAlpha / std::sqrt(M_PI)) : 0.f;
         if (p.ljpme) {
             const auto a6 = fitP6(p.ljBeta, rc);
             // (p6 at u = 1: g(beta rc)/rc^6)
@@ -778,7 +838,7 @@ struct Nonbonded {
             d.rc2 = rcC * rcC;
             d.inv_rc = 1 / rcC;
             d.inv_rc2 = 1 / (rcC * rcC);
-            d.k_coul = 138.935456;
+            d.k_coul = K_COUL;
             d.rcLJ2 = rc * rc;
             std::vector<double> g2;
             if (p.reactionField) {
@@ -787,6 +847,8 @@ struct Nonbonded {
                 g2.assign(NPGD, 0.0);
                 g2[0] = rc * crf;
                 g2[1] = -krf * rc * rc * rc;
+            } else if (p.pme) {
+                g2 = fitErfSplit(p.pmeAlpha * rcC, NPGD);
             } else {
                 Prolate S2(p.c, 64, NPGD - 1);
                 g2 = S2.pg();
@@ -797,6 +859,7 @@ struct Nonbonded {
             }
             d.swOn = pc.swOn; d.rsw = p.switchDist; d.invSw = pc.swOn ? 1 / (rc - p.switchDist) : 0;
             d.meshOn = pc.meshOn; d.excPBC = pc.excPBC;
+            d.pmeA = p.pme ? p.pmeAlpha : 0; d.pmeG = p.pme ? 2 * p.pmeAlpha / std::sqrt(M_PI) : 0;
             if (p.ljpme) {
                 const auto a6 = fitP6(p.ljBeta, rc, NP6D);
                 double p1 = 0;
@@ -1027,7 +1090,7 @@ struct Nonbonded {
                 return v == 1;
             };
             for (int k = 0; k < 3; k++) {
-                nm[k] = p.nf;
+                nm[k] = p.pme ? p.pmeN[k] : p.nf;
                 // along the lattice vector's LENGTH, not the box's diagonal - the mesh's frequencies are a
                 // parallelepiped whose inscribed sphere has radius pi n_k / |a_k| along each face (a triclinic box
                 // sized from its diagonal held too few: DHFR in a dodecahedron, c 6.8 nm long and 4.8 high, was 8e-4
@@ -1057,12 +1120,12 @@ struct Nonbonded {
             splitP = std::make_unique<Prolate>(smoothSplit(p.c, 1, p.degree));
         }
         if (!p.dbl) {   // the window's polynomial and the point counts (the spacings: setBox)
-            MeshConsts mc{}; mc.P = p.P;
+            MeshConsts mc{}; mc.P = p.P; mc.pme = p.pme;
             for (int k = 0; k < 3; k++) mc.n[k] = nm[k];
             for (int j = 0; j < NWIN; j++) { mc.win[j] = winP->a[j]; if (j) mc.dwin[j - 1] = j * winP->a[j]; }
             *hMC = mc;
         } else {
-            MeshConstsD& mc = *hMCD; mc.P = p.P;
+            MeshConstsD& mc = *hMCD; mc.P = p.P; mc.pme = p.pme;
             for (int k = 0; k < 3; k++) mc.n[k] = nm[k];
             for (int j = 0; j < NWIND; j++) {
                 mc.win[j] = winP->a[j];
@@ -1083,7 +1146,8 @@ struct Nonbonded {
             CK(cudaMemcpy(dQuad + nquad, qx.data(), nquad * 8, cudaMemcpyHostToDevice));
             CK(dmalloc(&dW1, (size_t)(nm[0] + nm[1] + nm[2]) * sizeof(double)));
         }
-        chi0 = p.dbl ? splitP->chi(0) : S.chi(0); chargeTotals(hs.q);
+        // (PME: chi(0) = beta / sqrt pi - the self energy -k alpha / sqrt pi sum q^2)
+        chi0 = p.pme ? p.pmeAlpha * rcC / std::sqrt(M_PI) : p.dbl ? splitP->chi(0) : S.chi(0); chargeTotals(hs.q);
         if (!p.dbl) {
         CK(dmalloc(&grid, ngrid * 4)); CK(dmalloc(&G, nspec * 4)); CK(dmalloc(&spec, nspec * sizeof(cufftComplex)));
         if (p.ljpme) {
@@ -1358,6 +1422,10 @@ struct Nonbonded {
         // (the window's transform at each mesh frequency: its argument 2 pi |f| / L * P h / 2 = pi P |f| / n has no box
         // in it, so it is evaluated once and only the factor P h / 2 follows the box - a barostat's move, ~190 us of
         // host before)
+        // (PME: W the square root of OpenMM's B-spline moduli, no factor - the B-spline's weights sum to 1)
+        if (chiW.empty() && prm.pme) {
+            for (int k = 0; k < 3; k++) for (double m : bsplineModuli(nm[k])) chiW.push_back(std::sqrt(m));
+        }
         if (chiW.empty()) {
             for (int k = 0; k < 3; k++)
                 for (int m = 0; m < nm[k]; m++) {
@@ -1369,27 +1437,27 @@ struct Nonbonded {
         // a discrete deconvolution, tried with a refitted window - moved P5 c13's DHFR energy at 0.7 nm from +9.10 to
         // +12.93 kJ/mol and P6 c10.5's not at all: not ours to take alone)
         std::vector<double> w1; w1.reserve(chiW.size());
-        for (int k = 0, q = 0; k < 3; k++) for (int m = 0; m < nm[k]; m++) w1.push_back((prm.P / 2.0) * chiW[q++]);
+        for (int k = 0, q = 0; k < 3; k++) for (int m = 0; m < nm[k]; m++) w1.push_back((prm.pme ? 1.0 : prm.P / 2.0) * chiW[q++]);
         hostW1 = w1; CK(cudaMemcpyAsync(dW1, hostW1.data(), hostW1.size() * 8, cudaMemcpyHostToDevice, st));
         const double V = box[0] * box[1] * box[2];
-        eBg = -138.935456 * qsum * qsum / (2 * V) * 2 * M_PI * rcC * rcC * splitP->x2();
+        eBg = -K_COUL * qsum * qsum / (2 * V) * 2 * M_PI * rcC * rcC * splitX2();
         if (deviceHas) return;
         if (!prm.dbl) {
             influence<<<(unsigned)(((size_t)nspec * INFL + 255) / 256), 256, 0, st>>>(nm[0], nm[1], nm[2], 1 / box[0],
-                m10(), 1 / box[1], m20(), m21(), 1 / box[2], rcC, 1 / V, dQuad, nquad, dW1, G);
+                m10(), 1 / box[1], m20(), m21(), 1 / box[2], rcC, 1 / V, dQuad, nquad, dW1, G, nullptr, ewAlpha());
             if (prm.ljpme)
                 influence6<<<(nspec + 255) / 256, 256, 0, st>>>(nm[0], nm[1], nm[2], 1 / box[0], m10(), 1 / box[1],
                     m20(), m21(), 1 / box[2], prm.ljBeta, 1 / V, dW1, G6);
         } else {
             influence<<<(unsigned)(((size_t)nspec * INFL + 255) / 256), 256, 0, st>>>(nm[0], nm[1], nm[2], 1 / box[0],
-                m10(), 1 / box[1], m20(), m21(), 1 / box[2], rcC, 1 / V, dQuad, nquad, dW1, GD);
+                m10(), 1 / box[1], m20(), m21(), 1 / box[2], rcC, 1 / V, dQuad, nquad, dW1, GD, nullptr, ewAlpha());
             if (prm.ljpme)
                 influence6<<<(nspec + 255) / 256, 256, 0, st>>>(nm[0], nm[1], nm[2], 1 / box[0], m10(), 1 / box[1],
                     m20(), m21(), 1 / box[2], prm.ljBeta, 1 / V, dW1, G6D);
             uploadD(st);
         }
         CK(cudaGetLastError());
-        eBg = -138.935456 * qsum * qsum / (2 * V) * 2 * M_PI * rcC * rcC * splitP->x2();
+        eBg = -K_COUL * qsum * qsum / (2 * V) * 2 * M_PI * rcC * rcC * splitX2();
     }
     // the box as a device array has it (B: boxTransform's six), inside a graph: the constants, and the influence
     // function (the host's mirrors are the capture's until setBox is called with the same box, after the graph)
@@ -1408,22 +1476,29 @@ struct Nonbonded {
         if (!meshOn()) return;
         if (!prm.dbl) {
             influence<<<(unsigned)(((size_t)nspec * INFL + 255) / 256), 256, 0, st>>>(
-                nm[0], nm[1], nm[2], 0, 0, 0, 0, 0, 0, rcC, 0, dQuad, nquad, dW1, G, B);
+                nm[0], nm[1], nm[2], 0, 0, 0, 0, 0, 0, rcC, 0, dQuad, nquad, dW1, G, B, ewAlpha());
             if (prm.ljpme)
                 influence6<<<(nspec + 255) / 256, 256, 0, st>>>(
                     nm[0], nm[1], nm[2], 0, 0, 0, 0, 0, 0, prm.ljBeta, 0, dW1, G6, B);
         } else {
             influence<<<(unsigned)(((size_t)nspec * INFL + 255) / 256), 256, 0, st>>>(
-                nm[0], nm[1], nm[2], 0, 0, 0, 0, 0, 0, rcC, 0, dQuad, nquad, dW1, GD, B);
+                nm[0], nm[1], nm[2], 0, 0, 0, 0, 0, 0, rcC, 0, dQuad, nquad, dW1, GD, B, ewAlpha());
             if (prm.ljpme)
                 influence6<<<(nspec + 255) / 256, 256, 0, st>>>(
                     nm[0], nm[1], nm[2], 0, 0, 0, 0, 0, 0, prm.ljBeta, 0, dW1, G6D, B);
         }
     }
+    // PME's alpha for the influence function (0: the prolate split's quadrature), and the split's second moment x2 = int chi
+    // s^2 (the background's energy: PME's 1 / (2 beta^2), -k pi Q^2 / (2 V alpha^2))
+    double ewAlpha() const { return prm.pme ? prm.pmeAlpha : 0.0; }
+    double splitX2() const {
+        if (prm.pme) { const double b = prm.pmeAlpha * rcC; return 0.5 / (b * b); }
+        return splitP->x2();
+    }
     // what follows the charges: their sum (the neutralising background's energy, setBox) and the self energy
     void chargeTotals(const std::vector<double>& q) {
         double qs = 0, q2 = 0; for (double v : q) { qs += v; q2 += v * v; }
-        qsum = qs; eSelf = meshOn() ? -138.935456 * chi0 / rcC * q2 : 0;
+        qsum = qs; eSelf = meshOn() ? -K_COUL * chi0 / rcC * q2 : 0;
     }
     // new parameters for the same atoms and exceptions (a NonbondedForce's offsets at new global values, or its
     // parameters updated in a context): the LJ and exception parameters on st, and into the slots now (a captured
@@ -1448,7 +1523,7 @@ struct Nonbonded {
         if (rolesFrom(eps) && listBuilt) listsStale = true;
         chargeTotals(q);
         eBg = meshOn()
-            ? -138.935456 * qsum * qsum / (2 * box[0] * box[1] * box[2]) * 2 * M_PI * rcC * rcC * splitP->x2()
+            ? -K_COUL * qsum * qsum / (2 * box[0] * box[1] * box[2]) * 2 * M_PI * rcC * rcC * splitX2()
             : 0;
     }
     std::vector<float2> hostLJ; std::vector<float4> hostE;
@@ -1778,7 +1853,16 @@ struct Nonbonded {
         }
         const int gb = (maxGroups * 32 + 127) / 128;
         if (ljTab && !prm.ljpme) {
-            if (withEnergy)
+            // (OpenMM's PME: the split from erf - the kernel's own variant)
+            if (withEnergy && prm.pme)
+                groupForcesT<true, false, false, float, true, true><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list,
+                    lexcl, llen, spos, slj, slotAtom, fslot, energy, nullptr, AllPairArgs{}, nullptr, govf, dDirect,
+                    ljTab, ljCls, ljNc);
+            else if (prm.pme)
+                groupForcesT<false, false, false, float, true, true><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list,
+                    lexcl, llen, spos, slj, slotAtom, fslot, energy, nullptr, AllPairArgs{}, nullptr, govf, dDirect,
+                    ljTab, ljCls, ljNc);
+            else if (withEnergy)
                 groupForcesT<true, false, false, float, true><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen,
                     spos, slj, slotAtom, fslot, energy, nullptr, AllPairArgs{}, nullptr, govf, dDirect, ljTab, ljCls,
                     ljNc);
@@ -1798,7 +1882,14 @@ struct Nonbonded {
             return;
         }
         if (ownPairs && ownPairs(st, withEnergy)) return;
-        if (withEnergy)
+        // (OpenMM's PME: the split from erf - the kernel's own variant)
+        if (withEnergy && prm.pme)
+            groupForcesT<true, false, false, float, false, true><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl,
+                llen, spos, slj, slotAtom, fslot, energy, nullptr, AllPairArgs{}, nullptr, govf, dDirect);
+        else if (prm.pme)
+            groupForcesT<false, false, false, float, false, true><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl,
+                llen, spos, slj, slotAtom, fslot, energy, nullptr, AllPairArgs{}, nullptr, govf, dDirect);
+        else if (withEnergy)
             groupForcesT<true><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl, llen, spos, slj, slotAtom, fslot,
                 energy, nullptr, AllPairArgs{}, nullptr, govf, dDirect);
         else

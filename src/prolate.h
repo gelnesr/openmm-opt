@@ -1,4 +1,4 @@
-// The prolate spheroidal wave function psi_0^c on [-1,1], and what ESP builds from it. Host C++, double precision.
+// The prolate spheroidal wave function psi_0^c on [-1,1], and what the prolate split builds from it. Host C++, double precision.
 //
 // psi_0^c is the eigenfunction of smallest eigenvalue of  L = -d/dx (1-x^2) d/dx + c^2 x^2, which in the normalised
 // Legendre basis Pb_n = sqrt(n+1/2) P_n is symmetric tridiagonal over even n alone:

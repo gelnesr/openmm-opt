@@ -76,12 +76,19 @@ public:
                 e.users++;
             }
             key = {(const void*)data.contexts[0], (const Force*)&force};
-            // what getPMEParameters reports: the parameters OpenMM's PME would have used (omm's split is its own)
+            // what getPMEParameters reports: the parameters OpenMM's CUDA PME would have used (omm's split is its own;
+            // set_electrostatics('pme': these are the ones used) - calcPMEParameters' grid rounded up to the
+            // platform's legal FFT sizes, as OpenMM's kernel does (Cellulose: 208x100x99 -> 210x100x100)
+            CudaContext& cu = *data.contexts[0];
             if (force.getNonbondedMethod() == NonbondedForce::PME ||
-                force.getNonbondedMethod() == NonbondedForce::LJPME)
+                force.getNonbondedMethod() == NonbondedForce::LJPME) {
                 NonbondedForceImpl::calcPMEParameters(system, force, pme[0], pmeN[0], pmeN[1], pmeN[2], false);
-            if (force.getNonbondedMethod() == NonbondedForce::LJPME)
+                for (int k = 0; k < 3; k++) pmeN[k] = cu.findLegalFFTDimension(pmeN[k]);
+            }
+            if (force.getNonbondedMethod() == NonbondedForce::LJPME) {
                 NonbondedForceImpl::calcPMEParameters(system, force, lj[0], ljN[0], ljN[1], ljN[2], true);
+                for (int k = 0; k < 3; k++) ljN[k] = cu.findLegalFFTDimension(ljN[k]);
+            }
             return;
         }
         if (why != "not the CUDA platform" && why != "drop-in off")

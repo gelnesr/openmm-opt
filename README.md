@@ -18,7 +18,7 @@ Compiling needs a CUDA toolkit with `nvcc` (11.7 or later, the same major versio
 compiler that `nvcc` accepts (GCC 9-11 for CUDA 11, up to 12 for CUDA 12.0); see [Install](#install) for the details.
 
 What it does:
-- computes OpenMM's own `NonbondedForce` with ESP electrostatics (Ewald summation with prolate spheroidal windows,
+- computes OpenMM's own `NonbondedForce` with prolate electrostatics (Ewald summation with prolate spheroidal windows,
   arXiv:2505.09727) in place of PME, with its own pair list, so scripts run unchanged (the drop-in);
 - offers a `LangevinMiddleIntegrator` that replays whole runs of steps, forces included, as CUDA graphs;
 - makes Monte Carlo barostat moves on the GPU.
@@ -155,13 +155,21 @@ reference to the integrator you made.
 
 ## What changes in the results
 
-- **Electrostatics are ESP, not PME.** Forces match OpenMM's PME to within the Ewald error tolerance you set, which
+- **Electrostatics are prolate by default, not PME.** Forces match OpenMM's PME to within the Ewald error tolerance you set, which
   is the same contract OpenMM's PME has.
   - Results are not bitwise identical to stock OpenMM.
   - Energies follow OpenMM's convention for a system with a net charge: like OpenMM's PME, the reported energy leaves
     out the neutralising background term at the Ewald parameter OpenMM would use. So it matches stock at the same
     settings, and, as in stock, it shifts with the tolerance (e.g. ~6 kJ/mol between 5e-4 and 1e-6 for a protein with
     a net charge of -11). Forces are unaffected.
+- **PME, if you need OpenMM's own sum.** `openmm_opt.set_electrostatics('pme')` before making the Context (or
+  `OPENMM_OPT_ELECTROSTATICS=pme` in the environment) computes OpenMM's PME instead of the prolate split: the alpha and
+  mesh OpenMM's CUDA platform would choose (or those you set with `setPMEParameters`), its order-5 B-spline window and
+  influence function, and its single cutoff. Forces then agree with stock at the same settings to rounding, not to the
+  tolerance: in double precision openmm-opt's Coulomb forces are 2.7e-9 to 4.1e-9 relative RMS from OpenMM's Reference
+  platform on DHFR to STMV, against stock CUDA's 2.5e-8 to 1.2e-7. It costs speed: on an A100 with OpenMM 8.2, 1.4–2.4× stock instead of 2.4–3.3×, because
+  the whole Coulomb sum runs in the pair kernel to your cutoff. It does not combine with LJPME.
+  `openmm_opt.set_electrostatics('prolate')` switches back; `get_electrostatics()` says which is on.
 - **Smooth at the cutoff.** The split between the pair kernel and the mesh is built so that both a pair's energy and
   its force go continuously to zero at the cutoff (the force's jump there is ~1e-8 of qq/rc^2; OpenMM's PME at its default
   tolerance jumps by 3.2e-3 in force and 2.0e-4 in energy). This helps energy conservation in long runs, and costs ~4% in

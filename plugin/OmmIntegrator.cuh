@@ -1752,7 +1752,8 @@ private:
                     {
                         const omm::Nonbonded& fe = *shared->links[0]->nb;
                         const omm::PairConsts& EP = *fe.hPC;
-                        if (!dc() && !fe.prm.dbl && !fe.prm.ljpme && !sparse && !direct) {
+                        // (not OpenMM's PME: the fused kernel's Coulomb is Pg's polynomial - erf's is splitAt's)
+                        if (!dc() && !fe.prm.dbl && !fe.prm.ljpme && !fe.prm.pme && !sparse && !direct) {
                             char fb[1024];
                             snprintf(fb, sizeof fb,
                                 "#define OMM_FUSE 1\n#define OMM_ERC2 ((float) %.9g)\n#define OMM_EIRC2 ((float) %.9g)\n#define OMM_EIRC ((float) %.9g)\n#define OMM_KC ((float) %.9g)\n#define OMM_ESW %d\n#define OMM_ERSW ((float) %.9g)\n#define OMM_EISW ((float) %.9g)\n#define OMM_ELJ2 ((float) %.9g)\n",
@@ -2168,7 +2169,8 @@ private:
             // (one force's expression inside the engine's own pair kernel: a float engine on its plain list path, no
             // table)
             nat.fuseAt = -1; nat.fusedRan = false;
-            if (!nb.prm.dbl && !nb.prm.ljpme && !nb.prm.allPairs && !nb.prm.internalBox && !nb.sorted && !nat.ljTab)
+            if (!nb.prm.dbl && !nb.prm.ljpme && !nb.prm.pme && !nb.prm.allPairs && !nb.prm.internalBox && !nb.sorted &&
+                !nat.ljTab)
                 for (size_t q = 0; q < nat.pairF.size(); q++) if (nat.pairF[q].fnFused) { nat.fuseAt = (int)q; break; }
             if (nat.fuseAt >= 0 && !nat.fuseSaid) {
                 nat.fuseSaid = true;

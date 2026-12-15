@@ -731,8 +731,9 @@ __device__ void directPairs(const DirectArgs& A, int si, int (*rEnd)[32], int (*
                 if (ex) return;
             }
             const R ir = rsq<R>(r2), ir2 = ir * ir, u = r2 * CC.inv_rc2, qq = r2 < CC.rc2 ? qi * pj.w : R(0);
-            R fr = qq * (ir * ir2 + hornerT<NG - 1>(CC.dpgs, u));
-            if (ENERGY) e += (double)(qq * (ir - hornerT<NG>(CC.pg, u) * CC.inv_rc));
+            R pgRc, dps; splitAt<NG>(CC, r2, ir, u, pgRc, dps);
+            R fr = qq * (ir * ir2 + dps);
+            if (ENERGY) e += (double)(qq * (ir - pgRc));
             if (tab) {
                 const int clj = scls[sl];
                 if (cli && clj) {
@@ -861,7 +862,8 @@ __global__ void slotExclusions(int n, const int* exStart, const int* exList, con
 // (tab: A, B of A / r^12 - B / r^6, ncls a side; scls: each slot's class, 0 an atom with none) in place of the
 // Lorentz-Berthelot one - a caller's own pair term of that form (CHARMM's NBFIX as a CustomNonbondedForce) with this
 // one's, in this one pass over the list
-template <bool ENERGY, bool FB = false, bool LJP = false, class R = float, bool TAB = false>
+// PMEF: OpenMM's PME in float, the split from erf (splitAt) - a variant of its own, so the prolate split's keeps its registers
+template <bool ENERGY, bool FB = false, bool LJP = false, class R = float, bool TAB = false, bool PMEF = false>
 // (the hot variant - float, forces only - held to 64 registers, 8 blocks an SM: occupancy 44 -> 50%, Cellulose 1329 ->
 // 1312 us a step, DHFR unchanged, no spills; the double, energy, LJPME and fallback variants spill under it, 12-1160
 // bytes)
@@ -978,8 +980,9 @@ __global__ void __launch_bounds__(128, (std::is_same<R, float>::value && !ENERGY
             const R rs = on ? r2 : C.rcLJ2;                     // a safe argument where off
             const R ir = rsq<R>(rs), ir2 = ir * ir, u = rs * C.inv_rc2;
             const R qq = on && r2 < C.rc2 ? pi.w * pj.w : R(0);
-            R fr = qq * (ir * ir2 + hornerT<NG - 1>(C.dpgs, u));     // dpgs: dPg/du with 2/rc^3 folded in
-            if (ENERGY) e += qq * (ir - hornerT<NG>(C.pg, u) * C.inv_rc);
+            R pgRc, dps; splitAt<NG, PMEF ? 1 : 0>(C, rs, ir, u, pgRc, dps);   // (dps: dPg/du with 2/rc^3 folded in)
+            R fr = qq * (ir * ir2 + dps);
+            if (ENERGY) e += qq * (ir - pgRc);
             if constexpr (TAB) {
                 const int ci = icl[wl][a];
                 // uniform: the group's atom has a class (not a water hydrogen)

@@ -1,7 +1,7 @@
 """openmm-opt: faster OpenMM on CUDA GPUs, as a plugin for a stock OpenMM (pip or conda).
 
 Installed, it takes effect in every script that imports openmm (openmm_opt_autoload, from a .pth file): OpenMM's own
-NonbondedForce is computed by openmm-opt's kernels (ESP electrostatics, openmm-opt's pair list) on the CUDA platform, with no change
+NonbondedForce is computed by openmm-opt's kernels (prolate electrostatics, openmm-opt's pair list) on the CUDA platform, with no change
 to the script. Where openmm-opt would not take a force (several GPUs, an accuracy past its reach, another platform) OpenMM's
 own kernel computes it.
 
@@ -43,6 +43,22 @@ def set_drop_in(on):
     load()
     ctypes.CDLL(PLUGIN).ommSetDropIn(ctypes.c_int(1 if on else 0))
 
+def set_electrostatics(method):
+    """how contexts made from now on compute a PME NonbondedForce: 'pme', OpenMM's PME itself (its alpha, mesh and
+    B-spline window, as OpenMM's own kernel chooses them: the same sum), or 'prolate', openmm-opt's prolate split (faster, a
+    different split of the same Ewald sum at the same tolerance). The environment's OPENMM_OPT_ELECTROSTATICS sets it
+    at load"""
+    import ctypes
+    if method not in ('pme', 'prolate'): raise ValueError("electrostatics: 'pme' or 'prolate'")
+    load()
+    ctypes.CDLL(PLUGIN).ommSetElectrostatics(ctypes.c_int(1 if method == 'pme' else 0))
+
+def get_electrostatics():
+    """'pme' or 'prolate': what set_electrostatics last chose"""
+    import ctypes
+    load()
+    return 'pme' if ctypes.CDLL(PLUGIN).ommGetElectrostatics() else 'prolate'
+
 def loaded():
     """whether the plugin is loaded into this process's OpenMM"""
     return getattr(openmm, '_openmm_opt_loaded', False)
@@ -50,7 +66,7 @@ def loaded():
 def NonbondedForce(force, skin=None, skin_h=None, overflow=None, window_points=None, split=None, window_shape=None):
     """an OmmNonbondedForce standing in for `force` (an openmm.NonbondedForce), copied from it in the plugin (the
     force's address handed over in a node of openmm-opt's type: no XML of its particles - 19 s of an STMV run's start).
-    window_points (5, 6; 8, 10 in double), split (the ESP split's shape c) and window_shape (c1) set openmm-opt's mesh by hand
+    window_points (5, 6; 8, 10 in double), split (the prolate split's shape c) and window_shape (c1) set openmm-opt's mesh by hand
     - an expert's setting: left out, they are chosen from the Ewald error tolerance"""
     load()
     if not isinstance(force, openmm.NonbondedForce): raise ValueError('not a NonbondedForce')

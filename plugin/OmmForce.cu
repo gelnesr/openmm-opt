@@ -88,7 +88,7 @@ static double openmmBackground(const OmmNonbondedForce& f, double qsum) {
         !openmmOmitsBackground())
         return 0;
     const double alpha = f.pmeAlpha > 0 ? f.pmeAlpha : std::sqrt(-std::log(2 * f.ewaldTolerance)) / f.cutoff;
-    return -138.935456 * M_PI * qsum * qsum / (2 * alpha * alpha);
+    return -omm::K_COUL * M_PI * qsum * qsum / (2 * alpha * alpha);
 }
 // CutoffNonPeriodic below this many atoms takes every pair (allpairs.cuh, the cutoff applied in the pair kernel) rather
 // than the list in an internal box: measured on water droplets on an A100 (mixed, us a LangevinMiddle step, all pairs
@@ -328,6 +328,13 @@ struct OmmStdEntry { std::shared_ptr<OmmNonbondedForce> force; int users = 0; };
 static std::mutex ommStdMu;
 // whether OpenMM's own NonbondedForce goes to omm (openmm_opt.set_drop_in): read as a context's kernels are made
 static std::atomic<bool> ommDropIn{true};
+// the electrostatics a PME NonbondedForce is computed with (openmm_opt.set_electrostatics; the environment's
+// OPENMM_OPT_ELECTROSTATICS=pme|prolate at load): 1 OpenMM's PME itself (its alpha, mesh and B-spline window: the
+// same sum as OpenMM's kernel), 0 the prolate split. Read as a context's kernel is first set up
+static std::atomic<int> ommElectrostatics{[] {
+    const char* e = std::getenv("OPENMM_OPT_ELECTROSTATICS");
+    return e && (std::string(e) == "pme" || std::string(e) == "PME") ? 1 : 0;
+}()};
 static std::map<std::pair<const void*, const Force*>, OmmStdEntry> ommStdForces;
 static const OmmNonbondedForce* asOmm(const Force* f, const CudaContext* cu) {
     if (auto* o = dynamic_cast<const OmmNonbondedForce*>(f)) return o;
@@ -431,6 +438,7 @@ private:
     void applyParameters(ContextImpl& context, cudaStream_t st);
     CudaContext& cu;
     const OmmNonbondedForce* force = nullptr; const System* system = nullptr;
+    int electrostatics = -1;   // (ommElectrostatics as this kernel was first set up: kept for its life)
     std::unique_ptr<omm::Nonbonded> nb;
     float4* posq = nullptr; float* qf = nullptr; int* flags = nullptr;
     // (each system atom's OpenMM index, from ommIn: the all-pairs path writes OpenMM's buffer itself)
@@ -766,6 +774,25 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
         prm.ljpme = true;
         prm.ljBeta = force->ljAlpha > 0 ? force->ljAlpha : ljpmeBeta(force->ewaldTolerance, force->cutoff);
         prm.ljShiftAtBeta = true;
+    }
+    // OpenMM's PME itself (openmm_opt.set_electrostatics('pme')): its alpha and mesh as OpenMM's kernel finds them -
+    // NonbondedForceImpl::calcPMEParameters on the force's settings (the System's default box), then the platform's
+    // legal FFT sizes - its order-5 B-spline window, one cutoff. The context's precision, as OpenMM's kernel (the float
+    // kernels' split from erff: splitAt - not the prolate split's tiers, which take double under 1e-4)
+    if (electrostatics < 0) electrostatics = ommElectrostatics.load();
+    if (electrostatics == 1 && force->method == NonbondedForce::PME) {
+        NonbondedForce pmeOf;
+        pmeOf.setNonbondedMethod(NonbondedForce::PME);
+        pmeOf.setCutoffDistance(force->cutoff);
+        pmeOf.setEwaldErrorTolerance(force->ewaldTolerance);
+        pmeOf.setPMEParameters(force->pmeAlpha, force->pmeGrid[0], force->pmeGrid[1], force->pmeGrid[2]);
+        double a = 0; int g[3] = {0, 0, 0};
+        NonbondedForceImpl::calcPMEParameters(*system, pmeOf, a, g[0], g[1], g[2], false);
+        prm.pme = true; prm.pmeAlpha = a; prm.P = 5;
+        for (int k = 0; k < 3; k++) prm.pmeN[k] = cu.findLegalFFTDimension(g[k]);
+        prm.dbl = cu.getUseDoublePrecision();
+        std::fprintf(stderr, "openmm-opt: PME, alpha %.5f /nm, mesh %dx%dx%d, %s precision\n", a, prm.pmeN[0],
+            prm.pmeN[1], prm.pmeN[2], prm.dbl ? "double" : "float");
     }
     // the split cutoff: the Coulomb's real space at rcC = 0.7 nm, the Lennard-Jones at the force's own cutoff, the mesh
     // sized for rcC at the default tier's accuracy - P 6, c 10.5, c1 13. The same Coulomb sum split elsewhere between
@@ -1743,6 +1770,10 @@ extern "C" OPENMM_EXPORT void registerPlatforms() {}
 // openmm_opt.set_drop_in: whether contexts made from now on compute OpenMM's own NonbondedForce with omm (1) or with
 // OpenMM's kernel (0); an OmmNonbondedForce is omm's either way
 extern "C" OPENMM_EXPORT void ommSetDropIn(int on) { OmmPlugin::ommDropIn = on != 0; }
+// openmm_opt.set_electrostatics: a PME NonbondedForce in contexts made from now on computed as OpenMM's PME (1) or with
+// the prolate split (0)
+extern "C" OPENMM_EXPORT void ommSetElectrostatics(int pme) { OmmPlugin::ommElectrostatics = pme != 0; }
+extern "C" OPENMM_EXPORT int ommGetElectrostatics() { return OmmPlugin::ommElectrostatics.load(); }
 // for Python (omm_openmm.updateParametersInContext), which has the NonbondedForce and Context as SWIG pointers: 0, or 1
 // with the exception's message in err
 extern "C" OPENMM_EXPORT int ommUpdateParametersInContext(

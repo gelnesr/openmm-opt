@@ -128,8 +128,9 @@ __device__ __forceinline__ void allPairBody(const AllPairArgs& A, long long w, l
                 const bool on = d2 < C.rc2;
                 const R r2 = on ? d2 : R(1), ir = rsq<R>(r2), ir2 = ir * ir, qq = on ? pi.w * pj.w : R(0),
                         u = r2 * C.inv_rc2;
-                R fr = qq * (ir * ir2 + hornerT<NG - 1>(C.dpgs, u));
-                if (ENERGY) e += (double)(qq * (ir - hornerT<NG>(C.pg, u) * C.inv_rc));
+                R pgRc, dps; splitAt<NG, 0>(C, r2, ir, u, pgRc, dps);   // (no mesh here: Pg is the reaction field's)
+                R fr = qq * (ir * ir2 + dps);
+                if (ENERGY) e += (double)(qq * (ir - pgRc));
                 const R ep24 = on ? R(li.y) * R(lq.y) : R(0);
                 const R sg = R(li.x) + R(lq.x), sr2 = sg * sg * ir2, sr6 = sr2 * sr2 * sr2;
                 R elj = (R(1) / R(6)) * ep24 * (sr6 * sr6 - sr6), frlj = ep24 * sr6 * (R(2) * sr6 - R(1)) * ir2;
@@ -173,8 +174,9 @@ __device__ __forceinline__ void allPairBody(const AllPairArgs& A, long long w, l
             R fr;
             if (CUT) {
                 const R u = r2 * C.inv_rc2;
-                fr = qq * (ir * ir2 + hornerT<NG - 1>(C.dpgs, u));
-                if (ENERGY) e += (double)(qq * (ir - hornerT<NG>(C.pg, u) * C.inv_rc));
+                R pgRc, dps; splitAt<NG, 0>(C, r2, ir, u, pgRc, dps);
+                fr = qq * (ir * ir2 + dps);
+                if (ENERGY) e += (double)(qq * (ir - pgRc));
             } else {
                 fr = qq * ir * ir2;
                 if (ENERGY) e += (double)(qq * ir);

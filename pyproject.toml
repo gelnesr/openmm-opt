@@ -5,7 +5,7 @@ build-backend = "scikit_build_core.build"
 [project]
 name = "openmm-opt"
 version = "0.1.0"
-description = "Faster OpenMM on CUDA GPUs: a plugin for stock OpenMM (omm's ESP electrostatics, pair list and graph-stepped integrator)"
+description = "Faster OpenMM on CUDA GPUs: a plugin for stock OpenMM (omm's prolate electrostatics, pair list and graph-stepped integrator)"
 readme = "README.md"
 license = { text = "MIT" }
 classifiers = ["License :: OSI Approved :: MIT License"]

@@ -204,7 +204,10 @@ __global__ void termForces(TermBases T, const BondTerm* bonds, const AngleTerm* 
         float r2 = dot3(d, d), ir = rsqrtf(r2), ir2 = ir * ir;
         float qm = PC.k_coul * x[q.i].w * x[q.j].w, qe = PC.k_coul * q.qq;
         float fr = qe * ir * ir2, ee = qe * ir;
-        if (r2 < PC.rc2) {
+        if (PC.pmeA > 0.f) {   // (OpenMM's PME: erf at any distance, as its exclusion term - erfSplit)
+            float pgRc, dps; erfSplit<float>(PC.pmeA, PC.pmeG, r2, ir, pgRc, dps);
+            ee -= qm * pgRc; fr += qm * dps;
+        } else if (r2 < PC.rc2) {
             float u = r2 * PC.inv_rc * PC.inv_rc;
             float pg = horner<NPG>(PC.pg, u), dpg = horner<NPG - 1>(PC.dpg, u);
             ee -= qm * pg * PC.inv_rc; fr += qm * dpg * PC.two_inv_rc3;
