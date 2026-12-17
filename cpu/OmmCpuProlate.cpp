@@ -33,6 +33,7 @@
 #include "FastList.h"
 #include "../src/prolate.h"
 #include <atomic>
+#include <thread>
 #include <complex>
 #include <cstdlib>
 #include <cstring>
@@ -199,7 +200,28 @@ inline fvec4 horner4(const float* c, int nc, fvec4 u) {
 }
 
 std::atomic<int> prolateOn{-1};      // ommCpuSetProlate: 1 on, 0 off, -1 from OPENMM_OPT_ELECTROSTATICS
-double profNs[7] = {0, 0, 0, 0, 0, 0, 0};   // spread, fold+fft, fft back+pad, gather, influence, list builds (ns), builds (count) (ommCpuProlateStats)
+double profNs[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+// (ommCpuProlateStats, ns but [6]) 0 spread + exceptions + pairs, 1 fold + transform, 2 columns, 3 transform back,
+// 4 gather (as thread 0 sees them), 5 list builds, 6 their count, 7 influence, 8 -, 9 the whole kernel
+// a barrier among the threads of one ThreadPool region: a region on OpenMM's pool costs tens of microseconds (each
+// thread woken and waited for: ~47 us at 10 threads), a barrier inside one about half a microsecond. It spins a while,
+// then yields, so a thread the system has taken off its core holds the others back no longer than it must
+struct SpinBarrier {
+    std::atomic<int> count{0}, generation{0};
+    int n = 1;
+    void reset(int threads) { n = threads; count.store(0); }
+    void wait() {
+        const int g = generation.load(std::memory_order_acquire);
+        if (count.fetch_add(1, std::memory_order_acq_rel) == n - 1) {
+            count.store(0, std::memory_order_relaxed);
+            generation.fetch_add(1, std::memory_order_release);
+            return;
+        }
+        for (int spins = 0; generation.load(std::memory_order_acquire) == g; spins++)
+            if (spins > 4000) std::this_thread::yield();
+    }
+};
+
 inline double nowNs() { return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 class ProlateNonbondedKernel : public CalcNonbondedForceKernel {
@@ -284,9 +306,48 @@ public:
             throw OpenMMException("openmm-opt CPU: the box has become triclinic; the prolate split here takes a rectangular box");
         for (int d = 0; d < 3; d++)
             if (box[d][d] < 2*rcLJ) throw OpenMMException("The periodic box size has decreased to less than twice the nonbonded cutoff.");
+        // one region on the thread pool for the whole step: spread, exceptions and pairs (independent of each other),
+        // then the mesh's phases, each after a barrier
+        const double tk = nowNs();
+        const int nt = data.threads.getNumThreads();
+        for (int d = 0; d < 3; d++) { L[d] = (float) box[d][d]; invL[d] = 1/L[d]; }
+        if (includeDirect) prepareDirect(ctx, box);
+        if (includeReciprocal) prepareMesh(box);
+        ePairs.assign(nt, 0.0); eExc.assign(nt, 0.0); eMesh.assign(nt, 0.0);
+        nextPair = 0; nextFold = 0; nextColumn = 0; nextBack = 0;
+        barrier.reset(nt);
+        double stamp[6];
+        data.threads.execute([&] (ThreadPool&, int t) {
+            if (t == 0) stamp[0] = nowNs();
+            if (includeReciprocal) spreadWork(t);
+            if (includeDirect) { exceptionsWork(t); pairsWork(t); }
+            if (!includeReciprocal) return;
+            barrier.wait(); if (t == 0) stamp[1] = nowNs();
+            foldWork(t);
+            barrier.wait(); if (t == 0) stamp[2] = nowNs();
+            columnWork(t);
+            barrier.wait(); if (t == 0) stamp[3] = nowNs();
+            backWork(t);
+            barrier.wait(); if (t == 0) stamp[4] = nowNs();
+            gatherWork(t);
+        });
+        data.threads.waitForThreads();
+        if (includeReciprocal) {
+            stamp[5] = nowNs();
+            for (int k = 0; k < 5; k++) profNs[k] += stamp[k+1] - stamp[k];
+        }
         double energy = 0;
-        if (includeDirect) energy += direct(ctx, box, includeEnergy);
-        if (includeReciprocal) energy += reciprocal(box, includeEnergy);
+        if (includeDirect) {
+            for (int t = 0; t < nt; t++) energy += ePairs[t] + eExc[t];
+            energy += dispersion/(box[0][0]*box[1][1]*box[2][2]);
+        }
+        if (includeReciprocal) {
+            double e = 0;
+            for (int t = 0; t < nt; t++) e += eMesh[t];
+            const double V = box[0][0]*box[1][1]*box[2][2];
+            energy += 0.5*e - K_COUL*chi0/rcC*qsq - K_COUL*qsum*qsum/(2*V)*2*M_PI*rcC*rcC*x2;   // mesh, self, background
+        }
+        profNs[9] += nowNs() - tk;
         return energy;
     }
 
@@ -357,7 +418,7 @@ private:
     }
 
     // --- direct space: the pairs, the exceptions, the dispersion correction
-    double direct(ContextImpl& ctx, const Vec3* box, bool includeEnergy) {
+    void prepareDirect(ContextImpl& ctx, const Vec3* box) {
         const float* posq = &data.posq[0];
         if (needRebuild(box)) {
             const double tb = nowNs();
@@ -366,140 +427,126 @@ private:
             listCutoff = rcC; listCutoffLJ = rcLJ; listPadding = padding;
             profNs[5] += nowNs() - tb; profNs[6] += 1;
         }
-        const int nt = data.threads.getNumThreads();
-        vector<double> threadEnergy(nt, 0.0);
-        const float L[3] = {(float) box[0][0], (float) box[1][1], (float) box[2][2]};
-        const float invL[3] = {1/L[0], 1/L[1], 1/L[2]};
+        exPos = reinterpret_cast<ReferencePlatform::PlatformData*>(ctx.getPlatformData())->positions->data();
+    }
+
+    // the listed pairs, blocks taken four at a time from a shared counter
+    void pairsWork(int t) {
+        const float* posq = &data.posq[0];
         const int numBlocks = list.getNumBlocks();
         const vector<int>& sortedAtoms = list.getSortedAtoms();
-        std::atomic<int> next{0};
-        data.threads.execute([&] (ThreadPool&, int t) {
             float* force = &data.threadForce[t][0];
-            double eth = 0;     // each block's float sum goes into double: a float total over the thread's blocks
-                                // (millions of terms) would lose tens of kJ/mol on a large system
-            const fvec4 boxL(L[0], L[1], L[2], 0), boxInv(invL[0], invL[1], invL[2], 0);
-            const float rcC2 = (float) (rcC*rcC), rcL2 = (float) (rcLJ*rcLJ), invRc = (float) (1/rcC), invRc2 = (float) (1/(rcC*rcC));
-            const float kc = (float) K_COUL, swr = (float) rsw, invSw = useSwitch ? (float) (1/(rcLJ - rsw)) : 0.0f;
-            while (true) {
-                int b0 = next.fetch_add(4);
-                if (b0 >= numBlocks) break;
-                for (int b = b0; b < std::min(b0+4, numBlocks); b++) {
-                    const int* atoms = &sortedAtoms[4*b];
-                    float bxs[4], bys[4], bzs[4], bq[4], bs[4], be[4];
-                    for (int k = 0; k < 4; k++) {
-                        const float* p = &posq[4*atoms[k]];
-                        bxs[k] = p[0]; bys[k] = p[1]; bzs[k] = p[2];
-                        const float* r = &prm[4*atoms[k]];
-                        bq[k] = r[0]*kc; bs[k] = r[1]; be[k] = r[2];
-                    }
-                    const fvec4 bx(bxs), by(bys), bz(bzs), bqk(bq), bsig(bs), beps(be);
-                    fvec4 fbx(0.0f), fby(0.0f), fbz(0.0f), eacc(0.0f);
-                    const vector<int>& nb = list.getBlockNeighbors(b);
-                    const vector<CpuNeighborList::BlockExclusionMask>& ex = list.getBlockExclusions(b);
-                    const int nn = nb.size();
-                    for (int p = 0; p < nn; p++) {
-                        const int j = nb[p];
-                        const float* pj = &posq[4*j];
-                        fvec4 dx = bx - pj[0], dy = by - pj[1], dz = bz - pj[2];
-                        dx -= round(dx*invL[0])*L[0]; dy -= round(dy*invL[1])*L[1]; dz -= round(dz*invL[2])*L[2];
-                        const fvec4 r2 = dx*dx + dy*dy + dz*dz;
-                        const ivec4 inL = r2 < rcL2;
-                        if ((ex[p] & 15) == 15 || !any(inL)) continue;
-                        const ivec4 excluded = fvec4::expandBitsToMask(ex[p]);
-                        const fvec4 ir = rsqrt(r2), ir2 = ir*ir;
-                        const float* rj = &prm[4*j];
-                        // Coulomb inside rcC
-                        const ivec4 inC = r2 < rcC2;
-                        const fvec4 qq = bqk*rj[0], u = r2*invRc2;
-                        fvec4 e = blendZero(qq*(ir - horner4(pgc, NPG, u)*invRc), inC);
-                        fvec4 fr = blendZero(qq*(ir*ir2 + horner4(dpgs, NPG, u)), inC);
-                        // Lennard-Jones (both atoms with LJ: eps zero otherwise)
-                        const fvec4 eps = beps*rj[2];
-                        if (any(eps != fvec4(0.0f))) {
-                            const fvec4 sig = bsig + rj[1], sr2 = sig*sig*ir2, sr6 = sr2*sr2*sr2;
-                            fvec4 elj = 4.0f*eps*(sr6*sr6 - sr6), flj = 24.0f*eps*(2.0f*sr6*sr6 - sr6)*ir2;
-                            if (useSwitch) {
-                                const fvec4 r = r2*ir, x = (r - swr)*invSw;
-                                const ivec4 inSw = r > swr;
-                                const fvec4 S = 1.0f + x*x*x*(-10.0f + x*(15.0f - 6.0f*x));
-                                const fvec4 dS = x*x*(-30.0f + x*(60.0f - 30.0f*x))*invSw;
-                                flj = blend(flj, flj*S - elj*dS*ir, inSw);
-                                elj = blend(elj, elj*S, inSw);
-                            }
-                            e += elj; fr += flj;
+        double eth = 0;     // each block's float sum goes into double: a float total over the thread's blocks
+                            // (millions of terms) would lose tens of kJ/mol on a large system
+        const fvec4 boxL(L[0], L[1], L[2], 0), boxInv(invL[0], invL[1], invL[2], 0);
+        const float rcC2 = (float) (rcC*rcC), rcL2 = (float) (rcLJ*rcLJ), invRc = (float) (1/rcC), invRc2 = (float) (1/(rcC*rcC));
+        const float kc = (float) K_COUL, swr = (float) rsw, invSw = useSwitch ? (float) (1/(rcLJ - rsw)) : 0.0f;
+        while (true) {
+            int b0 = nextPair.fetch_add(4);
+            if (b0 >= numBlocks) break;
+            for (int b = b0; b < std::min(b0+4, numBlocks); b++) {
+                const int* atoms = &sortedAtoms[4*b];
+                float bxs[4], bys[4], bzs[4], bq[4], bs[4], be[4];
+                for (int k = 0; k < 4; k++) {
+                    const float* p = &posq[4*atoms[k]];
+                    bxs[k] = p[0]; bys[k] = p[1]; bzs[k] = p[2];
+                    const float* r = &prm[4*atoms[k]];
+                    bq[k] = r[0]*kc; bs[k] = r[1]; be[k] = r[2];
+                }
+                const fvec4 bx(bxs), by(bys), bz(bzs), bqk(bq), bsig(bs), beps(be);
+                fvec4 fbx(0.0f), fby(0.0f), fbz(0.0f), eacc(0.0f);
+                const vector<int>& nb = list.getBlockNeighbors(b);
+                const vector<CpuNeighborList::BlockExclusionMask>& ex = list.getBlockExclusions(b);
+                const int nn = nb.size();
+                for (int p = 0; p < nn; p++) {
+                    const int j = nb[p];
+                    const float* pj = &posq[4*j];
+                    fvec4 dx = bx - pj[0], dy = by - pj[1], dz = bz - pj[2];
+                    dx -= round(dx*invL[0])*L[0]; dy -= round(dy*invL[1])*L[1]; dz -= round(dz*invL[2])*L[2];
+                    const fvec4 r2 = dx*dx + dy*dy + dz*dz;
+                    const ivec4 inL = r2 < rcL2;
+                    if ((ex[p] & 15) == 15 || !any(inL)) continue;
+                    const ivec4 excluded = fvec4::expandBitsToMask(ex[p]);
+                    const fvec4 ir = rsqrt(r2), ir2 = ir*ir;
+                    const float* rj = &prm[4*j];
+                    // Coulomb inside rcC
+                    const ivec4 inC = r2 < rcC2;
+                    const fvec4 qq = bqk*rj[0], u = r2*invRc2;
+                    fvec4 e = blendZero(qq*(ir - horner4(pgc, NPG, u)*invRc), inC);
+                    fvec4 fr = blendZero(qq*(ir*ir2 + horner4(dpgs, NPG, u)), inC);
+                    // Lennard-Jones (both atoms with LJ: eps zero otherwise)
+                    const fvec4 eps = beps*rj[2];
+                    if (any(eps != fvec4(0.0f))) {
+                        const fvec4 sig = bsig + rj[1], sr2 = sig*sig*ir2, sr6 = sr2*sr2*sr2;
+                        fvec4 elj = 4.0f*eps*(sr6*sr6 - sr6), flj = 24.0f*eps*(2.0f*sr6*sr6 - sr6)*ir2;
+                        if (useSwitch) {
+                            const fvec4 r = r2*ir, x = (r - swr)*invSw;
+                            const ivec4 inSw = r > swr;
+                            const fvec4 S = 1.0f + x*x*x*(-10.0f + x*(15.0f - 6.0f*x));
+                            const fvec4 dS = x*x*(-30.0f + x*(60.0f - 30.0f*x))*invSw;
+                            flj = blend(flj, flj*S - elj*dS*ir, inSw);
+                            elj = blend(elj, elj*S, inSw);
                         }
-                        e = blend(blendZero(e, inL), fvec4(0.0f), excluded);
-                        fr = blend(blendZero(fr, inL), fvec4(0.0f), excluded);
-                        eacc += e;
-                        const fvec4 fx = fr*dx, fy = fr*dy, fz = fr*dz;
-                        fbx += fx; fby += fy; fbz += fz;
-                        float* fj = &force[4*j];
-                        fj[0] -= reduceAdd(fx); fj[1] -= reduceAdd(fy); fj[2] -= reduceAdd(fz);
+                        e += elj; fr += flj;
                     }
-                    eth += reduceAdd(eacc);
-                    float ox[4], oy[4], oz[4];
-                    fbx.store(ox); fby.store(oy); fbz.store(oz);
-                    for (int k = 0; k < 4; k++) {
-                        if (4*b + k >= n) break;
-                        float* fa = &force[4*atoms[k]];
-                        fa[0] += ox[k]; fa[1] += oy[k]; fa[2] += oz[k];
-                    }
+                    e = blend(blendZero(e, inL), fvec4(0.0f), excluded);
+                    fr = blend(blendZero(fr, inL), fvec4(0.0f), excluded);
+                    eacc += e;
+                    const fvec4 fx = fr*dx, fy = fr*dy, fz = fr*dz;
+                    fbx += fx; fby += fy; fbz += fz;
+                    float* fj = &force[4*j];
+                    fj[0] -= reduceAdd(fx); fj[1] -= reduceAdd(fy); fj[2] -= reduceAdd(fz);
+                }
+                eth += reduceAdd(eacc);
+                float ox[4], oy[4], oz[4];
+                fbx.store(ox); fby.store(oy); fbz.store(oz);
+                for (int k = 0; k < 4; k++) {
+                    if (4*b + k >= n) break;
+                    float* fa = &force[4*atoms[k]];
+                    fa[0] += ox[k]; fa[1] += oy[k]; fa[2] += oz[k];
                 }
             }
-            threadEnergy[t] += eth;
-        });
-        data.threads.waitForThreads();
-        double energy = 0;
-        for (double v : threadEnergy) energy += v;
-        energy += exceptions(ctx, box);
-        energy += dispersion/(box[0][0]*box[1][1]*box[2][2]);
-        return energy;
+        }
+        ePairs[t] = eth;
     }
 
     // each exception: its own Coulomb and LJ, less the mesh's share of the pair; at the atoms' own positions, or the
-    // nearest image (setExceptionsUsePeriodicBoundaryConditions) - in double
-    double exceptions(ContextImpl& ctx, const Vec3* box) {
-        const vector<Vec3>& pos = *reinterpret_cast<ReferencePlatform::PlatformData*>(ctx.getPlatformData())->positions;
+    // nearest image (setExceptionsUsePeriodicBoundaryConditions) - in double. A thread's share: a fixed range
+    void exceptionsWork(int t) {
+        const Vec3* pos = exPos;
         const int ne = ei.size(), nt = data.threads.getNumThreads();
-        vector<double> threadEnergy(nt, 0.0);
-        const double rcC2 = rcC*rcC, sp[3] = {box[0][0], box[1][1], box[2][2]};
-        data.threads.execute([&] (ThreadPool&, int t) {
+        const double rcC2 = rcC*rcC, sp[3] = {L[0], L[1], L[2]};
             float* force = &data.threadForce[t][0];
-            double en = 0;
-            for (int e = t*ne/nt; e < (t+1)*ne/nt; e++) {
-                const int a = ei[e], b = ej[e];
-                Vec3 d = pos[a] - pos[b];
-                if (excPBC) for (int k = 0; k < 3; k++) d[k] -= sp[k]*std::round(d[k]/sp[k]);
-                const double r2 = d.dot(d);
-                if (r2 == 0) continue;
-                const double ir = 1/std::sqrt(r2), ir2 = ir*ir;
-                double ee = 0, fr = 0;
-                if (eqq[e] != 0) { ee += K_COUL*eqq[e]*ir; fr += K_COUL*eqq[e]*ir*ir2; }
-                if (eeps[e] != 0) {
-                    const double sr2 = esig[e]*esig[e]*ir2, sr6 = sr2*sr2*sr2;
-                    ee += 4*eeps[e]*(sr6*sr6 - sr6); fr += 24*eeps[e]*(2*sr6*sr6 - sr6)*ir2;
-                }
-                const double qm = K_COUL*q[a]*q[b];
-                if (qm != 0) {
-                    if (r2 < rcC2) {
-                        const double u = r2/rcC2;
-                        double pgv = 0, dpv = 0;
-                        for (int j = NPG-1; j >= 0; j--) pgv = pgv*u + (double) pgc[j];
-                        for (int j = NPG-1; j >= 0; j--) dpv = dpv*u + (double) dpgs[j];
-                        ee -= qm*pgv/rcC; fr += qm*dpv;
-                    }
-                    else { ee -= qm*ir; fr -= qm*ir*ir2; }
-                }
-                en += ee;
-                float* fa = &force[4*a]; float* fb = &force[4*b];
-                for (int k = 0; k < 3; k++) { fa[k] += (float) (fr*d[k]); fb[k] -= (float) (fr*d[k]); }
+        double en = 0;
+        for (int e = t*ne/nt; e < (t+1)*ne/nt; e++) {
+            const int a = ei[e], b = ej[e];
+            Vec3 d = pos[a] - pos[b];
+            if (excPBC) for (int k = 0; k < 3; k++) d[k] -= sp[k]*std::round(d[k]/sp[k]);
+            const double r2 = d.dot(d);
+            if (r2 == 0) continue;
+            const double ir = 1/std::sqrt(r2), ir2 = ir*ir;
+            double ee = 0, fr = 0;
+            if (eqq[e] != 0) { ee += K_COUL*eqq[e]*ir; fr += K_COUL*eqq[e]*ir*ir2; }
+            if (eeps[e] != 0) {
+                const double sr2 = esig[e]*esig[e]*ir2, sr6 = sr2*sr2*sr2;
+                ee += 4*eeps[e]*(sr6*sr6 - sr6); fr += 24*eeps[e]*(2*sr6*sr6 - sr6)*ir2;
             }
-            threadEnergy[t] = en;
-        });
-        data.threads.waitForThreads();
-        double energy = 0;
-        for (double v : threadEnergy) energy += v;
-        return energy;
+            const double qm = K_COUL*q[a]*q[b];
+            if (qm != 0) {
+                if (r2 < rcC2) {
+                    const double u = r2/rcC2;
+                    double pgv = 0, dpv = 0;
+                    for (int j = NPG-1; j >= 0; j--) pgv = pgv*u + (double) pgc[j];
+                    for (int j = NPG-1; j >= 0; j--) dpv = dpv*u + (double) dpgs[j];
+                    ee -= qm*pgv/rcC; fr += qm*dpv;
+                }
+                else { ee -= qm*ir; fr -= qm*ir*ir2; }
+            }
+            en += ee;
+            float* fa = &force[4*a]; float* fb = &force[4*b];
+            for (int k = 0; k < 3; k++) { fa[k] += (float) (fr*d[k]); fb[k] -= (float) (fr*d[k]); }
+        }
+        eExc[t] = en;
     }
 
     // OpenMM's rebuild test (cpu/OmmCpu.cpp), on this list's own reach
@@ -577,161 +624,149 @@ private:
         for (int d = 0; d < 3; d++) lastBox[d] = box[d][d];
     }
 
-    double reciprocal(const Vec3* box, bool includeEnergy) {
-        if (box[0][0] != lastBox[0] || box[1][1] != lastBox[1] || box[2][2] != lastBox[2]) { double ti = nowNs(); influence(box); profNs[4] += nowNs() - ti; }
-        const float* posq = &data.posq[0];
-        const int nx = nm[0], ny = nm[1], nz = nm[2], nh = nz/2 + 1, nt = data.threads.getNumThreads();
-        const int NY = np[1], NZ = np[2], off = P/2 - 1;
-        const size_t npad = padded.size();
-        const float tm[3] = {(float) (nx/box[0][0]), (float) (ny/box[1][1]), (float) (nz/box[2][2])};
+    void prepareMesh(const Vec3* box) {
+        if (box[0][0] != lastBox[0] || box[1][1] != lastBox[1] || box[2][2] != lastBox[2]) { double ti = nowNs(); influence(box); profNs[7] += nowNs() - ti; }
+        const int nt = data.threads.getNumThreads();
+        for (int d = 0; d < 3; d++) tm[d] = (float) (nm[d]/box[d][d]);
         wm.resize(3*(size_t) n); ww.resize(3*(size_t) P*n); wd.resize(3*(size_t) P*n);
-        double t0 = nowNs();
-        // spread: each atom's window (weights and t-derivatives, kept for the gather) onto its thread's padded mesh
         if ((int) tgrid.size() != nt) tgrid.assign(nt, vector<double>());
-        data.threads.execute([&] (ThreadPool&, int t) {
-            vector<double>& g = tgrid[t];
-            g.assign(npad, 0.0);
-            for (int i = t*n/nt; i < (t+1)*n/nt; i++) {
-                const double qi = q[i];
-                if (qi == 0) continue;
-                const float* p = &posq[4*i];
-                int* m = &wm[3*i];
-                float* w = &ww[3*(size_t) P*i];
-                float* dw = &wd[3*(size_t) P*i];
-                for (int d = 0; d < 3; d++) {
-                    float tt = p[d]*tm[d];
-                    tt -= nm[d]*std::floor(tt/nm[d]);
-                    if (!(tt >= 0 && tt < nm[d])) tt = 0;
-                    const int m0 = (int) std::floor(tt - 0.5f*PS) + 1;
-                    m[d] = m0 + off;
-                    for (int a = 0; a < PS; a++) {
-                        const float sa = (tt - (float) (m0 + a))*(2.0f/PS), u = sa*sa;
-                        float v = 0, dv = 0;
-                        if (u < 1) {
-                            for (int j = NWIN-1; j >= 0; j--) v = v*u + winc[j];
-                            for (int j = NWIN-1; j >= 0; j--) dv = dv*u + dwinc[j];
-                            dv *= 2*sa*(2.0f/PS);
-                        }
-                        w[d*PS+a] = v; dw[d*PS+a] = dv;
-                    }
-                }
-                const float *wx = w, *wy = w + PS, *wz = w + 2*PS;
-                double* base = g.data() + ((size_t) m[0]*NY + m[1])*NZ + m[2];
-                for (int a = 0; a < PS; a++)
-                    for (int b = 0; b < PS; b++) {
-                        const double wab = qi*wx[a]*wy[b];
-                        double* row = base + ((size_t) a*NY + b)*NZ;
-                        for (int c = 0; c < PS; c++) row[c] += wab*wz[c];
-                    }
-            }
-        });
-        data.threads.waitForThreads();
-        double t1 = nowNs(); profNs[0] += t1 - t0;
-        // each x plane: the threads' padded meshes folded onto it, then its z and y transforms
-        const int PW = ny*nh, CW = 32, blocks = (PW + CW - 1)/CW, NS = std::max(nz, std::max(ny, nx)*CW);
         if ((int) scratch.size() != nt) scratch.assign(nt, vector<cd>());
-        std::atomic<int> next{0};
-        data.threads.execute([&] (ThreadPool&, int t) {
-            vector<cd>& sc = scratch[t];
-            sc.resize(2*nz + (size_t) ny*nh + 8*nh + (size_t) nx*CW + 8*CW + NS);
-            cd *a = sc.data(), *b = a + nz, *rows = b + nz, *tmp = rows + (size_t) ny*nh;
-            while (true) {
-                const int x = next.fetch_add(1);
-                if (x >= nx) break;
-                for (int y = 0; y < ny; y++) {
-                    double* out = &real[((size_t) x*ny + y)*nz];
-                    std::fill(out, out + nz, 0.0);
-                    for (int u = 0; u < nt; u++)
-                        for (int px : alias[0][x])
-                            for (int py : alias[1][y]) {
-                                const double* row = &tgrid[u][((size_t) px*NY + py)*NZ];
-                                for (int pz = 0; pz < NZ; pz++) out[pmap[2][pz]] += row[pz];
-                            }
-                }
-                planeFFT(real.data(), half.data(), fft, x, false, a, b, rows, tmp);
-            }
-        });
-        data.threads.waitForThreads();
-        double t2 = nowNs(); profNs[1] += t2 - t1;
-        // each block of columns: its x transform, G (and the energy: 1/2 sum_k G |B_k|^2 over the whole spectrum, a
-        // half-spectrum point standing for two but at z 0 and nz/2), the x transform back
-        if ((int) tenergy.size() != nt) tenergy.assign(nt, 0.0);
-        next = 0;
-        data.threads.execute([&] (ThreadPool&, int t) {
-            cd *out = scratch[t].data(), *tmp = out + (size_t) nx*CW;
-            double e = 0;
-            while (true) {
-                const int bk = next.fetch_add(1);
-                if (bk >= blocks) break;
-                const int c0 = bk*CW, W = std::min(CW, PW - c0);
-                columnFFT(half.data(), fft, c0, W, false, out, tmp);
-                for (int x = 0; x < nx; x++)
-                    for (int c = c0; c < c0 + W; c++) {
-                        const size_t k = (size_t) x*PW + c;
-                        const int z = c % nh;
-                        const double g = G[k];
-                        e += (z == 0 || 2*z == nz ? 1 : 2)*g*std::norm(half[k]);
-                        half[k] *= g;
-                    }
-                columnFFT(half.data(), fft, c0, W, true, out, tmp);
-            }
-            tenergy[t] = e;
-        });
-        data.threads.waitForThreads();
-        double e = 0;
-        for (int t = 0; t < nt; t++) e += tenergy[t];
-        e *= 0.5;
-        // each x plane: its y and z transforms back, then its padded copies (the potential the gather reads)
-        next = 0;
-        data.threads.execute([&] (ThreadPool&, int t) {
-            vector<cd>& sc = scratch[t];
-            cd *a = sc.data(), *b = a + nz, *rows = b + nz, *tmp = rows + (size_t) ny*nh;
-            while (true) {
-                const int x = next.fetch_add(1);
-                if (x >= nx) break;
-                planeFFT(real.data(), half.data(), fft, x, true, a, b, rows, tmp);
-                for (int px : alias[0][x])
-                    for (int py = 0; py < NY; py++) {
-                        const double* in = &real[((size_t) x*ny + pmap[1][py])*nz];
-                        double* o = &padded[((size_t) px*NY + py)*NZ];
-                        for (int pz = 0; pz < NZ; pz++) o[pz] = in[pmap[2][pz]];
-                    }
-            }
-        });
-        data.threads.waitForThreads();
-        double t3 = nowNs(); profNs[2] += t3 - t2;
-        // gather: F_i = -q_i sum_m grad phi(x_i - m h) c_m
-        data.threads.execute([&] (ThreadPool&, int t) {
-            float* force = &data.threadForce[t][0];
-            for (int i = t*n/nt; i < (t+1)*n/nt; i++) {
-                const double qi = q[i];
-                if (qi == 0) continue;
-                const int* m = &wm[3*i];
-                const float* w = &ww[3*(size_t) P*i];
-                const float* dw = &wd[3*(size_t) P*i];
-                const float *wx = w, *wy = w + PS, *wz = w + 2*PS, *dx = dw, *dy = dw + PS, *dz = dw + 2*PS;
-                const double* base = padded.data() + ((size_t) m[0]*NY + m[1])*NZ + m[2];
-                double gx = 0, gy = 0, gz = 0;
+    }
+
+    // spread: each atom's window (weights and t-derivatives, kept for the gather) onto its thread's padded mesh
+    void spreadWork(int t) {
+        const float* posq = &data.posq[0];
+        const int nt = data.threads.getNumThreads(), NY = np[1], NZ = np[2], off = P/2 - 1;
+        vector<double>& g = tgrid[t];
+        g.assign(padded.size(), 0.0);
+        for (int i = t*n/nt; i < (t+1)*n/nt; i++) {
+            const double qi = q[i];
+            if (qi == 0) continue;
+            const float* p = &posq[4*i];
+            int* m = &wm[3*i];
+            float* w = &ww[3*(size_t) P*i];
+            float* dw = &wd[3*(size_t) P*i];
+            for (int d = 0; d < 3; d++) {
+                float tt = p[d]*tm[d];
+                tt -= nm[d]*std::floor(tt/nm[d]);
+                if (!(tt >= 0 && tt < nm[d])) tt = 0;
+                const int m0 = (int) std::floor(tt - 0.5f*PS) + 1;
+                m[d] = m0 + off;
                 for (int a = 0; a < PS; a++) {
-                    double sa = 0, sad = 0, sdy = 0;
-                    for (int b = 0; b < PS; b++) {
-                        const double* row = base + ((size_t) a*NY + b)*NZ;
-                        double s0 = 0, s1 = 0;
-                        for (int c = 0; c < PS; c++) { s0 += wz[c]*row[c]; s1 += dz[c]*row[c]; }
-                        sa += wy[b]*s0; sdy += dy[b]*s0; sad += wy[b]*s1;
+                    const float sa = (tt - (float) (m0 + a))*(2.0f/PS), u = sa*sa;
+                    float v = 0, dv = 0;
+                    if (u < 1) {
+                        for (int j = NWIN-1; j >= 0; j--) v = v*u + winc[j];
+                        for (int j = NWIN-1; j >= 0; j--) dv = dv*u + dwinc[j];
+                        dv *= 2*sa*(2.0f/PS);
                     }
-                    gx += dx[a]*sa; gy += wx[a]*sdy; gz += wx[a]*sad;
+                    w[d*PS+a] = v; dw[d*PS+a] = dv;
                 }
-                float* f = &force[4*i];
-                f[0] -= (float) (qi*gx*tm[0]); f[1] -= (float) (qi*gy*tm[1]); f[2] -= (float) (qi*gz*tm[2]);
             }
-        });
-        data.threads.waitForThreads();
-        profNs[3] += nowNs() - t3;
-        const double V = box[0][0]*box[1][1]*box[2][2];
-        const double self = -K_COUL*chi0/rcC*qsq;
-        const double background = -K_COUL*qsum*qsum/(2*V)*2*M_PI*rcC*rcC*x2;
-        return e + self + background;
+            const float *wx = w, *wy = w + PS, *wz = w + 2*PS;
+            double* base = g.data() + ((size_t) m[0]*NY + m[1])*NZ + m[2];
+            for (int a = 0; a < PS; a++)
+                for (int b = 0; b < PS; b++) {
+                    const double wab = qi*wx[a]*wy[b];
+                    double* row = base + ((size_t) a*NY + b)*NZ;
+                    for (int c = 0; c < PS; c++) row[c] += wab*wz[c];
+                }
+        }
+    }
+
+    static constexpr int CW = 32;   // columns per block of the x transform
+
+    // each x plane: the threads' padded meshes folded onto it, then its z and y transforms
+    void foldWork(int t) {
+        const int nx = nm[0], ny = nm[1], nz = nm[2], nh = nz/2 + 1, nt = data.threads.getNumThreads(), NY = np[1], NZ = np[2];
+        vector<cd>& sc = scratch[t];
+        sc.resize(2*nz + (size_t) ny*nh + 8*nh + (size_t) nx*CW + 8*CW + std::max(nz, std::max(ny, nx)*CW));
+        cd *a = sc.data(), *b = a + nz, *rows = b + nz, *tmp = rows + (size_t) ny*nh;
+        while (true) {
+            const int x = nextFold.fetch_add(1);
+            if (x >= nx) break;
+            for (int y = 0; y < ny; y++) {
+                double* out = &real[((size_t) x*ny + y)*nz];
+                std::fill(out, out + nz, 0.0);
+                for (int u = 0; u < nt; u++)
+                    for (int px : alias[0][x])
+                        for (int py : alias[1][y]) {
+                            const double* row = &tgrid[u][((size_t) px*NY + py)*NZ];
+                            for (int pz = 0; pz < NZ; pz++) out[pmap[2][pz]] += row[pz];
+                        }
+            }
+            planeFFT(real.data(), half.data(), fft, x, false, a, b, rows, tmp);
+        }
+    }
+
+    // each block of columns: its x transform, G (and the energy: 1/2 sum_k G |B_k|^2 over the whole spectrum, a
+    // half-spectrum point standing for two but at z 0 and nz/2), the x transform back
+    void columnWork(int t) {
+        const int nx = nm[0], ny = nm[1], nz = nm[2], nh = nz/2 + 1, PW = ny*nh, blocks = (PW + CW - 1)/CW;
+        cd *out = scratch[t].data(), *tmp = out + (size_t) nx*CW;
+        double e = 0;
+        while (true) {
+            const int bk = nextColumn.fetch_add(1);
+            if (bk >= blocks) break;
+            const int c0 = bk*CW, W = std::min(CW, PW - c0);
+            columnFFT(half.data(), fft, c0, W, false, out, tmp);
+            for (int x = 0; x < nx; x++)
+                for (int c = c0; c < c0 + W; c++) {
+                    const size_t k = (size_t) x*PW + c;
+                    const int z = c % nh;
+                    const double g = G[k];
+                    e += (z == 0 || 2*z == nz ? 1 : 2)*g*std::norm(half[k]);
+                    half[k] *= g;
+                }
+            columnFFT(half.data(), fft, c0, W, true, out, tmp);
+        }
+        eMesh[t] = e;
+    }
+
+    // each x plane: its y and z transforms back, then its padded copies (the potential the gather reads)
+    void backWork(int t) {
+        const int nx = nm[0], ny = nm[1], nz = nm[2], nh = nz/2 + 1, NY = np[1], NZ = np[2];
+        vector<cd>& sc = scratch[t];
+        cd *a = sc.data(), *b = a + nz, *rows = b + nz, *tmp = rows + (size_t) ny*nh;
+        while (true) {
+            const int x = nextBack.fetch_add(1);
+            if (x >= nx) break;
+            planeFFT(real.data(), half.data(), fft, x, true, a, b, rows, tmp);
+            for (int px : alias[0][x])
+                for (int py = 0; py < NY; py++) {
+                    const double* in = &real[((size_t) x*ny + pmap[1][py])*nz];
+                    double* o = &padded[((size_t) px*NY + py)*NZ];
+                    for (int pz = 0; pz < NZ; pz++) o[pz] = in[pmap[2][pz]];
+                }
+        }
+    }
+
+    // gather: F_i = -q_i sum_m grad phi(x_i - m h) c_m
+    void gatherWork(int t) {
+        const int nt = data.threads.getNumThreads(), NY = np[1], NZ = np[2];
+        float* force = &data.threadForce[t][0];
+        for (int i = t*n/nt; i < (t+1)*n/nt; i++) {
+            const double qi = q[i];
+            if (qi == 0) continue;
+            const int* m = &wm[3*i];
+            const float* w = &ww[3*(size_t) P*i];
+            const float* dw = &wd[3*(size_t) P*i];
+            const float *wx = w, *wy = w + PS, *wz = w + 2*PS, *dx = dw, *dy = dw + PS, *dz = dw + 2*PS;
+            const double* base = padded.data() + ((size_t) m[0]*NY + m[1])*NZ + m[2];
+            double gx = 0, gy = 0, gz = 0;
+            for (int a = 0; a < PS; a++) {
+                double sa = 0, sad = 0, sdy = 0;
+                for (int b = 0; b < PS; b++) {
+                    const double* row = base + ((size_t) a*NY + b)*NZ;
+                    double s0 = 0, s1 = 0;
+                    for (int c = 0; c < PS; c++) { s0 += wz[c]*row[c]; s1 += dz[c]*row[c]; }
+                    sa += wy[b]*s0; sdy += dy[b]*s0; sad += wy[b]*s1;
+                }
+                gx += dx[a]*sa; gy += wx[a]*sdy; gz += wx[a]*sad;
+            }
+            float* f = &force[4*i];
+            f[0] -= (float) (qi*gx*tm[0]); f[1] -= (float) (qi*gy*tm[1]); f[2] -= (float) (qi*gz*tm[2]);
+        }
     }
 
     CpuPlatform::PlatformData& data;
@@ -755,7 +790,12 @@ private:
     vector<cd> half;                    // its half spectrum
     vector<vector<double> > tgrid;      // each thread's padded mesh (the spread)
     vector<vector<cd> > scratch;        // each thread's transform scratch
-    vector<double> tenergy;
+    // the step in progress (execute): the box, the mesh scale, shared counters, each thread's energies
+    float L[3] = {1, 1, 1}, invL[3] = {1, 1, 1}, tm[3] = {0, 0, 0};
+    const Vec3* exPos = nullptr;
+    std::atomic<int> nextPair{0}, nextFold{0}, nextColumn{0}, nextBack{0};
+    vector<double> ePairs, eExc, eMesh;
+    SpinBarrier barrier;
     int np[3] = {0, 0, 0};
     vector<int> pmap[3];                // padded point -> mesh point, an axis
     vector<vector<int> > alias[3];      // mesh point -> its padded points
@@ -787,4 +827,23 @@ void ommCpuInstallProlate(Platform& cpu) {
 // OPENMM_OPT_ELECTROSTATICS says (pme: OpenMM's; else the split)
 extern "C" void ommCpuSetProlate(int on) { prolateOn = on < 0 ? -1 : (on ? 1 : 0); }
 
-extern "C" void ommCpuProlateStats(double* out, int reset) { for (int i = 0; i < 7; i++) { out[i] = profNs[i]; if (reset) profNs[i] = 0; } }
+extern "C" void ommCpuProlateStats(double* out, int reset) { for (int i = 0; i < 10; i++) { out[i] = profNs[i]; if (reset) profNs[i] = 0; } }
+
+// microbenchmark: the cost of one empty parallel region on OpenMM's ThreadPool, and of a spin barrier among the same threads
+extern "C" void ommCpuBenchRegions(int threads, int reps, double* out) {
+    OpenMM::ThreadPool pool(threads);
+    double t0 = nowNs();
+    for (int r = 0; r < reps; r++) { pool.execute([] (OpenMM::ThreadPool&, int) {}); pool.waitForThreads(); }
+    out[0] = (nowNs() - t0)/reps;
+    std::atomic<int> arrived{0};
+    t0 = nowNs();
+    pool.execute([&] (OpenMM::ThreadPool&, int) {
+        for (int r = 0; r < reps; r++) {
+            const int target = (r + 1)*threads;
+            arrived.fetch_add(1);
+            while (arrived.load(std::memory_order_acquire) < target) {}
+        }
+    });
+    pool.waitForThreads();
+    out[1] = (nowNs() - t0)/reps;
+}
