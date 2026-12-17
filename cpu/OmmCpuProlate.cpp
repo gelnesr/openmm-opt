@@ -35,6 +35,7 @@
 #include <atomic>
 #include <thread>
 #include <complex>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -200,6 +201,19 @@ inline fvec4 horner4(const float* c, int nc, fvec4 u) {
 }
 
 std::atomic<int> prolateOn{-1};      // ommCpuSetProlate: 1 on, 0 off, -1 from OPENMM_OPT_ELECTROSTATICS
+
+// OpenMM before 8.3 leaves a charged system's neutralising background out of its PME energy (-k pi Q^2 / (2 V alpha^2)
+// at the alpha it takes); from 8.3 on it is in. The split's own background term is in here at any version, so before
+// 8.3 OpenMM's is taken back out and the energy is the running OpenMM's at the same settings - as the GPU engine does
+// (plugin/OmmForce.cu: openmmBackground). Its coefficient of 1/V; zero from 8.3 on. A constant for a box and charge
+bool openmmOmitsBackground() {
+    static const bool omits = [] {
+        int ma = 0, mi = 0;
+        std::sscanf(Platform::getOpenMMVersion().c_str(), "%d.%d", &ma, &mi);
+        return ma < 8 || (ma == 8 && mi < 3);
+    }();
+    return omits;
+}
 double profNs[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 // (ommCpuProlateStats, ns but [6]) 0 spread + exceptions + pairs, 1 fold + transform, 2 columns, 3 transform back,
 // 4 gather (as thread 0 sees them), 5 list builds, 6 their count, 7 influence, 8 -, 9 the whole kernel
@@ -247,6 +261,7 @@ public:
         padding = 0.2;
         readParameters(force);
         dispersion = force.getUseDispersionCorrection() ? NonbondedForceImpl::calcDispersionCorrection(system, force) : 0.0;
+        setOpenmmBackground(force);
 
         // the split (the GPU engine's default: P 6, c 10.5, c1 13)
         const double c = 10.5, c1 = 13.0;
@@ -345,7 +360,8 @@ public:
             double e = 0;
             for (int t = 0; t < nt; t++) e += eMesh[t];
             const double V = box[0][0]*box[1][1]*box[2][2];
-            energy += 0.5*e - K_COUL*chi0/rcC*qsq - K_COUL*qsum*qsum/(2*V)*2*M_PI*rcC*rcC*x2;   // mesh, self, background
+            energy += 0.5*e - K_COUL*chi0/rcC*qsq - K_COUL*qsum*qsum/(2*V)*2*M_PI*rcC*rcC*x2   // mesh, self, background
+                      - ommBg/V;                                                                // (before 8.3: as OpenMM)
         }
         profNs[9] += nowNs() - tk;
         return energy;
@@ -363,6 +379,7 @@ public:
         readParameters(force);
         if (hasLJ != oldLJ) last.clear();                  // a pair's reach may have grown: build the list again
         dispersion = force.getUseDispersionCorrection() ? NonbondedForceImpl::calcDispersionCorrection(ctx.getSystem(), force) : 0.0;
+        setOpenmmBackground(force);
     }
     void getPMEParameters(double& alpha, int& nx, int& ny, int& nz) const override {
         if (!mine) { stock.getAs<CalcNonbondedForceKernel>().getPMEParameters(alpha, nx, ny, nz); return; }
@@ -391,6 +408,17 @@ private:
         if (a[1] != 0 || a[2] != 0 || b[0] != 0 || b[2] != 0 || c[0] != 0 || c[1] != 0) return false;
         for (int i = 0; i < system.getNumParticles(); i++) if (system.isVirtualSite(i)) return false;
         return true;
+    }
+
+    // OpenMM's background coefficient (openmmOmitsBackground), at the alpha it takes: the given one, or
+    // sqrt(-ln(2 tol)) / rc (NonbondedForceImpl::calcPMEParameters)
+    void setOpenmmBackground(const NonbondedForce& force) {
+        ommBg = 0;
+        if (!openmmOmitsBackground()) return;
+        double alpha; int gx, gy, gz;
+        force.getPMEParameters(alpha, gx, gy, gz);
+        if (!(alpha > 0)) alpha = std::sqrt(-std::log(2*force.getEwaldErrorTolerance()))/force.getCutoffDistance();
+        ommBg = -K_COUL*M_PI*qsum*qsum/(2*alpha*alpha);
     }
 
     void readParameters(const NonbondedForce& force) {
@@ -779,7 +807,7 @@ private:
     vector<float> prm;          // per atom: charge, sigma/2, sqrt(epsilon), 0
     vector<double> q;
     vector<char> hasLJ;
-    double qsum = 0, qsq = 0, dispersion = 0, chi0 = 0, x2 = 0;
+    double qsum = 0, qsq = 0, dispersion = 0, chi0 = 0, x2 = 0, ommBg = 0;
     vector<int> ei, ej;
     vector<double> eqq, esig, eeps;
     float pgc[NPG], dpgs[NPG], winc[NWIN], dwinc[NWIN];
