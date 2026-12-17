@@ -217,7 +217,7 @@ It runs **2.5–2.9× faster than stock OpenMM's CPU platform**, at every thread
 <img alt="DHFR on OpenMM's CPU platform, NPT and NVT: ns/day against the number of threads for stock OpenMM and openmm-opt (top), and openmm-opt's speedup over stock at each thread count, 2.5x to 2.9x (bottom)" src="docs/speed_cpu.svg">
 
 Time per step in ms for DHFR (23,558 atoms) with OpenMM 8.4, on a 14-core ARM CPU (10 performance cores and 4
-efficiency cores; the shaded column adds the efficiency cores, which slow both down). Speedup is stock / openmm-opt.
+efficiency cores; the hatched bars add the efficiency cores, which slow both down). Speedup is stock / openmm-opt.
 
 | threads | NPT stock | NPT openmm-opt | speedup | NVT stock | NVT openmm-opt | speedup |
 |---|---|---|---|---|---|---|
