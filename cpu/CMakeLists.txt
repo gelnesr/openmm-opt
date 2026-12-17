@@ -27,4 +27,4 @@ set_target_properties(OpenMMOptCPU PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUI
                       BUILD_RPATH "${OPENMM_LIB_DIR};${OPENMM_CPU_LIB_DIR}")
 target_include_directories(OpenMMOptCPU PRIVATE ${OPENMM_INCLUDE_DIR} ${OPENMM_INCLUDE_DIR}/openmm/reference ${OPENMM_INCLUDE_DIR}/openmm/cpu)
 target_link_libraries(OpenMMOptCPU PRIVATE ${OPENMM_LIB} ${OPENMM_CPU_LIB})
-target_compile_options(OpenMMOptCPU PRIVATE -O2 -Wno-deprecated-declarations)
+target_compile_options(OpenMMOptCPU PRIVATE -O3 -Wno-deprecated-declarations)
