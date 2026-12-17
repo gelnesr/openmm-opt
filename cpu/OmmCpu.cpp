@@ -62,6 +62,7 @@ using namespace OpenMM;
 using std::vector;
 
 void ommCpuInstallProlate(Platform& cpu);   // OmmCpuProlate.cpp
+void ommCpuInstallIntegrator(Platform& cpu);   // OmmCpuIntegrate.cpp
 
 namespace {
 
@@ -181,6 +182,7 @@ void install() {
     Platform& cpu = Platform::getPlatformByName("CPU");
     cpu.registerKernelFactory(CalcForcesAndEnergyKernel::Name(), new OptKernelFactory());
     ommCpuInstallProlate(cpu);
+    ommCpuInstallIntegrator(cpu);
     installed = true;
 }
 
