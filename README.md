@@ -198,6 +198,60 @@ The patch adds virtual methods to two of OpenMM's kernel classes, which changes 
 loaded into a patched OpenMM must be built against the patched headers, openmm-opt included. A plugin built against
 stock OpenMM can crash in a patched one.
 
+## On a CPU (experimental)
+
+openmm-opt also has a library for OpenMM's CPU platform, for runs without a GPU. It is separate from the CUDA plugin
+(C++ only, built and loaded on its own) and changes nothing on the GPU. It replaces three of the CPU platform's kernels:
+
+- **The neighbor list:** a faster build of the same list (the same pairs, so OpenMM's own forces, to rounding).
+- **Electrostatics:** the same prolate split the GPU engine uses by default, in the same cases (PME, a cutoff of
+  0.9 nm or more, Ewald tolerance 4e-4 to 6e-4, a rectangular box), with its pairs pruned every few steps to those
+  near the cutoff. Anything else stays with OpenMM's kernel, as does everything with `OPENMM_OPT_ELECTROSTATICS=pme`
+  (then only the list is openmm-opt's).
+- **`LangevinMiddleIntegrator`'s step:** the same update and OpenMM's own constraint solvers (CCMA and SETTLE), run
+  in one pass over the threads instead of several. Its random numbers are made as OpenMM's are, so a trajectory is
+  the same in distribution as OpenMM's, not to the bit.
+
+It runs **2.5–2.9× faster than stock OpenMM's CPU platform**, at every thread count:
+
+<img alt="DHFR on OpenMM's CPU platform, NPT and NVT: ns/day against the number of threads for stock OpenMM and openmm-opt (top), and openmm-opt's speedup over stock at each thread count, 2.5x to 2.9x (bottom)" src="docs/speed_cpu.svg">
+
+Time per step in ms for DHFR (23,558 atoms) with OpenMM 8.4, on a 14-core ARM CPU (10 performance cores and 4
+efficiency cores; the shaded column adds the efficiency cores, which slow both down). Speedup is stock / openmm-opt.
+
+| threads | NPT stock | NPT openmm-opt | speedup | NVT stock | NVT openmm-opt | speedup |
+|---|---|---|---|---|---|---|
+| 1 | 39.32 | 15.11 | **2.60×** | 36.25 | 13.84 | **2.62×** |
+| 2 | 21.79 | 8.06 | **2.70×** | 19.98 | 7.37 | **2.71×** |
+| 4 | 12.80 | 4.40 | **2.91×** | 11.77 | 4.12 | **2.86×** |
+| 8 | 7.94 | 2.77 | **2.87×** | 7.53 | 2.59 | **2.90×** |
+| 10 | 7.41 | 2.59 | **2.86×** | 7.02 | 2.41 | **2.91×** |
+| 14 | 7.65 | 2.85 | 2.68× | 6.95 | 2.80 | 2.48× |
+
+The settings and timing are `benchmarks/benchmark.py`'s (OpenMM's benchmark settings, above), on the CPU platform:
+`benchmarks/benchmark_cpu.py`. Stock runs without `DeterministicForces`, at its fastest. Forces against OpenMM's PME
+converged (tolerance 1e-6) are 2.7e-4 relative RMS on DHFR and 2.2e-4 on ApoA1, against stock PME's 6.0e-4 and 5.2e-4
+at the same tolerance (5e-4).
+
+**Status.** So far it has run on Apple silicon (ARM) with OpenMM 8.4 only. On x86 CPUs, OpenMM's own pair loop is
+8 wide (AVX) and openmm-opt's is still 4 wide, so the speedup there is not yet known.
+
+**Build and use.** Build it against the OpenMM it will run with (it uses the CPU platform's own classes), then load it
+before making the Context:
+
+```bash
+cmake -S cpu -B cpu/build -DCMAKE_BUILD_TYPE=Release && cmake --build cpu/build
+```
+
+```python
+import openmm
+openmm.Platform.loadPluginLibrary('cpu/build/libOpenMMOptCPU.so')   # .dylib on macOS
+context = openmm.Context(system, integrator, openmm.Platform.getPlatformByName('CPU'))
+```
+
+`cpu/prolate_check.py` checks the split (forces and energy against converged PME, energy against the work of the
+forces, the force groups) and times it; `cpu/fastlist_check.py` checks the list against OpenMM's.
+
 ## Tests
 
 The tests need a CUDA GPU and the installed plugin (they import `openmm_opt`, as your scripts would).
@@ -222,7 +276,7 @@ python -u tests/test_integrator.py
 Several of them started as omm's tests.
 
 `benchmarks/` holds the speed and profiling scripts, which time rather than pass or fail: `benchmark.py` (the README's
-speed tables), `bench.py` (stock, drop-in and openmm-opt at `test_dropin.py`'s settings), `time_xml.py` (a serialized
+speed tables), `benchmark_cpu.py` (the same on OpenMM's CPU platform), `bench.py` (stock, drop-in and openmm-opt at `test_dropin.py`'s settings), `time_xml.py` (a serialized
 System of your own), `cutoff_accuracy.py`, and `profile_omm.py` with `profile_stats.py` for an nsys profile.
 
 ## Acknowledgements
