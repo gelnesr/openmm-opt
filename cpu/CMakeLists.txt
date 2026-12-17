@@ -1,0 +1,30 @@
+# openmm-opt's CPU library (libOpenMMOptCPU), on its own while it is a prototype: C++ only, no CUDA.
+#   cmake -S cpu -B cpu/build -DCMAKE_BUILD_TYPE=Release && cmake --build cpu/build
+# OpenMM (headers with openmm/cpu/CpuPlatform.h, libOpenMM, its CPU platform libOpenMMCPU) from Python's openmm, or
+# OPENMM_DIR. The library uses the CPU platform's own classes, so it must be built against the OpenMM it runs with.
+cmake_minimum_required(VERSION 3.18)
+project(openmm_opt_cpu LANGUAGES CXX)
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+if(NOT OPENMM_DIR)
+    execute_process(COMMAND ${Python3_EXECUTABLE} -c "import openmm.version as v, os; print(os.path.dirname(v.openmm_library_path))"
+                    OUTPUT_VARIABLE OPENMM_DIR OUTPUT_STRIP_TRAILING_WHITESPACE RESULT_VARIABLE rc)
+    if(NOT rc EQUAL 0)
+        message(FATAL_ERROR "openmm-opt CPU: could not import openmm with ${Python3_EXECUTABLE}; set OPENMM_DIR")
+    endif()
+endif()
+find_path(OPENMM_INCLUDE_DIR openmm/cpu/CpuPlatform.h HINTS ${OPENMM_DIR}/include ${OPENMM_DIR}/../include NO_DEFAULT_PATH)
+find_library(OPENMM_LIB OpenMM HINTS ${OPENMM_DIR}/lib ${OPENMM_DIR} NO_DEFAULT_PATH)
+find_library(OPENMM_CPU_LIB OpenMMCPU HINTS ${OPENMM_DIR}/lib/plugins ${OPENMM_DIR}/plugins NO_DEFAULT_PATH)
+if(NOT OPENMM_INCLUDE_DIR OR NOT OPENMM_LIB OR NOT OPENMM_CPU_LIB)
+    message(FATAL_ERROR "openmm-opt CPU: OpenMM's CPU platform headers (openmm/cpu/CpuPlatform.h), libOpenMM or libOpenMMCPU "
+                        "not found under ${OPENMM_DIR}")
+endif()
+get_filename_component(OPENMM_LIB_DIR ${OPENMM_LIB} DIRECTORY)
+get_filename_component(OPENMM_CPU_LIB_DIR ${OPENMM_CPU_LIB} DIRECTORY)
+message(STATUS "openmm-opt CPU: OpenMM ${OPENMM_DIR} (headers ${OPENMM_INCLUDE_DIR})")
+add_library(OpenMMOptCPU SHARED OmmCpu.cpp)
+set_target_properties(OpenMMOptCPU PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON
+                      BUILD_RPATH "${OPENMM_LIB_DIR};${OPENMM_CPU_LIB_DIR}")
+target_include_directories(OpenMMOptCPU PRIVATE ${OPENMM_INCLUDE_DIR} ${OPENMM_INCLUDE_DIR}/openmm/reference ${OPENMM_INCLUDE_DIR}/openmm/cpu)
+target_link_libraries(OpenMMOptCPU PRIVATE ${OPENMM_LIB} ${OPENMM_CPU_LIB})
+target_compile_options(OpenMMOptCPU PRIVATE -O2 -Wno-deprecated-declarations)
