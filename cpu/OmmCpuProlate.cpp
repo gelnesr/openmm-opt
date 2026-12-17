@@ -199,7 +199,7 @@ inline fvec4 horner4(const float* c, int nc, fvec4 u) {
 }
 
 std::atomic<int> prolateOn{-1};      // ommCpuSetProlate: 1 on, 0 off, -1 from OPENMM_OPT_ELECTROSTATICS
-double profNs[5] = {0, 0, 0, 0, 0};   // spread, sum, fft+influence, gather, direct (ommCpuProlateStats)
+double profNs[7] = {0, 0, 0, 0, 0, 0, 0};   // spread, fold+fft, fft back+pad, gather, influence, list builds (ns), builds (count) (ommCpuProlateStats)
 inline double nowNs() { return std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 class ProlateNonbondedKernel : public CalcNonbondedForceKernel {
@@ -360,9 +360,11 @@ private:
     double direct(ContextImpl& ctx, const Vec3* box, bool includeEnergy) {
         const float* posq = &data.posq[0];
         if (needRebuild(box)) {
+            const double tb = nowNs();
             builder.build(list, n, posq, box, true, (float) (rcLJ + padding), data.threads, hasLJ.data(), (float) (rcC + padding));
             last.assign(posq, posq + 4*n);
             listCutoff = rcC; listCutoffLJ = rcLJ; listPadding = padding;
+            profNs[5] += nowNs() - tb; profNs[6] += 1;
         }
         const int nt = data.threads.getNumThreads();
         vector<double> threadEnergy(nt, 0.0);
@@ -541,10 +543,17 @@ private:
         double kmax = 0;
         for (int d = 0; d < 3; d++) kmax += std::pow(tpL[d]*(nm[d]/2 + 1), 2);
         kmax = std::sqrt(kmax)*rcC*1.01;
-        const int NT = 16384;
-        vector<double> tab(NT+2);
-        const double dk = kmax/NT;
-        for (int i = 0; i <= NT+1; i++) tab[i] = split->chihat(i*dk);
+        // the table doesn't depend on the box, only its reach does: built once with room for the box to grow 25%
+        // (16384 points to this box's reach, as spaced), again only past that (a barostat changes the box often)
+        if (chiTab.empty() || kmax > chiKmax) {
+            const int NT0 = 16384, NT = NT0*5/4;
+            chiKmax = kmax*NT/NT0;
+            chiTab.resize(NT+2);
+            for (int i = 0; i <= NT+1; i++) chiTab[i] = split->chihat(i*(chiKmax/NT));
+        }
+        const int NT = (int) chiTab.size() - 2;
+        const vector<double>& tab = chiTab;
+        const double dk = chiKmax/NT;
         const int nx = nm[0], ny = nm[1], nz = nm[2], nh = nz/2 + 1;
         for (int x = 0; x < nx; x++) {
             const int fx = x <= nx/2 ? x : x - nx;
@@ -569,7 +578,7 @@ private:
     }
 
     double reciprocal(const Vec3* box, bool includeEnergy) {
-        if (box[0][0] != lastBox[0] || box[1][1] != lastBox[1] || box[2][2] != lastBox[2]) influence(box);
+        if (box[0][0] != lastBox[0] || box[1][1] != lastBox[1] || box[2][2] != lastBox[2]) { double ti = nowNs(); influence(box); profNs[4] += nowNs() - ti; }
         const float* posq = &data.posq[0];
         const int nx = nm[0], ny = nm[1], nz = nm[2], nh = nz/2 + 1, nt = data.threads.getNumThreads();
         const int NY = np[1], NZ = np[2], off = P/2 - 1;
@@ -753,6 +762,8 @@ private:
     vector<int> wm;                     // per atom: its window's first padded point, an axis
     vector<float> ww, wd;               // per atom: the window's weights and t-derivatives, P an axis
     double lastBox[3];
+    vector<double> chiTab;              // chihat(k rcC) at k rcC = i chiKmax / (size - 2)
+    double chiKmax = 0;
     CpuNeighborList list;
     FastList builder;
     vector<float> last;
@@ -776,4 +787,4 @@ void ommCpuInstallProlate(Platform& cpu) {
 // OPENMM_OPT_ELECTROSTATICS says (pme: OpenMM's; else the split)
 extern "C" void ommCpuSetProlate(int on) { prolateOn = on < 0 ? -1 : (on ? 1 : 0); }
 
-extern "C" void ommCpuProlateStats(double* out, int reset) { for (int i = 0; i < 5; i++) { out[i] = profNs[i]; if (reset) profNs[i] = 0; } }
+extern "C" void ommCpuProlateStats(double* out, int reset) { for (int i = 0; i < 7; i++) { out[i] = profNs[i]; if (reset) profNs[i] = 0; } }
