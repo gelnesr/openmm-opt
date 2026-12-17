@@ -194,12 +194,44 @@ void columnFFT(cd* H, const FFT1* F, int c0, int W, bool inv, cd* out, cd* tmp) 
     for (int x = 0; x < nx; x++) std::memcpy(H + (size_t) x*PW + c0, out + (size_t) x*W, sizeof(cd)*W);
 }
 
+// a*b + c and c - a*b, fused where the vector unit has it
+inline fvec4 fmadd(fvec4 a, fvec4 b, fvec4 c) {
+#if defined(__ARM_NEON)
+    return vfmaq_f32(c.val, a.val, b.val);
+#else
+    return a*b + c;
+#endif
+}
+inline fvec4 fnmadd(fvec4 a, fvec4 b, fvec4 c) {
+#if defined(__ARM_NEON)
+    return vfmsq_f32(c.val, a.val, b.val);
+#else
+    return c - a*b;
+#endif
+}
+// the lane mask of a block's four exclusion bits (bit k: lane k), from a table
+struct LaneMasks {
+    alignas(16) int m[16][4];
+    LaneMasks() { for (int b = 0; b < 16; b++) for (int k = 0; k < 4; k++) m[b][k] = (b >> k) & 1 ? -1 : 0; }
+};
+const LaneMasks laneMasks;
+inline ivec4 laneMask(int bits) { return ivec4(laneMasks.m[bits]); }
+// (sum x, sum y, sum z, 0) of three vectors
+inline fvec4 sum3(fvec4 x, fvec4 y, fvec4 z) {
+#if defined(__ARM_NEON)
+    return vpaddq_f32(vpaddq_f32(x.val, y.val), vpaddq_f32(z.val, vdupq_n_f32(0.0f)));
+#else
+    return fvec4(reduceAdd(x), reduceAdd(y), reduceAdd(z), 0.0f);
+#endif
+}
+
 inline fvec4 horner4(const float* c, int nc, fvec4 u) {
     fvec4 s(c[nc-1]);
     for (int j = nc-2; j >= 0; j--) s = s*u + fvec4(c[j]);
     return s;
 }
 
+std::atomic<void*> lastProlate{nullptr};     // the split's kernel that ran last (ommCpuProlateInner)
 std::atomic<int> prolateOn{-1};      // ommCpuSetProlate: 1 on, 0 off, -1 from OPENMM_OPT_ELECTROSTATICS
 
 // OpenMM before 8.3 leaves a charged system's neutralising background out of its PME energy (-k pi Q^2 / (2 V alpha^2)
@@ -214,7 +246,7 @@ bool openmmOmitsBackground() {
     }();
     return omits;
 }
-double profNs[10] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
+double profNs[12] = {0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0};
 // (ommCpuProlateStats, ns but [6]) 0 spread + exceptions + pairs, 1 fold + transform, 2 columns, 3 transform back,
 // 4 gather (as thread 0 sees them), 5 list builds, 6 their count, 7 influence, 8 -, 9 the whole kernel
 // a barrier among the threads of one ThreadPool region: a region on OpenMM's pool costs tens of microseconds (each
@@ -240,6 +272,7 @@ inline double nowNs() { return std::chrono::duration<double, std::nano>(std::chr
 
 class ProlateNonbondedKernel : public CalcNonbondedForceKernel {
 public:
+    ~ProlateNonbondedKernel() { void* me = this; lastProlate.compare_exchange_strong(me, nullptr); }
     ProlateNonbondedKernel(std::string name, const Platform& platform, CpuPlatform::PlatformData& data, ContextImpl& context) :
             CalcNonbondedForceKernel(name, platform), data(data), context(context), list(4) {
     }
@@ -258,7 +291,7 @@ public:
         useSwitch = force.getUseSwitchingFunction();
         rsw = force.getSwitchingDistance();
         excPBC = force.getExceptionsUsePeriodicBoundaryConditions();
-        padding = 0.2;
+        padding = 0.4;      // the outer list's (rebuilt about every 35 steps of 4 fs); the pruned list's: innerPad
         readParameters(force);
         dispersion = force.getUseDispersionCorrection() ? NonbondedForceImpl::calcDispersionCorrection(system, force) : 0.0;
         setOpenmmBackground(force);
@@ -326,6 +359,9 @@ public:
         const double tk = nowNs();
         const int nt = data.threads.getNumThreads();
         for (int d = 0; d < 3; d++) { L[d] = (float) box[d][d]; invL[d] = 1/L[d]; }
+        wantEnergy = includeEnergy;
+        lastProlate = this;
+        if ((int) sforce.size() != nt) sforce.assign(nt, vector<float>());
         if (includeDirect) prepareDirect(ctx, box);
         if (includeReciprocal) prepareMesh(box);
         ePairs.assign(nt, 0.0); eExc.assign(nt, 0.0); eMesh.assign(nt, 0.0);
@@ -335,7 +371,7 @@ public:
         data.threads.execute([&] (ThreadPool&, int t) {
             if (t == 0) stamp[0] = nowNs();
             if (includeReciprocal) spreadWork(t);
-            if (includeDirect) { exceptionsWork(t); pairsWork(t); }
+            if (includeDirect) { exceptionsWork(t); if (wantEnergy) pairsWork<true>(t); else pairsWork<false>(t); }
             if (!includeReciprocal) return;
             barrier.wait(); if (t == 0) stamp[1] = nowNs();
             foldWork(t);
@@ -448,27 +484,194 @@ private:
     // --- direct space: the pairs, the exceptions, the dispersion correction
     void prepareDirect(ContextImpl& ctx, const Vec3* box) {
         const float* posq = &data.posq[0];
-        if (needRebuild(box)) {
+        bool prune = false;
+        if (needMove(box, last, padding, listPadding)) {
             const double tb = nowNs();
             builder.build(list, n, posq, box, true, (float) (rcLJ + padding), data.threads, hasLJ.data(), (float) (rcC + padding));
             last.assign(posq, posq + 4*n);
             listCutoff = rcC; listCutoffLJ = rcLJ; listPadding = padding;
             profNs[5] += nowNs() - tb; profNs[6] += 1;
+            prune = true;
+            const vector<int>& sorted = list.getSortedAtoms();
+            const int ns = sorted.size();
+            sinv.assign(n, 0);
+            for (int i = 0; i < n; i++) sinv[sorted[i]] = i;
+            sprm.assign(4*ns, 0.0f);
+            for (int i = 0; i < n; i++) for (int k = 0; k < 4; k++) sprm[4*i+k] = prm[4*sorted[i]+k];
+            spos.assign(4*ns, 0.0f);
+        }
+        else prune = needMove(box, pruned, innerPad, prunedPad);
+        {   // positions in the list's order (padding atoms: atom 0's, masked)
+            const vector<int>& sorted = list.getSortedAtoms();
+            const int ns = sorted.size();
+            for (int i = 0; i < ns; i++) {
+                const float* a = posq + 4*sorted[i];
+                float* o = &spos[4*i];
+                o[0] = a[0]; o[1] = a[1]; o[2] = a[2];
+            }
+        }
+        if (prune) {
+            const double tp = nowNs();
+            const int numBlocks = list.getNumBlocks(), nt = data.threads.getNumThreads();
+            inJ.resize(numBlocks); inM.resize(numBlocks); inEnd.resize(2*numBlocks);
+            if ((int) pruneTmp.size() != nt) pruneTmp.assign(nt, vector<vector<int> >(6));
+            nextPrune = 0;
+            data.threads.execute([&] (ThreadPool&, int t) { pruneWork(t); });
+            data.threads.waitForThreads();
+            pruned.assign(posq, posq + 4*n);
+            prunedPad = innerPad;
+            profNs[10] += nowNs() - tp; profNs[11] += 1;
         }
         exPos = reinterpret_cast<ReferencePlatform::PlatformData*>(ctx.getPlatformData())->positions->data();
     }
 
-    // the listed pairs, blocks taken four at a time from a shared counter
-    void pairsWork(int t) {
-        const float* posq = &data.posq[0];
+    // the inner list: the outer list (FastList, at each pair's cutoff + padding) pruned to each pair's cutoff +
+    // innerPad at the prune's positions, and each block's neighbors put in three runs by what the pair can need
+    // before the next prune: Coulomb only, Coulomb and LJ, LJ only. A neighbor all of whose lanes are excluded, or
+    // that no term can reach, is dropped. Valid while no pair has closed in by more than innerPad (needMove)
+    void pruneWork(int t) {
+        const float* sp = spos.data();
         const int numBlocks = list.getNumBlocks();
         const vector<int>& sortedAtoms = list.getSortedAtoms();
-            float* force = &data.threadForce[t][0];
+        const float rC2 = (float) ((rcC + innerPad)*(rcC + innerPad)), rL2 = (float) ((rcLJ + innerPad)*(rcLJ + innerPad));
+        const fvec4 Lx(L[0]), Ly(L[1]), Lz(L[2]), iLx(invL[0]), iLy(invL[1]), iLz(invL[2]);
+        vector<int>* run = pruneTmp[t].data();
+        while (true) {
+            int b0 = nextPrune.fetch_add(8);
+            if (b0 >= numBlocks) break;
+            for (int b = b0; b < std::min(b0+8, numBlocks); b++) {
+                const int* atoms = &sortedAtoms[4*b];
+                float bxs[4], bys[4], bzs[4], blj[4];
+                for (int k = 0; k < 4; k++) {
+                    const float* p = &sp[4*(4*b+k)];
+                    bxs[k] = p[0]; bys[k] = p[1]; bzs[k] = p[2];
+                    blj[k] = (4*b + k < n && hasLJ[atoms[k]]) ? rL2 : 0.0f;
+                }
+                const fvec4 bx(bxs), by(bys), bz(bzs), bl(blj);
+                const vector<int>& nb = list.getBlockNeighbors(b);
+                const vector<CpuNeighborList::BlockExclusionMask>& ex = list.getBlockExclusions(b);
+                const int nn = nb.size();
+                vector<int>& J = inJ[b]; vector<uint8_t>& M = inM[b];
+                if ((int) run[0].size() < 4*nn + 4) { run[0].resize(4*nn + 4); run[1].resize(4*nn + 4); }
+                int* rj = run[0].data(); int* rm = run[1].data();
+                int cnt[4] = {0, 0, 0, 0};
+                for (int p = 0; p < nn; p++) {
+                    const int m = ex[p] & 15;
+                    const int j = sinv[nb[p]];
+                    const float* pj = &sp[4*j];
+                    fvec4 dx = bx - pj[0], dy = by - pj[1], dz = bz - pj[2];
+                    dx = fnmadd(round(dx*iLx), Lx, dx); dy = fnmadd(round(dy*iLy), Ly, dy); dz = fnmadd(round(dz*iLz), Lz, dz);
+                    const fvec4 r2 = blend(fmadd(dz, dz, fmadd(dy, dy, dx*dx)), fvec4(1e30f), laneMask(m));
+                    const float* q = &sprm[4*j];
+                    const int c = (q[0] != 0.0f) & any(r2 < rC2);
+                    const int l = (q[2] != 0.0f) & any(r2 < bl);
+                    // kind: 0 Coulomb only, 1 both, 2 LJ only, 3 neither (a fourth run, dropped). No branch: one
+                    // that waits on the distances would be mispredicted for about a neighbor in four
+                    const int kind = (c ^ 1)*2 + (c ? l : (l ^ 1));
+                    const int at = kind*nn + cnt[kind];
+                    rj[at] = j; rm[at] = m;
+                    cnt[kind]++;
+                }
+                J.resize(cnt[0] + cnt[1] + cnt[2]); M.resize(J.size());
+                int o = 0;
+                for (int k = 0; k < 3; k++) {
+                    for (int i = 0; i < cnt[k]; i++) { J[o + i] = rj[k*nn + i]; M[o + i] = (uint8_t) rm[k*nn + i]; }
+                    o += cnt[k];
+                    if (k < 2) inEnd[2*b+k] = o;
+                }
+            }
+        }
+    }
+
+public:
+    // the inner list as (atom, atom, run) triples in OpenMM's numbering, run 0 Coulomb only, 1 both, 2 LJ only
+    // (ommCpuProlateInner: a test's check that every pair within its cutoff is listed); the count, at most cap written
+    long long dumpInner(int* out, long long cap) const {
+        const vector<int>& sorted = list.getSortedAtoms();
+        long long c = 0;
+        for (int b = 0; b < (int) inJ.size(); b++)
+            for (int p = 0; p < (int) inJ[b].size(); p++) {
+                const int run = p < inEnd[2*b] ? 0 : p < inEnd[2*b+1] ? 1 : 2;
+                for (int k = 0; k < 4; k++) {
+                    if (4*b + k >= n || (inM[b][p] >> k & 1)) continue;
+                    if (c < cap) { out[3*c] = sorted[4*b+k]; out[3*c+1] = sorted[inJ[b][p]]; out[3*c+2] = run; }
+                    c++;
+                }
+            }
+        return c;
+    }
+private:
+    // a run of the inner list against block b's atoms: Coulomb (C) and/or LJ (LJ), the energy too (E). Every
+    // constant is a local: the force stores could alias the members it comes from, and would reload it each pair
+    template<bool C, bool LJ, bool E, bool SW>
+    inline void pairRun(const int* js, const uint8_t* ms, int p0, int p1, fvec4 bx, fvec4 by, fvec4 bz, fvec4 bqk,
+                        fvec4 bsig, fvec4 beps, fvec4& fbx, fvec4& fby, fvec4& fbz, fvec4& eacc, float* force) {
+        const float* posq = spos.data();
+        const float* sp = sprm.data();
+        const fvec4 rcC2((float) (rcC*rcC)), rcL2((float) (rcLJ*rcLJ)), invRc((float) (1/rcC)), invRc2((float) (1/(rcC*rcC)));
+        const fvec4 swr((float) rsw), invSw(SW ? (float) (1/(rcLJ - rsw)) : 0.0f);
+        const fvec4 Lx(L[0]), Ly(L[1]), Lz(L[2]), iLx(invL[0]), iLy(invL[1]), iLz(invL[2]);
+        fvec4 dc[NPG], pc[NPG];
+        for (int k = 0; k < NPG; k++) { dc[k] = fvec4(dpgs[k]); pc[k] = fvec4(pgc[k]); }
+        for (int p = p0; p < p1; p++) {
+            const int j = js[p];
+            const fvec4 pj(&posq[4*j]);
+            fvec4 dx = bx - pj[0], dy = by - pj[1], dz = bz - pj[2];
+            dx = fnmadd(round(dx*iLx), Lx, dx); dy = fnmadd(round(dy*iLy), Ly, dy); dz = fnmadd(round(dz*iLz), Lz, dz);
+            const fvec4 r2 = fmadd(dz, dz, fmadd(dy, dy, dx*dx));
+            const ivec4 excluded = laneMask(ms[p]);
+            const fvec4 ir = rsqrt(r2), ir2 = ir*ir;
+            const float* rj = &sp[4*j];
+            fvec4 fr(0.0f), e(0.0f);
+            if (C) {
+                const ivec4 inC = r2 < rcC2;
+                const fvec4 qq = bqk*rj[0], u = r2*invRc2;
+                fvec4 d = dc[NPG-1];
+                for (int k = NPG-2; k >= 0; k--) d = fmadd(d, u, dc[k]);
+                fr = blendZero(qq*fmadd(ir, ir2, d), inC);
+                if (E) {
+                    fvec4 g = pc[NPG-1];
+                    for (int k = NPG-2; k >= 0; k--) g = fmadd(g, u, pc[k]);
+                    e = blendZero(qq*fnmadd(g, invRc, ir), inC);
+                }
+            }
+            if (LJ) {
+                const ivec4 inL = r2 < rcL2;
+                const fvec4 eps = beps*rj[2];
+                const fvec4 sig = bsig + rj[1], sr2 = sig*sig*ir2, sr6 = sr2*sr2*sr2;
+                fvec4 elj = 4.0f*eps*(sr6*sr6 - sr6), flj = 24.0f*eps*(2.0f*sr6*sr6 - sr6)*ir2;
+                if (SW) {
+                    const fvec4 r = r2*ir, x = (r - swr)*invSw;
+                    const ivec4 inSw = r > swr;
+                    const fvec4 S = 1.0f + x*x*x*(-10.0f + x*(15.0f - 6.0f*x));
+                    const fvec4 dS = x*x*(-30.0f + x*(60.0f - 30.0f*x))*invSw;
+                    flj = blend(flj, flj*S - elj*dS*ir, inSw);
+                    elj = blend(elj, elj*S, inSw);
+                }
+                fr += blendZero(flj, inL);
+                if (E) e += blendZero(elj, inL);
+            }
+            fr = blend(fr, fvec4(0.0f), excluded);
+            if (E) eacc += blend(e, fvec4(0.0f), excluded);
+            const fvec4 fx = fr*dx, fy = fr*dy, fz = fr*dz;
+            fbx += fx; fby += fy; fbz += fz;
+            float* fj = &force[4*j];
+            (fvec4(fj) - sum3(fx, fy, fz)).store(fj);
+        }
+    }
+
+    // the inner list's pairs, blocks taken four at a time from a shared counter
+    template<bool E>
+    void pairsWork(int t) {
+        const float* posq = spos.data();
+        const int numBlocks = list.getNumBlocks();
+        const vector<int>& sortedAtoms = list.getSortedAtoms();
+        vector<float>& sf = sforce[t];
+        if (sf.size() != spos.size()) sf.assign(spos.size(), 0.0f);
+        float* force = sf.data();
         double eth = 0;     // each block's float sum goes into double: a float total over the thread's blocks
                             // (millions of terms) would lose tens of kJ/mol on a large system
-        const fvec4 boxL(L[0], L[1], L[2], 0), boxInv(invL[0], invL[1], invL[2], 0);
-        const float rcC2 = (float) (rcC*rcC), rcL2 = (float) (rcLJ*rcLJ), invRc = (float) (1/rcC), invRc2 = (float) (1/(rcC*rcC));
-        const float kc = (float) K_COUL, swr = (float) rsw, invSw = useSwitch ? (float) (1/(rcLJ - rsw)) : 0.0f;
+        const float kc = (float) K_COUL;
         while (true) {
             int b0 = nextPair.fetch_add(4);
             if (b0 >= numBlocks) break;
@@ -476,64 +679,40 @@ private:
                 const int* atoms = &sortedAtoms[4*b];
                 float bxs[4], bys[4], bzs[4], bq[4], bs[4], be[4];
                 for (int k = 0; k < 4; k++) {
-                    const float* p = &posq[4*atoms[k]];
+                    const float* p = &posq[4*(4*b+k)];
                     bxs[k] = p[0]; bys[k] = p[1]; bzs[k] = p[2];
-                    const float* r = &prm[4*atoms[k]];
+                    const float* r = &sprm[4*(4*b+k)];
                     bq[k] = r[0]*kc; bs[k] = r[1]; be[k] = r[2];
                 }
                 const fvec4 bx(bxs), by(bys), bz(bzs), bqk(bq), bsig(bs), beps(be);
                 fvec4 fbx(0.0f), fby(0.0f), fbz(0.0f), eacc(0.0f);
-                const vector<int>& nb = list.getBlockNeighbors(b);
-                const vector<CpuNeighborList::BlockExclusionMask>& ex = list.getBlockExclusions(b);
-                const int nn = nb.size();
-                for (int p = 0; p < nn; p++) {
-                    const int j = nb[p];
-                    const float* pj = &posq[4*j];
-                    fvec4 dx = bx - pj[0], dy = by - pj[1], dz = bz - pj[2];
-                    dx -= round(dx*invL[0])*L[0]; dy -= round(dy*invL[1])*L[1]; dz -= round(dz*invL[2])*L[2];
-                    const fvec4 r2 = dx*dx + dy*dy + dz*dz;
-                    const ivec4 inL = r2 < rcL2;
-                    if ((ex[p] & 15) == 15 || !any(inL)) continue;
-                    const ivec4 excluded = fvec4::expandBitsToMask(ex[p]);
-                    const fvec4 ir = rsqrt(r2), ir2 = ir*ir;
-                    const float* rj = &prm[4*j];
-                    // Coulomb inside rcC
-                    const ivec4 inC = r2 < rcC2;
-                    const fvec4 qq = bqk*rj[0], u = r2*invRc2;
-                    fvec4 e = blendZero(qq*(ir - horner4(pgc, NPG, u)*invRc), inC);
-                    fvec4 fr = blendZero(qq*(ir*ir2 + horner4(dpgs, NPG, u)), inC);
-                    // Lennard-Jones (both atoms with LJ: eps zero otherwise)
-                    const fvec4 eps = beps*rj[2];
-                    if (any(eps != fvec4(0.0f))) {
-                        const fvec4 sig = bsig + rj[1], sr2 = sig*sig*ir2, sr6 = sr2*sr2*sr2;
-                        fvec4 elj = 4.0f*eps*(sr6*sr6 - sr6), flj = 24.0f*eps*(2.0f*sr6*sr6 - sr6)*ir2;
-                        if (useSwitch) {
-                            const fvec4 r = r2*ir, x = (r - swr)*invSw;
-                            const ivec4 inSw = r > swr;
-                            const fvec4 S = 1.0f + x*x*x*(-10.0f + x*(15.0f - 6.0f*x));
-                            const fvec4 dS = x*x*(-30.0f + x*(60.0f - 30.0f*x))*invSw;
-                            flj = blend(flj, flj*S - elj*dS*ir, inSw);
-                            elj = blend(elj, elj*S, inSw);
-                        }
-                        e += elj; fr += flj;
-                    }
-                    e = blend(blendZero(e, inL), fvec4(0.0f), excluded);
-                    fr = blend(blendZero(fr, inL), fvec4(0.0f), excluded);
-                    eacc += e;
-                    const fvec4 fx = fr*dx, fy = fr*dy, fz = fr*dz;
-                    fbx += fx; fby += fy; fbz += fz;
-                    float* fj = &force[4*j];
-                    fj[0] -= reduceAdd(fx); fj[1] -= reduceAdd(fy); fj[2] -= reduceAdd(fz);
+                const int* js = inJ[b].data(); const uint8_t* ms = inM[b].data();
+                const int e0 = inEnd[2*b], e1 = inEnd[2*b+1], e2 = inJ[b].size();
+                pairRun<true, false, E, false>(js, ms, 0, e0, bx, by, bz, bqk, bsig, beps, fbx, fby, fbz, eacc, force);
+                if (useSwitch) {
+                    pairRun<true, true, E, true>(js, ms, e0, e1, bx, by, bz, bqk, bsig, beps, fbx, fby, fbz, eacc, force);
+                    pairRun<false, true, E, true>(js, ms, e1, e2, bx, by, bz, bqk, bsig, beps, fbx, fby, fbz, eacc, force);
                 }
-                eth += reduceAdd(eacc);
+                else {
+                    pairRun<true, true, E, false>(js, ms, e0, e1, bx, by, bz, bqk, bsig, beps, fbx, fby, fbz, eacc, force);
+                    pairRun<false, true, E, false>(js, ms, e1, e2, bx, by, bz, bqk, bsig, beps, fbx, fby, fbz, eacc, force);
+                }
+                if (E) eth += reduceAdd(eacc);
                 float ox[4], oy[4], oz[4];
                 fbx.store(ox); fby.store(oy); fbz.store(oz);
                 for (int k = 0; k < 4; k++) {
                     if (4*b + k >= n) break;
-                    float* fa = &force[4*atoms[k]];
+                    float* fa = &force[4*(4*b+k)];
                     fa[0] += ox[k]; fa[1] += oy[k]; fa[2] += oz[k];
                 }
             }
+        }
+        float* tf = &data.threadForce[t][0];
+        for (int i = 0; i < n; i++) {
+            float* o = &tf[4*sortedAtoms[i]];
+            const fvec4 f(&force[4*i]);
+            (fvec4(o) + f).store(o);
+            fvec4(0.0f).store(&force[4*i]);
         }
         ePairs[t] = eth;
     }
@@ -578,10 +757,10 @@ private:
     }
 
     // OpenMM's rebuild test (cpu/OmmCpu.cpp), on this list's own reach
-    bool needRebuild(const Vec3* box) {
-        if ((int) last.size() != 4*n || padding != listPadding) return true;
+    bool needMove(const Vec3* box, const vector<float>& ref, double pad, double refPad) {
+        if ((int) ref.size() != 4*n || pad != refPad || (int) last.size() != 4*n) return true;
         const float* p = &data.posq[0];
-        const double close2 = 0.25*padding*padding, far2 = 0.5*padding*padding;
+        const double close2 = 0.25*pad*pad, far2 = 0.5*pad*pad;
         const size_t maxMoved = n/10;
         auto delta = [&] (const float* a, const float* b, double* d) {
             for (int k = 0; k < 3; k++) { d[k] = (double) a[k] - b[k]; d[k] -= box[k][k]*std::round(d[k]/box[k][k]); }
@@ -589,7 +768,7 @@ private:
         moved.clear();
         double d[3];
         for (int i = 0; i < n; i++) {
-            delta(p+4*i, &last[4*i], d);
+            delta(p+4*i, &ref[4*i], d);
             const double r2 = d[0]*d[0] + d[1]*d[1] + d[2]*d[2];
             if (r2 > close2) {
                 moved.push_back(i);
@@ -600,10 +779,10 @@ private:
         for (size_t i = 1; i < moved.size(); i++)
             for (size_t j = 0; j < i; j++) {
                 const int a = moved[i], b = moved[j];
-                const double cut = hasLJ[a] && hasLJ[b] ? listCutoffLJ : listCutoff, reach = cut + listPadding;
+                const double cut = hasLJ[a] && hasLJ[b] ? listCutoffLJ : listCutoff, reach = cut + pad;
                 delta(p+4*a, p+4*b, d);
                 if (d[0]*d[0] + d[1]*d[1] + d[2]*d[2] < cut*cut) {
-                    delta(&last[4*a], &last[4*b], d);
+                    delta(&ref[4*a], &ref[4*b], d);
                     if (d[0]*d[0] + d[1]*d[1] + d[2]*d[2] > reach*reach) return true;
                 }
             }
@@ -802,7 +981,7 @@ private:
     Kernel stock;               // OpenMM's kernel, for what is not taken here
     bool mine = false;
     int n = 0, P = PS, nm[3] = {0, 0, 0};
-    double rcLJ = 0, rcC = 0.7, rsw = 0, padding = 0.2, listCutoff = 0, listCutoffLJ = 0, listPadding = 0;
+    double rcLJ = 0, rcC = 0.7, rsw = 0, padding = 0.4, listCutoff = 0, listCutoffLJ = 0, listPadding = 0;
     bool useSwitch = false, excPBC = false;
     vector<float> prm;          // per atom: charge, sigma/2, sqrt(epsilon), 0
     vector<double> q;
@@ -821,7 +1000,19 @@ private:
     // the step in progress (execute): the box, the mesh scale, shared counters, each thread's energies
     float L[3] = {1, 1, 1}, invL[3] = {1, 1, 1}, tm[3] = {0, 0, 0};
     const Vec3* exPos = nullptr;
-    std::atomic<int> nextPair{0}, nextFold{0}, nextColumn{0}, nextBack{0};
+    std::atomic<int> nextPair{0}, nextFold{0}, nextColumn{0}, nextBack{0}, nextPrune{0};
+    bool wantEnergy = true;
+    // the inner list (pruneWork): per block its neighbors and their exclusion bits, the ends of its first two runs
+    double innerPad = 0.1, prunedPad = 0;
+    vector<float> pruned;               // positions at the last prune
+    vector<vector<int> > inJ;
+    vector<vector<uint8_t> > inM;
+    vector<int> inEnd;
+    vector<vector<vector<int> > > pruneTmp;
+    // the list's order: OpenMM's atom -> its place; positions and parameters in that order; each thread's forces
+    vector<int> sinv;
+    vector<float> spos, sprm;
+    vector<vector<float> > sforce;
     vector<double> ePairs, eExc, eMesh;
     SpinBarrier barrier;
     int np[3] = {0, 0, 0};
@@ -855,7 +1046,7 @@ void ommCpuInstallProlate(Platform& cpu) {
 // OPENMM_OPT_ELECTROSTATICS says (pme: OpenMM's; else the split)
 extern "C" void ommCpuSetProlate(int on) { prolateOn = on < 0 ? -1 : (on ? 1 : 0); }
 
-extern "C" void ommCpuProlateStats(double* out, int reset) { for (int i = 0; i < 10; i++) { out[i] = profNs[i]; if (reset) profNs[i] = 0; } }
+extern "C" void ommCpuProlateStats(double* out, int reset) { for (int i = 0; i < 12; i++) { out[i] = profNs[i]; if (reset) profNs[i] = 0; } }
 
 // microbenchmark: the cost of one empty parallel region on OpenMM's ThreadPool, and of a spin barrier among the same threads
 extern "C" void ommCpuBenchRegions(int threads, int reps, double* out) {
@@ -874,4 +1065,9 @@ extern "C" void ommCpuBenchRegions(int threads, int reps, double* out) {
     });
     pool.waitForThreads();
     out[1] = (nowNs() - t0)/reps;
+}
+// the inner list of the split's kernel that ran last (ProlateNonbondedKernel::dumpInner); -1 if none has run
+extern "C" long long ommCpuProlateInner(int* out, long long cap) {
+    void* k = lastProlate.load();
+    return k ? static_cast<const ProlateNonbondedKernel*>(k)->dumpInner(out, cap) : -1;
 }

@@ -22,7 +22,7 @@ endif()
 get_filename_component(OPENMM_LIB_DIR ${OPENMM_LIB} DIRECTORY)
 get_filename_component(OPENMM_CPU_LIB_DIR ${OPENMM_CPU_LIB} DIRECTORY)
 message(STATUS "openmm-opt CPU: OpenMM ${OPENMM_DIR} (headers ${OPENMM_INCLUDE_DIR})")
-add_library(OpenMMOptCPU SHARED OmmCpu.cpp OmmCpuProlate.cpp)
+add_library(OpenMMOptCPU SHARED OmmCpu.cpp OmmCpuProlate.cpp OmmCpuIntegrate.cpp)
 set_target_properties(OpenMMOptCPU PROPERTIES CXX_STANDARD 17 CXX_STANDARD_REQUIRED ON POSITION_INDEPENDENT_CODE ON
                       BUILD_RPATH "${OPENMM_LIB_DIR};${OPENMM_CPU_LIB_DIR}")
 target_include_directories(OpenMMOptCPU PRIVATE ${OPENMM_INCLUDE_DIR} ${OPENMM_INCLUDE_DIR}/openmm/reference ${OPENMM_INCLUDE_DIR}/openmm/cpu)
