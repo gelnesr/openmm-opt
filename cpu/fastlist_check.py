@@ -42,6 +42,7 @@ import systems
 lib = ctypes.CDLL(os.path.abspath(a.lib))
 err = ctypes.create_string_buffer(1024)
 if lib.ommCpuInstall(err, len(err)): sys.exit(err.value.decode())
+lib.ommCpuSetProlate(0)     # OpenMM's own NonbondedForce kernel in both arms: this checks the list, not the split
 def fast(on): lib.ommCpuSetFastList(1 if on else 0)
 def stats(reset):
     sec, n = ctypes.c_double(), ctypes.c_longlong()
