@@ -2,7 +2,7 @@
 converged (tolerance 1e-6), its forces against its own energy's derivative, and its speed against OpenMM's PME.
 
   python -u cpu/prolate_check.py --lib=PATH/libOpenMMOptCPU.so [--systems=dhfr,dhfr-npt] [--threads=8] [--seconds=8]
-         [--amber-suite=DIR] [--check-only] [--speed-only]
+         [--amber-suite=DIR] [--check-only] [--speed-only] [--no-stock]
 
 Run from the openmm-opt checkout (tests/systems.py: 0.9 nm cutoff, PME at 5e-4 - the split's default case - HBonds,
 hydrogen mass 1.5 amu; LangevinMiddleIntegrator 4 fs, 300 K).
@@ -23,6 +23,7 @@ ap.add_argument('--threads', type=int, default=8)
 ap.add_argument('--seconds', type=float, default=8.0)
 ap.add_argument('--check-only', action='store_true')
 ap.add_argument('--speed-only', action='store_true')
+ap.add_argument('--no-stock', action='store_true', help="time the split only (compare with stock times already measured by this script)")
 a = ap.parse_args()
 os.environ['OPENMM_CPU_THREADS'] = str(a.threads)
 import openmm as mm, openmm.unit as u
@@ -105,20 +106,26 @@ for name in a.systems.split(','):
         print(f'  -> {"ok" if ok else "FAIL"}', flush=True)
     if not a.check_only:
         res = {}
-        p, pi = context(system, pos, box, False)
-        st = c.getState(getPositions=True, getVelocities=True)
-        p.setPositions(st.getPositions()); p.setVelocities(st.getVelocities()); p.setPeriodicBoxVectors(*st.getPeriodicBoxVectors())
+        arms = [('split', (c, integ))]
+        if not a.no_stock:
+            p, pi = context(system, pos, box, False)
+            st = c.getState(getPositions=True, getVelocities=True)
+            p.setPositions(st.getPositions()); p.setVelocities(st.getVelocities()); p.setPeriodicBoxVectors(*st.getPeriodicBoxVectors())
+            arms.append(('PME', (p, pi)))
         for rep in range(2):
-            for key, (cc, ii) in (('split', (c, integ)), ('PME', (p, pi))):
+            for key, (cc, ii) in arms:
                 ii.step(200); cc.getState(getEnergy=True)
                 t0 = time.perf_counter(); ii.step(20); cc.getState(getEnergy=True); per = (time.perf_counter() - t0) / 20
                 n = max(50, int(a.seconds / per))
                 t0 = time.perf_counter(); ii.step(n); cc.getState(getEnergy=True)
                 res.setdefault(key, []).append((time.perf_counter() - t0) / n * 1e3)
-        ms, mp = min(res['split']), min(res['PME'])
-        print(f'  speed: split {ms:.2f} ms/step ({345.6 / ms:.1f} ns/day), OpenMM PME {mp:.2f} ms/step '
-              f'({345.6 / mp:.1f} ns/day) -> {mp / ms:.2f}x', flush=True)
-        del p, pi
+        ms = min(res['split'])
+        if a.no_stock: print(f'  speed: split {ms:.2f} ms/step ({345.6 / ms:.1f} ns/day)', flush=True)
+        else:
+            mp = min(res['PME'])
+            print(f'  speed: split {ms:.2f} ms/step ({345.6 / ms:.1f} ns/day), OpenMM PME {mp:.2f} ms/step '
+                  f'({345.6 / mp:.1f} ns/day) -> {mp / ms:.2f}x', flush=True)
+            del p, pi
     del c, integ
 print('all ok' if not bad else f'{bad} FAILED')
 sys.exit(1 if bad else 0)
