@@ -248,5 +248,6 @@ and several tests started as omm's code (colabfold-cuda commit e401c16). openmm-
 
 ## Licence
 
-openmm-opt is under the MIT licence. omm's Beer-Ware notice is kept, and OpenMM keeps its own licences. See
+openmm-opt is under the COFFEE-WARE licence, modelled on omm's Beer-Ware licence, whose notice is kept. OpenMM keeps
+its own licences. See
 [LICENSE](LICENSE).
