@@ -11,7 +11,7 @@
 //     steps one at a time and omm's graphs are reached through openmm_opt.LangevinMiddleIntegrator instead
 //   - with DeterministicForces set, omm's list timing (tuneList) is off: timing picks settings by the clock, which
 //     changes the forces' last digits from run to run
-// openmm-opt is COFFEE-WARE (LICENSE); omm's Beer-Ware notice is kept there.
+// openmm-opt is COFFEE-WARE (LICENSE); colabfold-cuda's Beer-Ware notice is kept there.
 #pragma once
 #include "openmm/LangevinMiddleIntegrator.h"
 #include "openmm/internal/NonbondedForceImpl.h"
