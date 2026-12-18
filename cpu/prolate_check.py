@@ -73,7 +73,11 @@ for name in a.systems.split(','):
         integ.step(500)
         st = c.getState(getPositions=True)
         P, B = st.getPositions(asNumpy=True), st.getPeriodicBoxVectors()
+        prof = (ctypes.c_double * 12)()
+        lib.ommCpuProlateStats(prof, 1)
         f, e = fe(c)
+        lib.ommCpuProlateStats(prof, 1)
+        taken = prof[9] > 0       # the split's kernel ran (it times each of its steps), or OpenMM's own did
         fd, ed = fe(c, {0}); fr_, er_ = fe(c, {1})
         sref, _, _ = build(name, 1e-6)
         r, ri = context(sref, P, B, False); fref, eref = fe(r); del r, ri
@@ -82,7 +86,12 @@ for name in a.systems.split(','):
         ra, rs = rel(f, fref), rel(f5, fref)
         print(f'  against PME at 1e-6: split forces rel RMS {ra:.2e}, energy {e - eref:+.2f} kJ/mol;  '
               f'stock PME 5e-4: {rs:.2e}, {e5 - eref:+.2f}', flush=True)
-        ok1 = ra < 4e-4 and abs(e - eref) < max(25.0, 3 * abs(e5 - eref))
+        if taken:
+            ok1 = ra < 4e-4 and abs(e - eref) < max(25.0, 3 * abs(e5 - eref))
+        else:   # a case the split leaves to OpenMM (a triclinic box, ...): then it must be OpenMM's PME, as stock
+            ok1 = rel(f, f5) < 1e-5 and abs(e - e5) < 1e-5 * abs(e5)
+            print(f'  not the split\'s case: OpenMM\'s own PME ran; against stock PME 5e-4: forces {rel(f, f5):.1e}, '
+                  f'energy {e - e5:+.2e} kJ/mol', flush=True)
         # the forces as the energy's gradient: the energy change along a path (every atom moved 0.02 nm RMS along a
         # random direction, 40 intervals) against the integral of -F.dx (Simpson). A two-point finite difference can't
         # tell: the CPU platform sums energy in float, and stock PME misses it by 1e-2 at any step size.

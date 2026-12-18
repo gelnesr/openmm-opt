@@ -30,6 +30,15 @@ target_link_libraries(OpenMMOptCPU PRIVATE ${OPENMM_LIB} ${OPENMM_CPU_LIB})
 target_compile_options(OpenMMOptCPU PRIVATE -O3 -Wno-deprecated-declarations)
 # OpenMM's vector types (openmm/internal/vectorize.h) choose NEON on __ARM__/__ARM64__, which OpenMM's own build defines
 # and compilers do not (without it they fall back to the portable emulation)
+# OpenMM 8.2 on passes copyParametersToContext the range of changed particles and exceptions; 8.1 does not
+file(READ ${OPENMM_INCLUDE_DIR}/openmm/kernels.h OPENMM_KERNELS_H)
+string(FIND "${OPENMM_KERNELS_H}" "const NonbondedForce& force, int firstParticle" OMMCPU_RANGES_AT)
+if(OMMCPU_RANGES_AT GREATER -1)
+    target_compile_definitions(OpenMMOptCPU PRIVATE OMMCPU_COPY_RANGES)
+endif()
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(arm64|aarch64|ARM64)$")
     target_compile_definitions(OpenMMOptCPU PRIVATE __ARM64__)
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64|i.86)$")
+    # ... and SSE 4.1 on x86 (vectorize_sse.h's rounding and blends), as OpenMM's own build compiles its CPU platform
+    target_compile_options(OpenMMOptCPU PRIVATE -msse4.1)
 endif()
