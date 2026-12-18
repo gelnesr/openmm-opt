@@ -62,6 +62,24 @@ std::atomic<int> integratorOn{1};    // ommCpuSetIntegrator
 // thread 0's time in each phase (ns, ommCpuIntegratorStats): velocities, their constraints (CCMA [6] within), the
 // drift and thermostat, the positions' constraints (CCMA [7] within), the last update; [5] the whole step
 double phaseNs[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+// The virtual sites' positions, by the call this OpenMM's own integrators make: a member taking the box (8.4 on), a
+// member without it (8.2, 8.3), or a static function (8.1, whose PlatformData has no virtualSites). Overload resolution
+// picks the first that compiles: int binds 0 exactly, long by conversion, the ellipsis last.
+template <class PD>
+auto virtualSitePositions(PD& d, const System& system, vector<Vec3>& x, int)
+        -> decltype(d.virtualSites->computePositions(system, x, d.periodicBoxVectors), void()) {
+    d.virtualSites->computePositions(system, x, d.periodicBoxVectors);
+}
+template <class PD>
+auto virtualSitePositions(PD& d, const System& system, vector<Vec3>& x, long)
+        -> decltype(d.virtualSites->computePositions(system, x), void()) {
+    d.virtualSites->computePositions(system, x);
+}
+template <class PD, class VS = ReferenceVirtualSites>
+void virtualSitePositions(PD&, const System& system, vector<Vec3>& x, ...) {
+    VS::computePositions(system, x);
+}
+
 struct alignas(64) Gaussians {
     OpenMM_SFMT::SFMT sfmt;
     float spare = 0;
@@ -187,7 +205,7 @@ public:
         data.threads.waitForThreads();
         for (int k = 0; k < 5; k++) phaseNs[k] += st[k+1] - st[k];
         phaseNs[5] += nowNs() - t0;
-        if (hasVirtualSites) ref->virtualSites->computePositions(context.getSystem(), x, ref->periodicBoxVectors);
+        if (hasVirtualSites) virtualSitePositions(*ref, context.getSystem(), x, 0);
         ref->time += dt;
         ref->stepCount++;
     }

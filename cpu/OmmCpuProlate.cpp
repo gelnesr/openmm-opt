@@ -403,12 +403,25 @@ public:
         return energy;
     }
 
+#ifdef OMMCPU_COPY_RANGES   // OpenMM 8.2 on: the changed particles and exceptions (CMakeLists reads kernels.h)
     void copyParametersToContext(ContextImpl& ctx, const NonbondedForce& force, int firstParticle, int lastParticle,
                                  int firstException, int lastException) override {
         if (!mine) {
             stock.getAs<CalcNonbondedForceKernel>().copyParametersToContext(ctx, force, firstParticle, lastParticle, firstException, lastException);
             return;
         }
+        copyParameters(ctx, force);
+    }
+#else                       // OpenMM 8.1: every parameter
+    void copyParametersToContext(ContextImpl& ctx, const NonbondedForce& force) override {
+        if (!mine) {
+            stock.getAs<CalcNonbondedForceKernel>().copyParametersToContext(ctx, force);
+            return;
+        }
+        copyParameters(ctx, force);
+    }
+#endif
+    void copyParameters(ContextImpl& ctx, const NonbondedForce& force) {
         if (force.getNumParticles() != n) throw OpenMMException("updateParametersInContext: The number of particles has changed");
         if (force.getNumExceptions() != (int) ei.size()) throw OpenMMException("updateParametersInContext: The number of exceptions has changed");
         vector<char> oldLJ = hasLJ;
