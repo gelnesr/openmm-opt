@@ -7,7 +7,7 @@ openmm-opt also has a library for OpenMM's CPU platform, for runs without a GPU.
 
 It runs **2.5–2.9× faster than stock OpenMM's CPU platform**, at every thread count:
 
-<img alt="DHFR on OpenMM's CPU platform, NPT and NVT: ns/day against the number of threads for stock OpenMM and openmm-opt (top), and openmm-opt's speedup over stock at each thread count, 2.5x to 2.9x (bottom)" src="speed_cpu.svg">
+<img alt="DHFR on OpenMM's CPU platform, NPT and NVT: ns/day against the number of threads for stock OpenMM and openmm-opt (top), and openmm-opt's speedup over stock at each thread count, 2.5x to 2.9x (bottom)" src="speed_cpu.png">
 
 ## What it replaces
 
