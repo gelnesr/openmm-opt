@@ -4,7 +4,7 @@
 
 With its integrator, openmm-opt runs **2.2–3.5× faster than stock OpenMM** (8.2 and 8.4) on an A100 and an H100.
 
-<img alt="Speedup over stock OpenMM for openmm-opt on DHFR, JAC, ApoA1, Cellulose and STMV, NPT and NVT: on an A100 (blue) and an H100 (orange), each with OpenMM 8.4 and with OpenMM 8.2 (hatched)" src="speed.svg">
+<img alt="Speedup over stock OpenMM for openmm-opt on DHFR, JAC, ApoA1, Cellulose and STMV, NPT and NVT: on an A100 (blue) and an H100 (orange), each with OpenMM 8.4 and with OpenMM 8.2 (hatched)" src="speed.png">
 
 For the CPU platform, see [cpu.md](cpu.md).
 

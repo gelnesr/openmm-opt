@@ -9,7 +9,7 @@ OpenMM.
 openmm-opt was inspired by the [colabfold-cuda](https://github.com/sokrypton/colabfold-cuda) effort and its
 implementation of omm, a CUDA MD engine for OpenMM systems, on which it is built.
 
-<img alt="Speedup over stock OpenMM for openmm-opt on DHFR, JAC, ApoA1, Cellulose and STMV, NPT and NVT: on an A100 (blue) and an H100 (orange), each with OpenMM 8.4 and with OpenMM 8.2 (hatched)" src="docs/speed.svg">
+<img alt="Speedup over stock OpenMM for openmm-opt on DHFR, JAC, ApoA1, Cellulose and STMV, NPT and NVT: on an A100 (blue) and an H100 (orange), each with OpenMM 8.4 and with OpenMM 8.2 (hatched)" src="docs/speed.png">
 
 ## Install
 
