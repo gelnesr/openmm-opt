@@ -344,8 +344,9 @@ if want('verlet'):
     xo, keo = run(lambda: omm_openmm.VerletIntegrator(0.002, tune_list=False), 100)
     x1, ke1 = run(lambda: mm.VerletIntegrator(0.002), 100); x2, _ = run(lambda: mm.VerletIntegrator(0.002), 100)
     d, ctl = rms(xo, x1), rms(x1, x2)
-    # (the kinetic energy is not the same number: omm's is the half-step velocities' as stored, OpenMM's Verlet's those moved half a step on by the forces)
-    report('verlet', d < 20 * max(ctl, 1e-7) and abs(keo - ke1) < 0.03 * abs(ke1), f"omm's VerletIntegrator against OpenMM's, 100 steps: {d:.2e} nm (OpenMM's twice {ctl:.2e}), kinetic {keo:.0f} (half-step velocities) against {ke1:.0f}")
+    # (the kinetic energy reported as OpenMM's Verlet reports it - the half-step velocities moved half a step on by the
+    # forces - so the same number to the trajectories' rounding; the half-step one was ~1% off, past 1e-3)
+    report('verlet', d < 20 * max(ctl, 1e-7) and abs(keo - ke1) < 1e-3 * abs(ke1), f"omm's VerletIntegrator against OpenMM's, 100 steps: {d:.2e} nm (OpenMM's twice {ctl:.2e}), kinetic {keo:.1f} against {ke1:.1f} ({(keo - ke1) / ke1:+.1e})")
 
 if want('nosehoover'):
     # omm_openmm.NoseHooverIntegrator against OpenMM's NoseHooverIntegrator (omm's force under both) from one state: the

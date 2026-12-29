@@ -4,6 +4,7 @@
 #ifndef OMMOPT_NO_QUEUE   // (OpenMM before compute queues: CudaContext::setCurrentStream instead)
 #include "openmm/cuda/CudaQueue.h"
 #endif
+#include "openmm/cuda/CudaIntegrationUtilities.h"
 #include "openmm/OpenMMException.h"
 #include <algorithm>
 #include "openmm/CMMotionRemover.h"
@@ -94,6 +95,8 @@ public:
     void execute(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
     void executeIn(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps);
     double kineticEnergy();
+    // (OpenMM's: the velocities moved shift ps on by the forces, the velocity constraints applied, then put back)
+    double kineticEnergyShifted(double shift) { return cu.getIntegrationUtilities().computeKineticEnergy(shift); }
     void retune() { tune = Tune{}; }
     bool tunePending() const {
         return graphable && !(needLoop && !nativeOn()) && tuneOn && tune.state < 2 &&

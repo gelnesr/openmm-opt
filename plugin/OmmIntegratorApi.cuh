@@ -94,6 +94,8 @@ bool OmmLangevinMiddleIntegrator::barostatState(double* out) {
 double OmmLangevinMiddleIntegrator::computeKineticEnergy() {
     if (openmmInteg)
         return kernel.getAs<IntegrateLangevinMiddleStepKernel>().computeKineticEnergy(*context, *openmmInteg);
+    // (verletKinetic: OpenMM's VerletIntegrator's report - the forces are the positions' own, kineticEnergyRequiresForce)
+    if (verletKinetic) return kernel.getAs<IntegrateOmmLangevinMiddleKernel>().kineticEnergyShifted(0.5 * getStepSize());
     return kernel.getAs<IntegrateOmmLangevinMiddleKernel>().kineticEnergy();
 }
 
@@ -117,6 +119,7 @@ public:
             .setIntProperty("nhMTS", i.nhMTS)
             .setIntProperty("nhYS", i.nhYS)
             .setDoubleProperty("nhFrequency", i.nhFrequency)
+            .setIntProperty("verletKinetic", i.verletKinetic)
             .setIntProperty("integrationForceGroups", i.getIntegrationForceGroups());
     }
     void* deserialize(const SerializationNode& node) const override {
@@ -132,6 +135,7 @@ public:
         i->nhMTS = node.getIntProperty("nhMTS", 3);
         i->nhYS = node.getIntProperty("nhYS", 7);
         i->nhFrequency = node.getDoubleProperty("nhFrequency", 1.0);
+        i->verletKinetic = node.getIntProperty("verletKinetic", 0) != 0;
         i->setIntegrationForceGroups(node.getIntProperty("integrationForceGroups", -1));
         return i;
     }

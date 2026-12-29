@@ -61,6 +61,12 @@ public:
     // leapfrog-middle step with the chain's velocity scaling where the friction and noise are (temperature: the bath's;
     // friction unused)
     int nhChain = 0, nhMTS = 3, nhYS = 7; double nhFrequency = 1.0;
+    // the kinetic energy reported as OpenMM's VerletIntegrator reports it: the stored half-step velocities moved half a
+    // step on by the forces (and the velocity constraints) first, so it is the kinetic energy at the positions' time,
+    // the potential's. false: the half-step velocities' own, as OpenMM's LangevinMiddleIntegrator reports. Set by
+    // openmm_opt.VerletIntegrator: summed with the potential, the half-step one's total swings ~6x more in NVE (DHFR,
+    // 2 fs: 54 against 7 kJ/mol) and reads ~1% hot
+    bool verletKinetic = false;
     // (how far the noise's counter has run: only a checkpoint or a new context takes it back)
     mutable long long noiseUsed = 0;
     // what changed in the context since the last step() (set by OpenMM through stateChanged, read by the kernel)
@@ -77,7 +83,7 @@ protected:
     void cleanup() override;
     std::vector<std::string> getKernelNames() override;
     double computeKineticEnergy() override;
-    bool kineticEnergyRequiresForce() const override { return false; }
+    bool kineticEnergyRequiresForce() const override { return verletKinetic; }
     // (the noise's count, then a Nose-Hoover chain's state: OmmIntegrator.cuh)
     void createCheckpoint(std::ostream& s) const override;
     void loadCheckpoint(std::istream& s) override;
