@@ -85,6 +85,12 @@ def compare(name, change, frel=5e-4, ediff=5.0, control=False, base=None, pos=No
 if want('default'):
     compare('default', lambda nb: None)
 
+if want('short-cutoff'):
+    # cutoffs under 0.9 nm (one cutoff, no split): the forces within the tolerance asked for, 5e-4 - the default tier
+    # measured at 0.9 nm missed it here (DHFR 0.7 nm 5.6e-4); below 0.9 omm takes the split's setting (OmmForce.cu)
+    for rc in (0.8, 0.7):
+        compare(f'short-cutoff {rc}', lambda nb, rc=rc: nb.setCutoffDistance(rc))
+
 if want('switching'):
     # OpenMM's LJ switching function (CHARMM's force fields: 1.0-1.2 nm; here 0.75 and 0.85 against the 0.9 cutoff), with
     # and without the dispersion correction (which OpenMM integrates through the switch)

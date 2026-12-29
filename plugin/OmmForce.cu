@@ -829,6 +829,17 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
             }
         }
     }
+    // under 0.9 nm, where the split does not apply (one cutoff): the default tier (P 5, c 9.99, c1 12) was measured at
+    // 0.9 nm and misses its tolerance at shorter cutoffs; the split's own setting (P 6, c 10.5, c1 13 - the Coulomb
+    // sum the split computes at rcC 0.7) holds it. Force rel RMS vs PME (1e-6 double; ApoA1 1e-5), A100, mixed,
+    // default -> this, us/step default -> this (4 fs NVT): DHFR 0.8 nm 4.83e-4 -> 2.14e-4, 106.3 -> 110.2; 0.7 nm
+    // 5.64e-4 -> 2.74e-4, 98.0 -> 101.2; JAC 0.8 4.60e-4 -> 2.11e-4, 102.4 -> 103.7; 0.7 5.41e-4 -> 2.65e-4, 98.3 ->
+    // 98.2; ApoA1 0.8 3.62e-4 -> 1.82e-4, 302.2 -> 321.8; 0.7 5.29e-4 -> 2.20e-4, 270.6 -> 289.7 (stock PME 5e-4 there:
+    // 5.9-7.9e-4). Where it was measured: PME, the default tolerance window, float, the mesh not given by hand
+    if (prm.rcC == 0 && !byHand && !prm.pme && !prm.dbl && force->method == NonbondedForce::PME &&
+        force->cutoff < 0.9 - 1e-9 && tolNow >= 4e-4 && tolNow <= 6e-4) {
+        prm.P = 6; prm.c = 10.5; prm.c1 = 13;
+    }
     const bool small = n < 50000, mid = n < 200000;
     // (the skins left out: by the system's size and the integrator's step as it is now - an atom's way between rebuilds
     // grows with the step, and the 2 fs skins at 4 fs (hydrogens 1.5 amu) rebuilt the list too often: DHFR 2410 ns/day
