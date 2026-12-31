@@ -1,11 +1,12 @@
-"""NPT through OpenMM's MonteCarloBarostat with omm's force (or stock OpenMM's): the box volume over a run, and the speed.
+"""NPT with an OpenMM Monte Carlo barostat, using openmm-opt's NonbondedForce (or stock OpenMM's). Reports the density
+(mean and block-averaged error after the first quarter of the run), volume, potential energy and speed. No pass/fail threshold.
   python tests/test_npt.py --system=dhfr --arm=omm|stock [--integrator=openmm|omm] [--steps=20000]"""
 import argparse, os, sys, time
 import numpy as np
 import openmm as mm, openmm.unit as u
 here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, here)
 import openmm_opt as omm_openmm, systems
-omm_openmm.load(); omm_openmm.set_drop_in(False)   # (openmm-opt: OpenMM's own NonbondedForce stays stock here, the reference)
+omm_openmm.load(); omm_openmm.set_drop_in(False)   # keep OpenMM's own NonbondedForce stock
 ap = argparse.ArgumentParser()
 ap.add_argument('--system', default='dhfr'); ap.add_argument('--amber-suite', default=None); ap.add_argument('--steps', type=int, default=20000)
 ap.add_argument('--arm', default='omm'); ap.add_argument('--integrator', default='openmm'); ap.add_argument('--kind', default='iso', help='the barostat: iso (MonteCarloBarostat), aniso (MonteCarloAnisotropicBarostat), membrane (MonteCarloMembraneBarostat, x and y together, z free, no tension)'); ap.add_argument('--barostat', default='device', help="omm's integrator: the moves on the device, or 'openmm' - OpenMM's barostat's own"); ap.add_argument('--dt', type=float, default=2.0); ap.add_argument('--hmass', type=float, default=None)
@@ -30,11 +31,11 @@ for blk in range(a.steps // 500):
     st = c.getState(getEnergy=True)
     v = st.getPeriodicBoxVolume().value_in_unit(u.nanometer**3); vols.append(v); pes.append(st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole))
 dt = time.perf_counter() - t
-rho = lambda v: mass * 1.66054 / v   # g/L... (dalton/nm^3 -> kg/m^3 = 1.66054)
+rho = lambda v: mass * 1.66054 / v   # kg/m^3 (1 Da/nm^3 = 1.66054 kg/m^3)
 h = len(vols) // 2
 bs = omm_openmm.barostat_state(c) if a.integrator == 'omm' else None
 q = len(vols) // 4; d = [rho(v) for v in vols[q:]]
-# (the mean's error from blocks of the samples after the first quarter)
+# Standard error of the mean from 8 blocks of the samples after the first quarter.
 nb_ = 8; blocks = [np.mean(d[i * len(d) // nb_:(i + 1) * len(d) // nb_]) for i in range(nb_)]
 print(f'  density after the first quarter {np.mean(d):.2f} +- {np.std(blocks) / np.sqrt(nb_ - 1):.2f} kg/m^3 (sd {np.std(d):.2f})' + (f"; device barostat: {bs['accepted']} of {bs['tried']} accepted, {bs['tight']} not taken, trial size now {', '.join(f'{v:.3f}' for v in bs['volume_scale'])} nm^3 (an isotropic barostat's the first)" if bs else ''))
 print(f'{a.system} {a.arm} ({a.integrator}\'s integrator) NPT {a.kind}: {a.steps} steps {dt:.1f} s -> {a.steps*a.dt*1e-6/dt*86400:.1f} ns/day; volume {vols[0]:.2f} -> {vols[-1]:.2f} nm^3, '

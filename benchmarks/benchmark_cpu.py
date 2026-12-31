@@ -1,5 +1,5 @@
-"""The CPU speed benchmark: stock OpenMM or openmm-opt's CPU library on OpenMM's CPU platform, with the systems,
-settings and timing of benchmark.py (OpenMM's own benchmark settings), which stays as it is for the GPU numbers:
+"""CPU speed benchmark: stock OpenMM or openmm-opt's CPU library on OpenMM's CPU platform, with the systems, settings
+and timing of benchmark.py (OpenMM's own benchmark settings):
 
   - dhfr, apoa1, jac, cellulose, stmv built as benchmark.py builds them (PME, cutoff 0.9 nm, Ewald tolerance 5e-4,
     HBonds, rigid water, hydrogen mass 1.5 amu, createSystem's CMMotionRemover every step)
@@ -7,12 +7,12 @@ settings and timing of benchmark.py (OpenMM's own benchmark settings), which sta
   - NPT adds a MonteCarloBarostat at 1 bar, 300 K, every 25 steps
   - 500 untimed warm-up steps, then integrator.step(3000) + getState(getEnergy) timed, repeated until two consecutive
     runs agree within 5% (at most 6 runs); the last run is the result
-  - the CPU platform with --threads threads (both arms the same). Stock runs without DeterministicForces (its fastest)
+  - the CPU platform with --threads threads for every arm; stock runs without DeterministicForces (its fastest setting)
 
 Arms, one per process (the library replaces OpenMM's CPU kernels in the process that loads it):
   stock       OpenMM's own CPU kernels
   list        openmm-opt's CPU library with the prolate split off (OPENMM_OPT_ELECTROSTATICS=pme): its neighbor list
-              alone, with OpenMM's PME
+              with OpenMM's PME
   openmm-opt  openmm-opt's CPU library: its neighbor list and the prolate split
 
   python -u benchmarks/benchmark_cpu.py --arm=stock|list|openmm-opt --lib=PATH/libOpenMMOptCPU.so \\
@@ -66,7 +66,7 @@ c.setPositions(pdb.positions)
 threads = c.getPlatform().getPropertyValue(c, 'Threads')
 
 integ.step(500); c.getState(getEnergy=True)
-# each arm times what it says: the split's mesh (no Gaussian, alpha 0) only in openmm-opt; the library's list in both
+# Check each arm runs what it claims: the prolate split (reported as alpha 0) only in openmm-opt, the library's list in both.
 nb = next(f for f in s.getForces() if isinstance(f, mm.NonbondedForce))
 alpha = nb.getPMEParametersInContext(c)[0]
 if (a.arm == 'openmm-opt') != (alpha == 0): sys.exit(f'{a.arm}: the prolate split is {"on" if alpha == 0 else "off"} (alpha {alpha})')

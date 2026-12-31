@@ -1,55 +1,49 @@
-// The pair list and pair kernel: 8-atom groups against atom lists (full lists, no Newton's third law).
+// Pair list and pair kernel: 8-atom groups against atom lists.
 //
-// Layout. Atoms are binned into xy COLUMNS (col nm wide, 0.45 measured best), sorted by z inside a column, and each
-// column is padded to a multiple of 8 slots, so a GROUP (8 consecutive slots) never straddles two columns and is
-// compact: ~0.35 nm across. Padding slots hold no atom (valid = 0) and are never listed.
+// Layout. Atoms are binned into xy COLUMNS (col nm wide), sorted by z within a column, and each column is padded to a
+// multiple of 8 slots, so a GROUP (8 consecutive slots) never straddles two columns and stays compact (~0.35 nm
+// across). Padding slots hold no atom (valid = 0) and are never listed.
 //
-// Lists. A group lists every real atom within cutoff + skin of any of its atoms (half: of later groups, or later in its
-// own), with an INTERACT byte per entry: bit k says the group's k-th atom is within reach of this one and is not an
-// exception with it (nor itself). (Sorting each group's entries by that byte, so a warp's lanes share patterns, cost 22
-// us a rebuild and made the pair kernel slower, 56 -> 61 us on DHFR.) Measured on DHFR (numpy, omm's reference code):
-// 35% of the evaluated slots are real pairs, against 6-9% for 32x32 cluster tiles in any ordering.
+// Lists. A group lists every real atom within cutoff + skin of any of its atoms (a half list only takes atoms of later
+// groups, or later in its own group), with an INTERACT byte per entry: bit k is set if the group's k-th atom is within
+// reach of this atom and is neither the atom itself nor an exception with it.
 //
-// Entries. entry = slot << 7 | code: code = entryCode(sx, sy, sz) names the periodic image of j that is near the group
-// (j + sx a + sy b + sz c), found once at build, so the kernel adds instead of wrapping every pair (3 adds for 3 muls,
-// 3 roundings and 3 FMAs on the pipe the kernel is bound by). (sx runs -3..3 and sy -2..2: in a triclinic box the image
-// is OpenMM's z-then-y-then-x reduction, and with c_y = L_y / 2 - a rhombic dodecahedron's - an atom drifted past the
-// cell since the re-sort is two boxes away in y, three in x. Six bits held -2..2 and -1..1: such a pair took another
-// image, and was lost.)
+// Entries. entry = slot << 7 | code, where code = entryCode(sx, sy, sz) names the periodic image of j near the group
+// (j + sx a + sy b + sz c). It is found once at build time, so the kernel adds a shift instead of wrapping every pair.
+// sx spans -3..3 and sy -2..2 because in a triclinic box the image follows OpenMM's z-then-y-then-x reduction, and with
+// c_y = L_y / 2 (a rhombic dodecahedron) an atom that drifted out of the cell since the re-sort can be two boxes away
+// in y and three in x.
 //
-// Columns, slots and boxes are in fractional coordinates (f: r = f_x a + f_y b + f_z c; a rectangular box's are its
-// own scaled): a column is a range of (f_x, f_y), a slot's position is in the cell (each f in [0, 1)), and z - which
-// only c has - is the column's sort; a periodic shift is then an index shift along one axis, a triclinic box's too.
+// Columns, slots and boxes use fractional coordinates (r = f_x a + f_y b + f_z c; scaled Cartesian for a rectangular
+// box). A column is a range of (f_x, f_y), slot positions lie in the cell (each f in [0, 1)), and z, which only c has,
+// is the sort key within a column. A periodic shift is then an index shift along one axis, also in a triclinic box.
 //
-// Kernel (groupForcesT). A HALF list - each pair once: a group lists only atoms of later groups, and its own later
-// atoms. One warp a group; lane l takes entries l, l+32, ... and walks the group's atoms from shared memory (a
-// broadcast), so j's force stays in the lane and is added once an entry; the group's forces sum across the warp once at
-// the end.
+// Kernel (groupForcesT). The half list holds each pair once. One warp per group; lane l takes entries l, l+32, ... and
+// reads the group's atoms from shared memory (a broadcast), so j's force stays in the lane and is written once per
+// entry. The group's forces are summed across the warp once at the end.
 #pragma once
 #include <type_traits>
 #include "shortrange.cuh"     // PairConsts, PC, horner, wrap
-#include "allpairs.cuh"       // (the non-periodic fallback, inside groupForcesT)
+#include "allpairs.cuh"       // non-periodic fallback used by groupForcesT
 #ifndef OMM_GS
 #define OMM_GS 8
 #endif
 
 namespace omm {
 
-constexpr int GS = OMM_GS;         // atoms a group
+constexpr int GS = OMM_GS;         // atoms per group
 #if OMM_GS > 8
-typedef uint16_t Mask;            // an entry's interact bits: one a group atom
+typedef uint16_t Mask;            // an entry's interact bits, one per group atom
 #else
 typedef uint8_t Mask;
 #endif
-// list entries a group at least (the room is set from the system's density: Nonbonded::setSkins;
+// Minimum list entries per group. The actual room is set from the system's density (Nonbonded::setSkins).
 constexpr int LCAP = 1536;
-                                  // a fold past it fails loudly)
-constexpr int EXG = 16;           // (group, mask) pairs of exception partners a slot holds (slotExclusions)
+constexpr int EXG = 16;           // max (group, mask) pairs of exception partners per slot (slotExclusions)
 
-// column key: column id in the high 16 bits (65536 columns: a box ~115 nm square at 0.45 nm), z quantised in the low 16
-// the lanes of mask whose v is this lane's: __match_any_sync from Volta (sm_70) on; before it (Pascal: P100, TITAN Xp,
-// GTX 10) the same from shuffles and ballots, one round a distinct value - every lane of mask takes every round (left
-// is the same in all), so the warp stays converged as Pascal's *_sync need
+// Lanes of mask whose v equals this lane's. Uses __match_any_sync on sm_70+. Older GPUs emulate it with shuffles and
+// ballots, one round per distinct value; every lane of mask takes every round, so the warp stays converged as the
+// *_sync intrinsics require there.
 __device__ __forceinline__ unsigned ommMatchAny(unsigned mask, int v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
     unsigned left = mask, peers = 0;
@@ -64,10 +58,11 @@ __device__ __forceinline__ unsigned ommMatchAny(unsigned mask, int v) {
     return __match_any_sync(mask, v);
 #endif
 }
-// (L/65536: it orders a column's atoms, and finds its gaps - layoutColumn - to picometres)
+// Column key per atom: column id in the high 16 bits (up to 65536 columns), z quantised to L/65536 in the low 16
+// bits, fine enough to order a column's atoms and find its gaps (layoutColumn). Also counts atoms per column.
 __global__ void columnKeys(
     int n, const float4* pos, int ncx, int ncy, float colwx, float colwy, unsigned* key, int* idx, int* colCount) {
-    // (colwx, colwy unused: the arguments are the box's at capture - fractional() reads the constants, the box's now)
+    // colwx, colwy are unused: they hold the box at graph capture, while fractional() reads the current box.
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned act = __ballot_sync(0xffffffffu, i < n); if (i >= n) return;
     float4 p = pos[i];
@@ -76,46 +71,42 @@ __global__ void columnKeys(
     int col = cx * ncy + cy;
     unsigned zq = min(65535u, (unsigned)(f.z * 65536.f));
     key[i] = ((unsigned)col << 16) | zq; idx[i] = i;
-    // (one atomic a column a warp: neighbours in the system's order share columns - a residue's atoms, a water's - and
-    // ~150 atomics on each of DHFR's 169 counters were most of this kernel's 11.8 us)
+    // One atomic per column per warp: consecutive atoms (a residue, a water) usually share a column.
     const unsigned peers = ommMatchAny(act, col);
     if ((int)(threadIdx.x & 31) == __ffs(peers) - 1) atomicAdd(&colCount[col], __popc(peers));
 }
-// the slot order without a radix sort: atoms counted into columns (columnKeys), scattered by column (an atomic cursor a
-// column), then each column sorted by z in shared memory by rank (a column holds ~150 atoms). cub's 32-bit radix sort
-// was 4 passes of ~14 us on 23,558 keys.
+// Slot order without a radix sort: atoms are counted into columns (columnKeys), scattered by column with an atomic
+// cursor per column, then each column is sorted by z in shared memory by rank (columns hold ~150 atoms).
 __global__ void scatterByColumn(
     int n, const unsigned* key, const int* colStart, int* cursor, unsigned* bkey, int* border) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     const unsigned act = __ballot_sync(0xffffffffu, i < n); if (i >= n) return;
     unsigned k = key[i]; int col = (int)(k >> 16);
-    // (one atomic a column a warp, as columnKeys: the bucket's order is any - the atomics' before too - and sortColumns
-    // orders a column by key, then atom, so the slots come out the same)
+    // One atomic per column per warp, as in columnKeys. Order within a bucket is arbitrary; sortColumns sorts by key,
+    // then atom index, so the slots are deterministic.
     const unsigned peers = ommMatchAny(act, col); const int lane = threadIdx.x & 31, lead = __ffs(peers) - 1;
     int base = 0; if (lane == lead) base = atomicAdd(&cursor[col], __popc(peers));
-    // (every active lane takes this shuffle, each from its own group's lead: the mask is all of them, which Pascal's
-    // shuffles need - one mask for the converged warp - and gives Volta on the same)
+    // Every active lane takes this shuffle from its own group's lead, with one mask for the whole converged warp, as
+    // pre-Volta shuffles require.
     base = __shfl_sync(act, base, lead);
     int at = colStart[col] + base + __popc(peers & ((1u << lane) - 1));
     bkey[at] = k; border[at] = i;
 }
-// each column's slots: its z-sorted atoms in groups of GS, a group closed early at a gap - the next atom more than ZGAP
-// above the last, or more than ZSPAN above the group's first (a group across a gap in the column - water either side of
-// a small void - was 4 nm tall on ApoA1 and 10 on STMV, and the tallest group sets how far every group's list search
-// reaches in z; closing on span alone, at 0.8 nm, split ordinary groups too and cost DHFR's pair kernel 3%). One thread
-// a column (sortColumns'): slotOff[s], each sorted atom's slot in its column, and padded[col], the column's slots (a
-// multiple of GS).
+// Column layout: z-sorted atoms in groups of GS. A group is closed early at a gap, when the next atom is more than
+// ZGAP above the previous one or more than ZSPAN above the group's first. Otherwise a group could span a void and be
+// very tall, and the tallest group sets how far every group's list search reaches in z. One thread per column
+// (sortColumns) computes slotOff[s], each sorted atom's slot in its column, and padded[col], the column's slot count
+// (a multiple of GS).
 constexpr float ZGAP = 0.6f, ZSPAN = 1.5f;
-// (an entry's image code: sx -3..3, sy -2..2, sz -1..1)
+// Entry image codes: sx -3..3, sy -2..2, sz -1..1.
 constexpr int ENTRY_BITS = 7, ENTRY_MASK = 127, ENTRY_NOSHIFT = 52, ENTRY_CODES = 105;
 __host__ __device__ __forceinline__ int entryCode(int sx, int sy, int sz) {
     return (sx + 3) * 15 + (sy + 2) * 3 + (sz + 1);
 }
-// (and at most 0.4 L_z: a group taller than half the box is unwrapped by groupBoxes into another image than the
-// search's, and its pairs lost - a box under 3 nm tall; above 3.75 nm, ZSPAN as it was)
+// ZSPAN capped at 0.4 L_z: groupBoxes would unwrap a group taller than half the box into a different image than the
+// search uses, and its pairs would be lost.
 __host__ __device__ __forceinline__ float zspanFor(float Lz) { return fminf(ZSPAN, 0.4f * Lz); }
-// (a column's layout, by one thread from the column's sorted keys in shared memory - sortColumns': a thread a column
-// reading them from global memory, 169 threads on DHFR, was 35 us of every re-sort)
+// Computed by one thread from the column's sorted keys in shared memory (sortColumns).
 __device__ __forceinline__ int layoutColumn(const unsigned* ky, int m, int* slotOff) {
     const float zscale = PC.L[2] * (1.f / 65536.f);
     int off = 0, k = 0; float z0 = 0.f, zp = 0.f; const float zspan = zspanFor(PC.L[2]);
@@ -128,10 +119,10 @@ __device__ __forceinline__ int layoutColumn(const unsigned* ky, int m, int* slot
     }
     return (off + GS - 1) & ~(GS - 1);
 }
-constexpr int COLMAX = 2048;   // (a column's atoms, sorted in shared memory: 24 KB with the sorted keys)
+constexpr int COLMAX = 2048;   // max atoms per column sorted in shared memory (24 KB with the sorted keys)
 __global__ void sortColumns(const int* colStart, const int* colCount, const unsigned* bkey, const int* border,
     unsigned* skey, int* order, int* overflow, int* good, int* padded, int* slotOff) {
-    // (ks: the keys sorted, for the layout)
+    // ks: sorted keys, for the layout
     __shared__ unsigned k[COLMAX]; __shared__ int o[COLMAX]; __shared__ unsigned ks[COLMAX];
     const int col = blockIdx.x, s0 = colStart[col], m = colCount[col];
     if (m > COLMAX) {
@@ -142,7 +133,7 @@ __global__ void sortColumns(const int* colStart, const int* colCount, const unsi
             padded[col] = (m + GS - 1) & ~(GS - 1);
         }
         return;
-    }   // (the layout not taken: layoutCommit)
+    }   // the new layout is not committed (layoutCommit)
     for (int i = threadIdx.x; i < m; i += blockDim.x) { k[i] = bkey[s0 + i]; o[i] = border[s0 + i]; }
     __syncthreads();
     for (int i = threadIdx.x; i < m; i += blockDim.x) {
@@ -157,14 +148,14 @@ __global__ void columnEnds(
     int ncols, const int* start, const int* padded, int* end, int maxSlots, int* overflow, int* good) {
     int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= ncols) return;
     end[i] = start[i] + padded[i];
-    // (the layout not taken: layoutCommit)
+    // on overflow the new layout is not committed (layoutCommit)
     if (end[i] > maxSlots) { atomicMax(overflow, 500000); end[i] = maxSlots; good[0] = 0; good[1] = 1; }
 }
-// slot of each sorted atom: its column's padded start + its place in the column's layout (layoutColumn)
-// A rebuild is computed into scratch (the keys, the columns' padded starts and ends) and taken - the slots cleared and
-// placed - only if it fits: a column past what its sort takes, or the slots past their room, leave good 0 and the old
-// layout in place (good[1] set: the evaluation relists from it), until the host builds the engine for the new one.
-// (Inside a graph - a re-sort omm's integrator replays - nothing else could see it before the forces.)
+// A rebuild is computed into scratch (keys, the columns' padded starts and ends) and committed (slots cleared, then
+// placed at their column's padded start plus their offset from layoutColumn) only if it fits. If a column exceeds
+// COLMAX or the slots exceed their room, good[0] stays 0 and the old layout is kept (good[1] set so the evaluation
+// relists from it) until the host resizes for the new one. This is decided on the device because a re-sort replayed
+// in a CUDA graph has no host check before the forces.
 __global__ void layoutCommit(int ncols, int maxSlots, const int* good, const int* startN, const int* endN, int* start,
     int* end, int* slotAtom, float4* spos, float2* slj, float* sc6, unsigned* maxHz, unsigned* driftBits, int* work) {
     if (!*good) return;
@@ -186,30 +177,28 @@ __global__ void placeSlots(int n, const unsigned* skey, const int* order, const 
     int col = (int)(skey[s] >> 16), slot = colPadStart[col] + slotOff[s];
     if (slot >= maxSlots) return;     // columnEnds raised the overflow
     int i = order[s]; float4 p = pos[i];
-    const float3 f = fractional(p.x, p.y, p.z), t = lattice(floorf(f.x), floorf(f.y), floorf(f.z));   // (into the cell)
+    const float3 f = fractional(p.x, p.y, p.z), t = lattice(floorf(f.x), floorf(f.y), floorf(f.z));   // wrap into the cell
     p.x -= t.x; p.y -= t.y; p.z -= t.z;
     spos[slot] = p; slj[slot] = lj[i]; inv[i] = slot; slotAtom[slot] = i;
 }
-// group boxes over the real atoms (centre, half extent); a group straddling the box edge is unwrapped against its first
-// (and the largest half-extent in z into *maxHz, for buildLists' z window; with sortZ, the centres' z at the re-sort -
-// wrapped, and monotonic along a column, which is what buildLists searches)
-// ...and each slot's build record, brec: its position and half skin (negative: no atom) - one load where the list build
-// read the slot's atom, position and half skin from three arrays
-// a group's box: centre (w < 0: no atoms; 2 with an atom with LJ, else 1) and half extent - one record, one sector,
-// where the list's search read two arrays
+// groupBoxes: group boxes over the real atoms (centre, half extent); a group straddling the box edge is unwrapped
+// relative to its first atom. Also records the largest z half extent in *maxHz for buildLists' z window and, with
+// sortZ, the centres' wrapped z at the re-sort (monotonic along a column, which buildLists relies on). Also writes each
+// slot's build record brec (position and half skin, negative for no atom) so the list build needs one load per slot.
+// Group box: centre (w < 0: no atoms; 2 if any atom has LJ, else 1) and half extent, in one record.
 struct GBox { float4 c, h; };
-// (added to a build record's half skin for an atom with Lennard-Jones: a half skin is far under it)
+// Added to a build record's half skin for an atom with Lennard-Jones; real half skins are far smaller.
 constexpr float ROLE_MARK = 16.f;
 __global__ void groupBoxes(int ngroups, const float4* spos, const int* slotAtom, const float* shalf, float4* brec,
     GBox* gb, const int* when, unsigned* maxHz, float* sortZ, int* govf = nullptr,
     const unsigned char* arole = nullptr) {
-    // (arole, with the list's reach by role - PC.dR: an atom with Lennard-Jones has ROLE_MARK added to its build
-    // record's half skin, and a group with any such atom a centre w of 2, else 1 - buildLists' reach for its pairs)
+    // With arole (per-role reach, PC.dR), an atom with LJ gets ROLE_MARK added to its build record's half skin, and a
+    // group containing one gets centre w = 2, else 1; buildLists uses these to pick each pair's reach.
     if (when && !*when) return;
     int g = blockIdx.x * blockDim.x + threadIdx.x; if (g >= ngroups) return;
-    if (govf) { govf[g] = 0; if (g == 0) govf[ngroups] = 0; }   // (a new list: no group overflowed yet)
+    if (govf) { govf[g] = 0; if (g == 0) govf[ngroups] = 0; }   // new list: clear group overflow flags
     float lo[3] = {1e30f, 1e30f, 1e30f}, hi[3] = {-1e30f, -1e30f, -1e30f}, x0[3]; bool first = true, lj = !arole;
-    // (every load first: with a slot's stores between them, each waited for the one before)
+    // Issue all loads first; interleaving them with the stores would serialise them.
     int at[GS]; float4 ps[GS]; float hs[GS];
 #pragma unroll
     for (int a = 0; a < GS; a++) { const int s = g * GS + a; at[a] = slotAtom[s]; ps[a] = spos[s]; hs[a] = shalf[s]; }
@@ -238,8 +227,8 @@ __global__ void slotHalfSkin(int n, const int* inv, const float* halfSkin, float
     if (when && !*when) return;
     int a = blockIdx.x * blockDim.x + threadIdx.x; if (a < n) shalf[inv[a]] = halfSkin[a];
 }
-// at the re-sort, each column's z bins: zbin[col * NZB + b] = the first group of the column whose sortZ >= b L / NZB,
-// so a search for a z is one lookup and a step or two, not a binary search of dependent loads
+// Per-column z bins built at the re-sort: zbin[col * NZB + b] is the column's first group with sortZ >= b L / NZB, so
+// finding a z takes one lookup and a step or two instead of a binary search of dependent loads.
 constexpr int NZB = 32;
 __global__ void columnZBins(
     int ncols, const int* colPadStart, const int* colPadEnd, const float* sortZ, int* zbin, const int* when = nullptr) {
@@ -251,14 +240,13 @@ __global__ void columnZBins(
     zbin[i] = a;
 }
 
-// one warp a group, two levels: (1) the neighbouring columns' GROUP boxes, a lane a group, against this group's box -
-// the groups in reach go to a shared-memory list; (2) those groups' atoms, 4 groups x 8 atoms a pass, each atom against
-// the group's 8 atoms: an entry, with its interact byte, for every atom within reach of one of them. (Walking every
-// atom of a 9x9 neighbourhood of columns, even with a binary search of each column's z range, was ~200-240 us on DHFR.)
-constexpr int BW = 4, GCAP = 1024;           // warps a block; candidate groups a warp
-// PH: 1 the candidate groups only (into gcand / gnc), 2 the atoms only (from them). Two kernels, not one: in one, each
-// warp's phase-1 latency (binary searches, box loads) and phase-2 latency (the candidates' atoms) were served in series
-// at half occupancy (~245 us on ApoA1, where phase 1 alone is ~34).
+// List build, one warp per group, in two phases: (1) the neighbouring columns' GROUP boxes, one lane per group, are
+// tested against this group's box and the groups in reach are collected; (2) those groups' atoms, 4 groups x 8 atoms
+// per pass, are tested against the group's 8 atoms, giving an entry with its interact byte for every atom within
+// reach of any of them.
+constexpr int BW = 4, GCAP = 1024;           // warps per block; candidate groups per warp
+// PH 1 collects candidate groups (into gcand / gnc); PH 2 lists their atoms. Separate kernels keep the two phases'
+// latencies from being served in series at reduced occupancy.
 template <int PH>
 __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int ngroups, int ncx, int ncy, float colwx,
     float colwy, float reach, float rc, const float* shalf, const unsigned* driftBits, const unsigned* maxHz,
@@ -266,28 +254,26 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     const float4* spos, const float4* brec, const int* slotAtom, const int* inv, const int* exStart, const int* exSlot,
     const int2* exGroup, const unsigned long long* exBloom, int* list, Mask* lexcl, int* llen, int* overflow, bool half,
     const int* when, unsigned long long* counter, int* work, int* govf = nullptr) {
-    // (govf: a group whose candidates or list overflowed its room - its pairs computed directly, groupForcesT - with
-    // the list of them after the groups (govf[ngroups] the count, then the groups) and the room it wanted (govf[2
-    // ngroups + 1]: the host grows the list at a check). Cleared at each build: groupBoxes)
+    // govf flags groups whose candidates or list overflowed; groupForcesT computes their pairs directly. After the
+    // per-group flags, govf[ngroups] is the count followed by the group ids, and govf[2 ngroups + 1] the largest room
+    // wanted (the host grows the list at a check). Cleared at each build by groupBoxes.
     if (when && !*when) return;
-    colwx = PC.colw[0]; colwy = PC.colw[1]; reach = PC.reach;   // (the arguments are the box's and skins' at capture)
+    colwx = PC.colw[0]; colwy = PC.colw[1]; reach = PC.reach;   // the arguments hold capture-time values
     if (PH == 2 && counter && blockIdx.x == 0 && threadIdx.x == 0) *counter += 1;
     // the column search widened by the largest drift of any atom since the atoms were sorted into columns
     const float slack = __uint_as_float(*driftBits);
-    __shared__ float4 gp[BW][GS];   // the group's atoms, w: the cutoff and the atom's half skin
-    // (by role: what a group atom with LJ adds to its reach toward another - PC.dR; else 0)
+    __shared__ float4 gp[BW][GS];   // group atoms; w = cutoff + the atom's half skin
+    // per-role extra reach of each group atom: PC.dR if it has LJ, else 0
     __shared__ float ga[BW][GS];
     __shared__ int rEnd[BW][32], rS0[BW][32], rN0[BW][32], rS1[BW][32];   // phase 1: each lane's runs, packed
-    // phase 2: the atoms past the box test, waiting for a whole warp of them
+    // phase 2: atoms that passed the box test, buffered until there is a full warp of them
     __shared__ float4 cbuf[PH == 2 ? BW : 1][64]; __shared__ int cent[PH == 2 ? BW : 1][64];
-    // the candidate groups live in global memory (gcand), written by phase 1 and read by phase 2: in shared memory they
-    // were 16 KB a block and held the build's occupancy down
+    // Candidate groups live in global memory (gcand), written by phase 1 and read by phase 2; in shared memory they
+    // would limit occupancy.
     const int wl = threadIdx.x >> 5, l = threadIdx.x & 31;
-    // with work, a warp takes the next group from a counter (*work, zeroed before the launch) and the grid is as many
-    // blocks as the device holds: a step with nothing to rebuild retires a few hundred blocks, not one a four groups
-    // (~60 us a step on STMV), and a rebuild stays balanced (a fixed group a warp, a grid's width apart, was 11 us
-    // slower on ApoA1). Without (a grid the device holds at once anyway: the counter only costs, 4 us a step on DHFR),
-    // a group a warp.
+    // With work, warps take groups from a counter (*work, zeroed before launch) on a grid sized to what the device
+    // holds, so a step with nothing to rebuild retires few blocks and a rebuild stays balanced. Without it (for grids
+    // that fit on the device at once anyway), each warp handles one group.
     bool once = false;
     for (;;) {
     int g = 0;
@@ -298,7 +284,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     int* candG = gcand + (size_t)g * GCAP;
     float4 c = gb[g].c, h = gb[g].h;
     if (c.w < 0) { if (l == 0) { llen[g] = 0; gnc[g] = 0; } continue; }
-    // (by role, PC.dR > 0: every pair's base reach is the Coulomb's, rc - dR, and a pair of two atoms with LJ dR more)
+    // With per-role reach (PC.dR > 0) the base reach is the Coulomb cutoff rc - dR; a pair of two LJ atoms adds dR.
     const float dR = PC.dR;
     if (l < GS) {
         const float4 b = brec[g * GS + l]; const bool r = b.w >= ROLE_MARK;
@@ -307,12 +293,12 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
         ga[wl][l] = r ? dR : 0.f;
     }
     __syncwarp();
-    const float r2max = reach * reach, r2c = (reach - dR) * (reach - dR);   // (r2c: a pair of groups not both with LJ)
-    const bool glj = c.w > 1.5f;   // (this group has an atom with LJ: groupBoxes)
+    const float r2max = reach * reach, r2c = (reach - dR) * (reach - dR);   // r2c: group pairs not both with LJ
+    const bool glj = c.w > 1.5f;   // this group has an atom with LJ (groupBoxes)
     int nc = 0;
     if (PH == 1) {
-        // the box's reach in fractional x and y: the sphere's, and the group box's corners (a triclinic box's f_x moves
-        // with y and z too)
+        // Reach in fractional x and y: the sphere plus the group box's corners (in a triclinic box f_x also depends
+        // on y and z).
         const float rfx = (reach + slack) * PC.gfx + h.x * PC.invL[0] + h.y * fabsf(PC.m10) + h.z * fabsf(PC.m20),
                     rfy = (reach + slack) * PC.gfy + h.y * PC.invL[1] + h.z * fabsf(PC.m21);
         int mx = (int)ceilf(rfx * ncx) + 1, my = (int)ceilf(rfy * ncy) + 1;   // columns either side worth visiting
@@ -320,45 +306,41 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
         fc.x -= floorf(fc.x);
         fc.y -= floorf(fc.y);
         int ccx = min(ncx - 1, max(0, (int)(fc.x * ncx))), ccy = min(ncy - 1, max(0, (int)(fc.y * ncy)));
-        // phase 1, a lane a neighbouring column: its groups run in z order (slots are z-sorted in a column at the
-        // re-sort, and groups are 8 consecutive slots), so the groups whose z can reach this box are one or two runs -
-        // found by binary search on the group centres (padded by the largest half-extent and the drift) - and only
-        // those are box-tested. (A warp walking 81 columns one by one, testing every group of each, was most of the
-        // build.) (each column once: a reach spanning the box takes all of them - a small box's; capping the reach at
-        // (n - 1) / 2 columns a side left an even count's opposite column unvisited, a 2 nm box's pairs one column
-        // apart across it)
+        // Phase 1, one lane per neighbouring column. A column's groups are in z order (slots are z-sorted at the
+        // re-sort), so the groups whose z can reach this box form one or two runs, found from the group centres
+        // (padded by the largest half extent and the drift); only those are box-tested. Each column is visited once;
+        // if the reach spans the box, every column is taken.
         const int sidex = min(2 * mx + 1, ncx), sidey = min(2 * my + 1, ncy), ncand = sidex * sidey;
         const int x0 = 2 * mx + 1 >= ncx ? 0 : ccx - mx, y0 = 2 * my + 1 >= ncy ? 0 : ccy - my;
         const float invSidey = 1.f / sidey;
-        // a group within reach now has its centre within reach + both half-heights of ours, and its centre at the
-        // re-sort within that plus its drift since (sortZ is the re-sort's: monotonic along the column, unlike the
-        // centres now)
+        // A group in reach now has its centre within reach + both half heights of ours, and its centre at the re-sort
+        // within that plus the drift since. sortZ is from the re-sort, so it is monotonic along the column.
         const float zreach = reach + h.z + __uint_as_float(*maxHz) + slack;
         for (int c0 = 0; c0 < ncand; c0 += 32) {
             int ci = c0 + l, found = 0, qs[2] = {0, 0}, qe[2] = {0, 0};
             int col = -1;
             if (ci < ncand) {
-                // (ci / sidey: exact for these few hundred, without an integer division a lane a pass)
+                // ci / sidey, exact for these small values, without an integer division
                 const int qx = (int)((ci + 0.5f) * invSidey);
                 int cx = x0 + qx, cy = y0 + ci - qx * sidey;
                 cx += cx < 0 ? ncx : (cx >= ncx ? -ncx : 0);
                 cy += cy < 0 ? ncy : (cy >= ncy ? -ncy : 0);
                 bool near;
-                if (!PC.tric) {   // (a rectangular box: the column against the box as a circle in x y)
+                if (!PC.tric) {   // rectangular box: distance from the column to the group box in x y
                     float rx = (cx + 0.5f) * colwx, ry = (cy + 0.5f) * colwy;
                     float dx = fmaxf(0.f, fabsf(wrap(rx - c.x, 0)) - h.x - 0.5f * colwx - slack),
                           dy = fmaxf(0.f, fabsf(wrap(ry - c.y, 1)) - h.y - 0.5f * colwy - slack);
                     near = dx * dx + dy * dy < r2max;
-                } else {   // (triclinic: in fractional x and y, a rectangle)
+                } else {   // triclinic: rectangle test in fractional x and y
                     const float ux = (cx + 0.5f) / ncx - fc.x, uy = (cy + 0.5f) / ncy - fc.y;
                     near = fabsf(ux - rintf(ux)) - 0.5f / ncx < rfx && fabsf(uy - rintf(uy)) - 0.5f / ncy < rfy;
                 }
                 if (near) {
                     col = cx * ncy + cy;
                     int g0 = colPadStart[col] / GS, g1 = colPadEnd[col] / GS;
-                    // (a half list takes groups from g on: a column that ends before it has none, and is not searched)
+                    // A half list takes groups from g on, so skip columns that end before g.
                     if (!half || g1 > g) {
-                        auto lower = [&](float z) {   // the bin's first group, then forward to the first at or past z
+                        auto lower = [&](float z) {   // first group of the z bin, then forward to sortZ >= z
                             int bb = min(NZB - 1, max(0, (int)(z * PC.invL[2] * NZB)));
                             int a = zbin[col * NZB + bb];
                             while (a < g1 && sortZ[a] < z) a++;
@@ -387,15 +369,14 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
                     }
                 }
             }
-            // a half list wants only groups from g on: clamp the runs (half of every run is otherwise tested and thrown
-            // away)
+            // A half list wants only groups from g on: clamp the runs.
             if (half)
                 for (int rr = 0; rr < 2; rr++) {
                     qs[rr] = max(qs[rr], g);
                     qe[rr] = max(qe[rr], qs[rr]);
                 }
-            // the warp's runs packed end to end, 32 groups a pass whatever their lengths (a lane walking its own runs
-            // ran every pass as long as the longest run, with most lanes idle)
+            // Pack the warp's runs end to end and take 32 groups per pass regardless of run lengths, keeping all lanes
+            // busy.
             const int n0 = found > 0 ? qe[0] - qs[0] : 0, n1 = found > 1 ? qe[1] - qs[1] : 0;
             int inc = n0 + n1;
 #pragma unroll
@@ -404,14 +385,13 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
         __syncwarp();
         rEnd[wl][l] = inc; rS0[wl][l] = qs[0]; rN0[wl][l] = n0; rS1[wl][l] = qs[1];
         __syncwarp();
-        // (a pass's boxes are asked for a pass early, into the registers the pass in hand is not reading - as phase 2's
-        // atoms)
+        // Prefetch the next pass's boxes into registers the current pass is not reading.
         auto look = [&](const int base, int& qq, bool& has, GBox& rec) {
                     const int i = base + l;
                     has = i < all;
                     qq = 0;
                     if (has) {
-                        int o = 0;   // the lane whose runs hold item i: the first end past i
+                        int o = 0;   // lane whose runs hold item i: the first end past i
 #pragma unroll
                         for (int step = 16; step; step >>= 1)
                             if (rEnd[wl][o + step - 1] <= i) o += step;
@@ -454,30 +434,27 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     } else {
         nc = gnc[g];
     }
-    // phase 2, software-pipelined two passes deep: a pass's candidate groups are loaded two passes before it and its
-    // atoms' records (position, half skin, validity; the exception filter) one pass before, and none of them is looked
-    // at until its own pass - a pass's loads have the pass before to arrive in. (Loaded one pass ahead but tested for
-    // validity where they were loaded, the warp waited on them there: a quarter of the kernel's samples.) Past the last
-    // candidate the loads repeat it (in the cache) and the lanes are off.
+    // Phase 2, software-pipelined two passes deep: a pass's candidate groups are loaded two passes ahead and its atoms'
+    // records (position, half skin, validity, exception filter) one pass ahead. Nothing is inspected until its own
+    // pass, so loads have a full pass to arrive. Past the last candidate the loads repeat it (cached) with lanes off.
     int count = 0;
     if (nc == 0) { if (l == 0) llen[g] = 0; continue; }
-    constexpr int GPP = 32 / GS;       // candidate groups a pass (a lane an atom)
+    constexpr int GPP = 32 / GS;       // candidate groups per pass (one lane per atom)
     const int sub = l & (GS - 1), gq = l / GS;
     const unsigned long long gbit = 1ull << (g & 63);
     int* const lg = list + (size_t)g * PC.lcap; Mask* const mg = lexcl + (size_t)g * PC.lcap; const int room = PC.lcap;
     unsigned sN = (unsigned)__ldg(candG + min(gq, nc - 1)) * GS + sub;
     int cN = __ldg(candG + min(GPP + gq, nc - 1));
     float4 pN = __ldg(brec + sN); unsigned long long bN = __ldg(exBloom + sN);
-    // (two sets of registers, a pass loading into the one it is not reading: with one, the compiler moved the record
-    // just asked for into the current pass's registers at once, and the warp waited there - 16% of the kernel's
-    // samples)
+    // Two register sets, each pass loading into the one it is not reading, so the compiler cannot pull the wait for a
+    // just-issued load into the current pass.
     unsigned sM = 0; float4 pM = pN; unsigned long long bM = 0;
-    // two stages, the atoms that pass the first packed into whole warps for the second (cbuf, cent: 4 in 10 candidate
-    // atoms are out of reach of the group's box, and a warp ran the 8 tests and what follows for the lanes that were
-    // not): (1) the atom's image and the box test, into the buffer; (2) from the buffer, 32 at a time, the 8 tests, the
-    // exceptions and the entry. The order - by candidate, then atom - is kept.
-    // a group whose box, widened by the reach, lies inside the cell (and the slots' drift out of it since the sort): an
-    // atom within reach of it is there as it stands - no image to look for (most groups of a large box)
+    // Two stages, with atoms that pass the first packed into full warps for the second (cbuf, cent), since many
+    // candidate atoms are out of reach of the group's box: (1) the atom's image and the box test, into the buffer;
+    // (2) from the buffer, 32 at a time, the 8 atom tests, the exceptions and the entry. Order (by candidate, then
+    // atom) is preserved.
+    // If the group's box, widened by the reach and the drift since the sort, lies inside the cell, any atom within
+    // reach is already at its nearest image and no image search is needed (most groups of a large box).
     const float rin = reach + slack;
     const bool inner = !PC.tric && c.x - h.x > rin && c.x + h.x + rin < PC.L[0] && c.y - h.y > rin &&
         c.y + h.y + rin < PC.L[1] && c.z - h.z > rin && c.z + h.z + rin < PC.L[2];
@@ -486,27 +463,27 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
         bool keep = false; uint32_t im = 0; int ent = 0;
         if (l < nv) {
             const float4 p = cbuf[wl][(head + l) & 63]; ent = cent[wl][(head + l) & 63];
-            // (its role: groupBoxes' mark)
+            // decode the role mark set by groupBoxes
             float hj = fabsf(p.w); const bool rj = hj >= ROLE_MARK; if (rj) hj -= ROLE_MARK;
             const unsigned s = (unsigned)ent >> ENTRY_BITS;
-            const bool mayEx = __float_as_uint(p.w) >> 31;   // (the filter: a partner's group might be this one)
+            const bool mayEx = __float_as_uint(p.w) >> 31;   // exception filter: a partner's group may be this one
             const int4* eg = reinterpret_cast<const int4*>(exGroup + (size_t)s * EXG);
-            // (asked for before the tests, read after them)
+            // load issued before the tests, read after them
             int4 v0 = make_int4(-1, 0, -1, 0); if (mayEx) v0 = __ldg(eg);
 #pragma unroll
             for (int a = 0; a < GS; a++) {
                 float4 q = gp[wl][a];
                 float dx = q.x - p.x, dy = q.y - p.y, dz = q.z - p.z;
-                // the pair's reach: the cutoff (by role: dR more if both have LJ) and both half skins
+                // pair reach: cutoff (plus dR if both have LJ) plus both half skins
                 const float rr = q.w + hj + (rj ? ga[wl][a] : 0.f);
                 if (dx * dx + dy * dy + dz * dz < rr * rr) im |= 1u << a;
             }
             if (im) {
                 uint32_t e = 0;
-                // itself (half: and every i after it)
+                // exclude itself (and, in a half list, the lower group atoms, so each pair appears once)
                 if (s / GS == (unsigned)g) e |= half ? ((2u << (s % GS)) - 1) : (1u << (s % GS));
                 if (mayEx) {
-                    if (v0.x == -2) {   // (more partners' groups than the table holds: its partners walked)
+                    if (v0.x == -2) {   // too many partner groups for the table: walk the partners
                         const int at = slotAtom[s];
                         for (int k = exStart[at], k1 = exStart[at + 1]; k < k1; k++) {
                             const int ps = exSlot[k];
@@ -544,8 +521,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
         int code = ENTRY_NOSHIFT;
         if (k0 + gq < nc && hj >= 0.f) {
             if (!inner) {
-                // j's image near the group, once (OpenMM's reduction, wrap3's, as integers: the image of j nearest the
-                // group's centre)
+                // Image of j nearest the group's centre, using OpenMM's reduction order (as wrap3) in integers.
                 float dx = p.x - c.x, dy = p.y - c.y, dz = p.z - c.z;
                 const int sz = -(int)rintf(dz * PC.invL[2]);
                 dz += sz * PC.L[2];
@@ -554,27 +530,27 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
                 const int sy = -(int)rintf(dy * PC.invL[1]);
                 dx += sy * PC.bx;
                 const int sx = max(-3, min(3, -(int)rintf(dx * PC.invL[0])));
-                // (past these only an atom a half box past its cell: clamped, not written over the slot)
+                // Only an atom more than half a box outside its cell exceeds these; clamp so the code stays in range.
                 const int syc = max(-2, min(2, sy));
-                const int szc = max(-1, min(1, sz));   // (in the code's range: the shift tables hold ENTRY_CODES)
+                const int szc = max(-1, min(1, sz));   // the shift tables hold ENTRY_CODES entries
                 const float3 t = lattice(sx, syc, szc);
                 p.x += t.x;
                 p.y += t.y;
                 p.z += t.z;
                 code = entryCode(sx, syc, szc);
             }
-            // against the group's box (one test)
+            // test against the group's box
             const float bx_ = fmaxf(0.f, fabsf(p.x - c.x) - h.x), by_ = fmaxf(0.f, fabsf(p.y - c.y) - h.y),
                         bz_ = fmaxf(0.f, fabsf(p.z - c.z) - h.z);
             in = bx_ * bx_ + by_ * by_ + bz_ * bz_ < (glj ? r2max : r2c);
         }
         const unsigned b = __ballot_sync(0xffffffffu, in);
         if (in) {
-            // (a ring: nothing moves when a warp of them is taken)
+            // ring buffer: nothing moves when a warp's worth is taken
             const int at = (head + fill + __popc(b & ((1u << l) - 1))) & 63;
             cbuf[wl][at] = make_float4(p.x, p.y, p.z,
                 __uint_as_float(__float_as_uint(hj) |
-                    ((bl & gbit) ? 0x80000000u : 0u)));   // (the sign: the exception filter's bit)
+                    ((bl & gbit) ? 0x80000000u : 0u)));   // sign bit carries the exception filter
             cent[wl][at] = (int)(s << ENTRY_BITS) | code;
         }
         fill += __popc(b);
@@ -600,27 +576,28 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     }
 }
 
-// Overflow atoms. The list holds every pair within the cutoff while each atom is within its half skin of where it was
-// at the build (d_i <= h_i): the pair's reach was rc + h_i + h_j. On a million atoms the fastest few pass their half
-// skin every ~3 steps and a whole rebuild followed. Instead the integrator lists the atoms past it (flags[1] of them,
-// from flags[2]; past EXCAP it raises the rebuild flag, flags[0]); for one step they are taken out of the pair kernel
-// (the sign of their slj.x flipped: their charge and LJ read as zero there) and their pairs computed here directly, a
-// warp an atom, from the columns. Every pair without such an atom still meets the list's condition. A step that relists
-// has none. the most overflow atoms a step can hold (the cap in use, chosen by timing, is at most this)
+// Overflow atoms. The list holds every pair within the cutoff while each atom stays within its half skin of its
+// position at the build (d_i <= h_i), since a pair's reach is rc + h_i + h_j. In large systems a few fast atoms exceed
+// their half skin long before the rest. Instead of rebuilding, the integrator lists those atoms (flags[1] of them,
+// from flags[2]; beyond the cap it raises the rebuild flag, flags[0]). For one step they are removed from the pair
+// kernel (the sign of slj.x is flipped so their charge and LJ read as zero there) and their pairs are computed here
+// directly from the columns, one warp per atom. Every other pair still satisfies the list's condition. A step that
+// relists has no overflow atoms.
+// Maximum overflow atoms per step; the cap in use is at most this.
 constexpr int EXCAP = 8192;
 __global__ void flipOverflow(const int* flags, int cap, const int* inv, float2* slj, int* zero = nullptr) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x, count = flags[1];
-    if (t == 0 && zero) *zero = 0;   // (overflowForces' atom counter, before it starts)
+    if (t == 0 && zero) *zero = 0;   // reset overflowForces' atom counter
     if (flags[0] || count > cap || t >= count) return;
     float2* p = slj + inv[flags[2 + t]];
     p->x = __uint_as_float(__float_as_uint(p->x) ^ 0x80000000u);
 }
-// Direct pairs: an atom's pairs within the cutoff found from the columns, not a list - the overflow atoms' (above) and
-// an overflowed group's (a list past its room: the group's atoms against the slots its half of the list would have
-// held). MODE 0: overflow atom i (slot si) - every partner but another overflow atom of lower index (that one takes the
-// pair); MODE 1: atom of overflowed group g - the partners in later groups, and in g those of lower slot (the half
-// list's rule), skipping overflow atoms (theirs). Forces on both atoms; with ENERGY the pairs' energy into e (OpenMM's
-// terms: the split's Coulomb, the LB LJ switched, LJPME's share and shift).
+// Direct pairs: an atom's pairs within the cutoff, found from the columns rather than a list. Used for overflow atoms
+// (above) and for atoms of a group whose list overflowed. MODE 0: overflow atom at slot si, with every partner except
+// an overflow atom of lower index (which handles that pair). MODE 1: atom of overflowed group g, with partners in later
+// groups and, within g, those of lower slot (the half list's rule), skipping overflow atoms. Forces go to both atoms;
+// with ENERGY the pair energy goes into e. Terms match OpenMM: split Coulomb, switched Lorentz-Berthelot LJ, and
+// LJPME's contribution and shift.
 struct DirectArgs {
     int ncx, ncy;
     const unsigned* driftBits;
@@ -630,8 +607,8 @@ struct DirectArgs {
     const int* colPadStart;
     const int* colPadEnd;
     const float4* spos; const float2* slj; const int* slotAtom; const int* exStart; const int* exList; const float* sc6;
-    const double4* sposD;   // (the double kernels' positions; the search reads spos)
-    const unsigned long long* exBloom;   // (a slot's exception partners' groups, mod 64: slotExclusions)
+    const double4* sposD;   // positions for double kernels; the search reads spos
+    const unsigned long long* exBloom;   // per slot: bit (group % 64) per exception partner's group (slotExclusions)
 };
 template <class R> __device__ __forceinline__ typename V4<R>::t posOf(const DirectArgs& A, int s);
 template <> __device__ __forceinline__ float4 posOf<float>(const DirectArgs& A, int s) { return A.spos[s]; }
@@ -639,7 +616,7 @@ template <> __device__ __forceinline__ double4 posOf<double>(const DirectArgs& A
 template <bool ENERGY, int MODE, class R = float>
 __device__ void directPairs(const DirectArgs& A, int si, int (*rEnd)[32], int (*rS0)[32], int (*rN0)[32],
     int (*rS1)[32], typename V4<R>::t* force, double& e,
-    // (tab: the Lennard-Jones term by the classes' table - groupForcesT's TAB)
+    // tab: LJ coefficient table by atom class (see groupForcesT's TAB)
     const float2* tab = nullptr, const int* scls = nullptr, int ncls = 0) {
     using V = typename V4<R>::t; const auto& CC = Cst<R>::c(); constexpr int NG = Cst<R>::NG, N6 = Cst<R>::N6;
     const int l = threadIdx.x & 31, wl = threadIdx.x >> 5, ncx = A.ncx, ncy = A.ncy, i = A.slotAtom[si];
@@ -648,17 +625,16 @@ __device__ void directPairs(const DirectArgs& A, int si, int (*rEnd)[32], int (*
     const V cr = posOf<R>(A, si);
     const R qi = cr.w * CC.k_coul;
     const float2 li = A.slj[si];
-    const R sgi = R(fabsf(li.x)); const R ci6 = A.sc6 ? R(A.sc6[si]) : R(0);   // (sigma's sign is the overflow mark)
+    const R sgi = R(fabsf(li.x)); const R ci6 = A.sc6 ? R(A.sc6[si]) : R(0);   // sigma's sign is the overflow mark
     const int e0 = A.exStart[i], e1 = A.exStart[i + 1], g = si / GS, cli = tab ? scls[si] : 0;
     const unsigned long long exb = A.exBloom[si];
-    // (the search's reach: the LJ's cutoff, the longer)
+    // search reach: the LJ cutoff, the longer of the two
     const float slack = __uint_as_float(*A.driftBits), rc = sqrtf(PC.rcLJ2);
     const float rfx = (rc + slack) * PC.gfx, rfy = (rc + slack) * PC.gfy;
     const int mx = (int)ceilf(rfx * ncx) + 1, my = (int)ceilf(rfy * ncy) + 1;
     float3 fc = fractional(c.x, c.y, c.z); fc.x -= floorf(fc.x); fc.y -= floorf(fc.y);
     const int ccx = min(ncx - 1, max(0, (int)(fc.x * ncx))), ccy = min(ncy - 1, max(0, (int)(fc.y * ncy)));
-    // (each column once: a reach spanning the box takes all of them - a small box's; capping the reach at (n - 1) / 2
-    // columns a side left an even count's opposite column unvisited, a 2 nm box's pairs one column apart across it)
+    // Each column is visited once; if the reach spans the box, every column is taken.
     const int sidex = min(2 * mx + 1, ncx), sidey = min(2 * my + 1, ncy), ncand = sidex * sidey;
     const int x0 = 2 * mx + 1 >= ncx ? 0 : ccx - mx, y0 = 2 * my + 1 >= ncy ? 0 : ccy - my;
     const float zreach = rc + __uint_as_float(*A.maxHz) + slack;
@@ -667,7 +643,7 @@ __device__ void directPairs(const DirectArgs& A, int si, int (*rEnd)[32], int (*
         const int ci = c0 + l;
         int q0 = 0, q1 = 0, r0 = 0, r1 = 0;
         if (ci < ncand) {
-            const int qx = (int)((ci + 0.5f) / sidey);   // (ci / sidey, exact for these few)
+            const int qx = (int)((ci + 0.5f) / sidey);   // ci / sidey, exact for these small values
             int cx = x0 + qx, cy = y0 + ci - qx * sidey;
             cx += cx < 0 ? ncx : (cx >= ncx ? -ncx : 0); cy += cy < 0 ? ncy : (cy >= ncy ? -ncy : 0);
             bool near;
@@ -696,7 +672,7 @@ __device__ void directPairs(const DirectArgs& A, int si, int (*rEnd)[32], int (*
                 }
             }
         }
-        // the warp's runs packed end to end (as the list search does), a lane a candidate slot
+        // Pack the warp's runs end to end as the list search does, one lane per candidate slot.
         const int n0 = q1 - q0, n1 = r1 - r0;
         int inc = (n0 + n1) * GS;
 #pragma unroll
@@ -705,8 +681,7 @@ __device__ void directPairs(const DirectArgs& A, int si, int (*rEnd)[32], int (*
         __syncwarp();
         rEnd[wl][l] = inc; rS0[wl][l] = q0 * GS; rN0[wl][l] = n0 * GS; rS1[wl][l] = r0 * GS;
         __syncwarp();
-        // a pass's slots are asked for a pass early (atom, LJ, position: three loads at once, where each waited for the
-        // one before behind a branch), into the registers the pass in hand is not reading - as the list build's
+        // Prefetch the next pass's slots (atom, LJ, position) into registers the current pass is not reading.
         auto look = [&](const int base, int& sl, bool& has, int& j, float2& lj, V& pj) {
             const int it = base + l; has = it < all; sl = 0;
             if (has) {
@@ -720,12 +695,12 @@ __device__ void directPairs(const DirectArgs& A, int si, int (*rEnd)[32], int (*
         };
         auto eval = [&](const int sl, const bool has, const int j, const float2 lj, const V pj) {
             if (!has || j < 0 || j == i) return;
-            if (MODE == 1 && !(sl / GS > g || (sl / GS == g && sl < si))) return;   // (the half list's own)
-            if (__float_as_uint(lj.x) >> 31) { if (MODE == 1 || j < i) return; }   // (an overflow atom's: its own)
+            if (MODE == 1 && !(sl / GS > g || (sl / GS == g && sl < si))) return;   // only the half list's pairs
+            if (__float_as_uint(lj.x) >> 31) { if (MODE == 1 || j < i) return; }   // overflow partner handles it
             R dx = cr.x - pj.x, dy = cr.y - pj.y, dz = cr.z - pj.z; wrap3T<R>(dx, dy, dz);
             const R r2 = dx * dx + dy * dy + dz * dz;
-            if (r2 >= CC.rcLJ2) return;   // (the LJ's cutoff; the Coulomb's real space, rc2, at most it)
-            if ((exb >> ((sl / GS) & 63)) & 1ull) {   // (a partner's group, perhaps: the partners walked)
+            if (r2 >= CC.rcLJ2) return;   // LJ cutoff; the Coulomb real-space cutoff rc2 is no larger
+            if ((exb >> ((sl / GS) & 63)) & 1ull) {   // possibly a partner's group: check the partners
                 bool ex = false;
                 for (int q = e0; q < e1; q++) ex |= A.exList[q] == j;
                 if (ex) return;
@@ -752,7 +727,7 @@ __device__ void directPairs(const DirectArgs& A, int si, int (*rEnd)[32], int (*
                 ljSwitchT<R>(r2, ir, elj, frlj);
                 fr += frlj;
                 if (ENERGY) e += (double)elj;
-                if (A.sc6) {   // (LJPME's share of the pair, and its shift)
+                if (A.sc6) {   // LJPME contribution and energy shift
                     const R c6 = ci6 * R(A.sc6[sl]); fr += c6 * hornerT<N6 - 1>(CC.dp6s, u);
                     if (ENERGY) {
                         const R sc2 = sg * sg * CC.inv_rc2, s6 = sc2 * sc2 * sc2;
@@ -786,13 +761,12 @@ template <class R = float>
 __global__ void __launch_bounds__(128)
     overflowForces(const int* flags, int cap, DirectArgs A, const int* inv, typename V4<R>::t* force, const int* skip,
         int* work, const float2* tab = nullptr, const int* scls = nullptr, int ncls = 0) {
-    if (skip && *skip) return;   // (the pairs are the all-pairs fallback's this evaluation: allpairs.cuh)
+    if (skip && *skip) return;   // the all-pairs fallback handles this evaluation (allpairs.cuh)
     const int count = flags[1];
     __shared__ int rEnd[4][32], rS0[4][32], rN0[4][32], rS1[4][32];
     if (flags[0] || count > cap) return;
-    // a warp takes the next atom from the counter, on a grid of a few blocks an SM: every block is resident at once, so
-    // the pair kernel, submitted after this one, runs beside it (a warp an atom on a grid of cap warps did not fit at
-    // once past ~2,000 atoms, and the pair kernel waited behind its blocks)
+    // Warps take atoms from a counter on a grid of a few blocks per SM, so all blocks are resident at once and the
+    // pair kernel launched after this one can run alongside it.
     double e = 0;
     for (;;) {
         int w = 0; if ((threadIdx.x & 31) == 0) w = atomicAdd(work, 1); w = __shfl_sync(0xffffffffu, w, 0);
@@ -802,14 +776,10 @@ __global__ void __launch_bounds__(128)
     }
 }
 
-// exception partners in slot numbers (per rebuild), and each slot's lowest and highest partner slot: a list build skips
-// the partner loop for a group no partner is in (it was a third of the build's stalls, in dependent loads)
-// ...and each slot's partners as (group, mask) pairs - the group, and which of its 8 atoms are partners - at most EXG
-// of them: a list build asks "is j excluded with any of group g's atoms" with one look at j's few pairs instead of a
-// walk over its partners (the walk was 17% of the build's instructions, in dependent loads, on ApoA1's lipids)
-
-// (exBloom: bit (group % 64) set for each partner's group - one load says "certainly no partner in this group" for
-// nearly every candidate, where the slot range of the partners, wide for a lipid or a protein atom, let most through)
+// Exception partners in slot numbers (per rebuild). Each slot's partners are also stored as up to EXG (group, mask)
+// pairs (the group, and which of its 8 atoms are partners), so the list build can answer "is j excluded with any of
+// group g's atoms" from j's few pairs instead of walking its partners.
+// exBloom: bit (group % 64) set for each partner's group; one load rules out nearly every candidate group.
 __global__ void slotExclusions(int n, const int* exStart, const int* exList, const int* inv, int* exSlot,
                                int2* exGroup, unsigned long long* exBloom, int* overflow, const int* when = nullptr) {
     if (when && !*when) return;
@@ -817,8 +787,7 @@ __global__ void slotExclusions(int n, const int* exStart, const int* exList, con
     int ng = 0;
     int2 grp[EXG];
     const int s = inv[o], k1 = exStart[o + 1];
-    // (the partners 8 at a time, their loads together: a protein atom's 20-30 partners, each two dependent loads in
-    // series, set this kernel's 45 us. The same partners in the same order: the same table)
+    // Take partners 8 at a time so their dependent loads overlap; the order, and so the table, is unchanged.
     for (int kb = exStart[o]; kb < k1; kb += 8) {
         int pa[8];
 #pragma unroll
@@ -830,50 +799,48 @@ __global__ void slotExclusions(int n, const int* exStart, const int* exList, con
         const int k = kb + a; if (k >= k1) break;
         int ps = pa[a]; exSlot[k] = ps;
         int gq = ps / GS, bit = 1 << (ps % GS), t = 0;
-        if (ng > EXG) continue;   // (past the table: the partners' slots are all that is wanted, exSlot above)
+        if (ng > EXG) continue;   // table full: only exSlot is still needed
         for (; t < ng; t++) if (grp[t].x == gq) { grp[t].y |= bit; break; }
         if (t == ng) { if (ng == EXG) { ng = EXG + 1; continue; } grp[ng++] = make_int2(gq, bit); }
         }
     }
-    // partners in more groups than the table holds (a sparse layout: a molecule in vacuum, spread): the
+    // Partners span more groups than the table holds (e.g. a spread-out molecule in vacuum): mark the slot (-2) so
+    // the list build walks its partners itself, and set every bloom bit.
     if (ng > EXG) {
-                      // slot marked (-2) for the list build to walk its partners itself, and every group "might"
-        exBloom[s] = ~0ull; exGroup[(size_t)s * EXG] = make_int2(-2, 0);   // (the mark is all that is read)
+        exBloom[s] = ~0ull; exGroup[(size_t)s * EXG] = make_int2(-2, 0);   // only the mark is read
         return;
     }
     unsigned long long bloom = 0;
     for (int t = 0; t < ng; t++) bloom |= 1ull << (grp[t].x & 63);
     exBloom[s] = bloom;
-    // the table as far as it is read: its pairs, then the end mark through the pair of entries the reader takes
-    // together (the whole table, 128 bytes a slot, was 52 MB written at every re-sort on Cellulose: 318 us)
+    // Write only the part of the table that is read: the pairs, then end marks through the pair of entries the reader
+    // loads together.
     for (int t = 0, e = min(EXG, (ng & ~1) + 2); t < e; t++)
         exGroup[(size_t)s * EXG + t] = t < ng ? grp[t] : make_int2(-1, 0);
 }
 
-// The half list, transposed: lane l takes list entry l of each 32 and walks the group's 8 i atoms (read from shared
-// memory, the same address in every lane: a broadcast). j's force stays in the lane; the 8 i forces accumulate in each
-// lane and are summed across the warp once at the end (24 values), instead of a reduction every step.
-// FB: a non-periodic system's (CutoffNonPeriodic), whose evaluation may find its atoms spread past the internal box the
-// list works in (*skip set): the kernel's blocks then take every pair within the cutoff, tile by tile (allpairs.cuh),
-// instead of the list - one launch either way
-// LJP: OpenMM's LJPME - each pair inside the cutoff adds the dispersion mesh's share back, C6 g(beta r)/r^6 (C6 = c_i
-// c_j, sc6: each slot's c), and its energy is shifted as OpenMM's (by its LB LJ and C6 / rc^6 at the cutoff; the
-// switch, if any, on the LB LJ alone: measured) TAB: the Lennard-Jones term from a table by the two atoms' classes
-// (tab: A, B of A / r^12 - B / r^6, ncls a side; scls: each slot's class, 0 an atom with none) in place of the
-// Lorentz-Berthelot one - a caller's own pair term of that form (CHARMM's NBFIX as a CustomNonbondedForce) with this
-// one's, in this one pass over the list
-// PMEF: OpenMM's PME in float, the split from erf (splitAt) - a variant of its own, so the prolate split's keeps its registers
+// Pair kernel over the half list, transposed: lane l takes list entries l, l+32, ... and walks the group's 8 i atoms
+// from shared memory (a broadcast). j's force stays in the lane; the 8 i forces accumulate per lane and are summed
+// across the warp once at the end.
+// FB: non-periodic systems (CutoffNonPeriodic). If atoms have spread beyond the internal box the list works in (*skip
+// set), the blocks instead compute every pair within the cutoff tile by tile (allpairs.cuh), in the same launch.
+// LJP: OpenMM's LJPME. Each pair inside the cutoff adds back the dispersion mesh's part, C6 g(beta r)/r^6 (C6 = c_i
+// c_j; sc6 holds each slot's c), and its energy is shifted as in OpenMM (by the LB LJ and C6 / rc^6 at the cutoff;
+// any switch applies to the LB LJ only).
+// TAB: LJ from a table by atom class (tab: A, B of A / r^12 - B / r^6, ncls per side; scls: each slot's class, 0 for
+// none) instead of Lorentz-Berthelot. This evaluates a caller's pair term of that form (e.g. CHARMM NBFIX as a
+// CustomNonbondedForce) in the same pass over the list.
+// PMEF: OpenMM's PME in float, with the split from erf (splitAt). A separate variant so the prolate split's register
+// budget is unaffected.
 template <bool ENERGY, bool FB = false, bool LJP = false, class R = float, bool TAB = false, bool PMEF = false>
-// (the hot variant - float, forces only - held to 64 registers, 8 blocks an SM: occupancy 44 -> 50%, Cellulose 1329 ->
-// 1312 us a step, DHFR unchanged, no spills; the double, energy, LJPME and fallback variants spill under it, 12-1160
-// bytes)
+// The hot variant (float, forces only) is limited to 64 registers for 8 blocks per SM.
 __global__ void __launch_bounds__(128, (std::is_same<R, float>::value && !ENERGY && !FB && !LJP) ? 8 : 1)
     groupForcesT(int ngroups, int nchunk, int chunk, const int* list, const Mask* lexcl, const int* llen,
         const typename V4<R>::t* spos, const float2* slj, const int* slotAtom, typename V4<R>::t* force, double* energy,
         const int* skip, AllPairArgs ap = AllPairArgs{}, const float* sc6 = nullptr, const int* govf = nullptr,
         const DirectArgs* da = nullptr, const float2* tab = nullptr, const int* scls = nullptr, int ncls = 0) {
-    // (R: the arithmetic's precision - the positions, forces and constants; the list, its images and the overflow marks
-    // are float's whichever)
+    // R: precision of positions, forces and constants. The list, its images and the overflow marks are float either
+    // way.
     using V = typename V4<R>::t; const auto& C = Cst<R>::c(); constexpr int NG = Cst<R>::NG, N6 = Cst<R>::N6;
     if constexpr (FB) {
         if (*skip) {
@@ -891,14 +858,13 @@ __global__ void __launch_bounds__(128, (std::is_same<R, float>::value && !ENERGY
     __shared__ V shift[ENTRY_CODES];
     __shared__ V ip[4][GS]; __shared__ float2 il[4][GS]; __shared__ float ic6[4][GS]; __shared__ int icl[4][GS];
     const int wl = threadIdx.x >> 5, l = threadIdx.x & 31;
-    for (int k = threadIdx.x; k < ENTRY_CODES; k += blockDim.x) {   // (an entry's image: sx a + sy b + sz c)
+    for (int k = threadIdx.x; k < ENTRY_CODES; k += blockDim.x) {   // image shift per code: sx a + sy b + sz c
         R tx, ty, tz; latticeT<R>(R(k / 15 - 3), R(k / 3 % 5 - 2), R(k % 3 - 1), tx, ty, tz);
         shift[k] = V4<R>::make(tx, ty, tz, R(0));
     }
     const int w = (blockIdx.x * blockDim.x + threadIdx.x) >> 5, g = w / nchunk, c0 = (w % nchunk) * chunk;
-    // the loads a block starts with, issued together: the list's length, its first entries and their j atoms beside the
-    // group's own atoms (one after another - the atoms, the block's barrier, the overflow mark, the length, the
-    // entries, their atoms - they were five waits before a block's first pair, ~70 us of Cellulose's 690)
+    // Issue the block's initial loads together (list length, first entries and their j atoms, alongside the group's
+    // own atoms) so they do not wait on each other.
     const int* L_ = list + (size_t)g * PC.lcap; const Mask* E_ = lexcl + (size_t)g * PC.lcap;
     int k = c0 + l, len = 0, ent = 0, gov = 0; unsigned exn = 0u;
     if (g < ngroups) {
@@ -916,22 +882,22 @@ __global__ void __launch_bounds__(128, (std::is_same<R, float>::value && !ENERGY
     int cln = TAB ? __ldg(scls + (ent >> ENTRY_BITS)) : 0;
     if (g < ngroups && l < GS) {
         V p = spos[g * GS + l]; p.w *= C.k_coul; float2 q = slj[g * GS + l];
-        // an overflow atom: its pairs are overflowForces'
+        // overflow atom: its pairs are computed by overflowForces
         if (__float_as_uint(q.x) >> 31) { p.w = R(0); q.y = 0.f; }
         ip[wl][l] = p; il[wl][l] = q;
         if (LJP) ic6[wl][l] = sc6[g * GS + l];
-        if (TAB) icl[wl][l] = (__float_as_uint(q.x) >> 31) ? 0 : scls[g * GS + l];   // (an overflow atom: none here)
+        if (TAB) icl[wl][l] = (__float_as_uint(q.x) >> 31) ? 0 : scls[g * GS + l];   // overflow atom: no class here
     }
     __syncthreads();
     if (g >= ngroups) return;
-    if (gov) {   // (its list past its room: its atoms' pairs from the columns instead - the half the list held - by
-                             // the group's first warp, OpenMM's terms the same; the host grows the list at a check)
+    if (gov) {   // list overflowed: the group's first warp computes its half-list pairs from the columns;
+                 // the host grows the list at the next check
         __shared__ int rE[4][32], rS0[4][32], rN0[4][32], rS1[4][32];
         if (c0 == 0) {
             double ed = 0;
             for (int a = 0; a < GS; a++) {
                 const int si = g * GS + a;
-                // (an overflow atom: overflowForces')
+                // overflow atom: handled by overflowForces
                 if (slotAtom[si] < 0 || (__float_as_uint(slj[si].x) >> 31)) continue;
                 directPairs<ENERGY, 1, R>(*da, si, rE, rS0, rN0, rS1, force, ed, TAB ? tab : nullptr, scls, ncls);
             }
@@ -947,8 +913,7 @@ __global__ void __launch_bounds__(128, (std::is_same<R, float>::value && !ENERGY
 #pragma unroll
     for (int a = 0; a < GS; a++) fi[a][0] = fi[a][1] = fi[a][2] = R(0);
     R e = 0;
-    // the next entry's j is loaded before this one is computed (the kernel waited on these gathers: long-scoreboard
-    // stalls first, with a third of the warps resident on DHFR)
+    // Load the next entry's j before computing this one to hide the gather latency.
     for (; k < len; k += 32) {
         const int sj = ent >> ENTRY_BITS; const V sh = shift[ent & ENTRY_MASK];
         V pj = pjn; float2 lj = ljn; float cj = cjn; const unsigned ex = exn; int cl = cln;
@@ -961,26 +926,25 @@ __global__ void __launch_bounds__(128, (std::is_same<R, float>::value && !ENERGY
             if (TAB) cln = __ldg(scls + (ent >> ENTRY_BITS));
         }
         pj.x += sh.x; pj.y += sh.y; pj.z += sh.z;          // j's image near the group
-        // an overflow atom: its pairs are overflowForces'
+        // overflow atom: its pairs are computed by overflowForces
         if (__float_as_uint(lj.x) >> 31) { pj.w = R(0); lj.y = 0.f; cj = 0.f; cl = 0; }
         R gx = 0, gy = 0, gz = 0;
 #pragma unroll
         for (int a = 0; a < GS; a++) {
-            // branch-free: every lane computes all 8 (the expensive path ran whenever any lane needed it - nearly
-            // always - and the branch kept the compiler from interleaving the 8 independent computations); an
-            // out-of-range or excluded pair is a zero factor. The branch left is uniform: does the group's atom have LJ
-            // at all
+            // Branch-free: every lane computes all 8 pairs, with out-of-range or excluded pairs given a zero factor,
+            // so the compiler can interleave the 8 independent computations. The only branch left (whether the group's
+            // atom has LJ) is uniform.
             const V pi = ip[wl][a];
             const R dx = pi.x - pj.x, dy = pi.y - pj.y, dz = pi.z - pj.z;
             const R r2 = dx * dx + dy * dy + dz * dz;
-            // two cutoffs: the Lennard-Jones' (the force's, rcLJ2) and the Coulomb's real space (rc2, the split's: at
-            // most the LJ's - the same unless Nonbonded::rcC is shorter). Coulomb past its cutoff is the mesh's alone
-            // (qq 0; u past 1 is a finite polynomial times 0)
+            // Two cutoffs: LJ (rcLJ2, the force's) and Coulomb real space (rc2, at most rcLJ2; shorter only if
+            // Nonbonded::rcC is). Beyond rc2 Coulomb comes from the mesh alone (qq = 0, and the polynomial at u > 1 is
+            // finite).
             const bool on = ((ex >> a) & 1u) && r2 < C.rcLJ2;
             const R rs = on ? r2 : C.rcLJ2;                     // a safe argument where off
             const R ir = rsq<R>(rs), ir2 = ir * ir, u = rs * C.inv_rc2;
             const R qq = on && r2 < C.rc2 ? pi.w * pj.w : R(0);
-            R pgRc, dps; splitAt<NG, PMEF ? 1 : 0>(C, rs, ir, u, pgRc, dps);   // (dps: dPg/du with 2/rc^3 folded in)
+            R pgRc, dps; splitAt<NG, PMEF ? 1 : 0>(C, rs, ir, u, pgRc, dps);   // dps: dPg/du with 2/rc^3 folded in
             R fr = qq * (ir * ir2 + dps);
             if (ENERGY) e += qq * (ir - pgRc);
             if constexpr (TAB) {

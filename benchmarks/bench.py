@@ -9,19 +9,18 @@ every 25 steps (NPT), CMMotionRemover, CUDA mixed precision, DeterministicForces
 Arms:
   stock        openmm.LangevinMiddleIntegrator, plugin off
   drop-in      the same, plugin on (openmm-opt's force, OpenMM's integrator)
-  openmm-opt   openmm_opt.LangevinMiddleIntegrator, the one-line change. Without a barostat it times its pair list's settings
-               in the run's first graphs (tune_list; DeterministicForces does not turn that off for this integrator):
-               the warm-up runs on until that is done, and the steps it took past the warm-up are reported
-Each arm: a warm-up (graphs captured, list tuned), then --steps steps timed in blocks of --block, the GPU drained after
-each block. Reported: median ns/day over the blocks (min and max beside it), and the speed-up over stock.
---save appends one JSON record per run, to compare before and after a change.
+  openmm-opt   openmm_opt.LangevinMiddleIntegrator (a one-line change). It times its pair-list settings in the run's
+               first graphs (tune_list, not disabled by DeterministicForces), so the warm-up continues until that is
+               done and the extra steps are reported.
+Each arm runs a warm-up, then --steps steps timed in blocks of --block, synchronising the GPU after each block. Reported:
+median ns/day over the blocks (with min and max) and the speed-up over stock. --save appends one JSON record per run.
 """
 import argparse, json, os, statistics, subprocess, sys, time
 
 ap = argparse.ArgumentParser()
 ap.add_argument('--system', default='dhfr'); ap.add_argument('--amber-suite', default=None)
 ap.add_argument('--ensembles', default='npt,nvt')
-ap.add_argument('--arms', default='stock,drop-in,openmm-opt')   # ('omm': openmm-opt's old name)
+ap.add_argument('--arms', default='stock,drop-in,openmm-opt')   # 'omm' is accepted as an alias for openmm-opt
 ap.add_argument('--warmup', type=int, default=5000)
 ap.add_argument('--steps', type=int, default=10000)
 ap.add_argument('--block', type=int, default=2500)
@@ -34,9 +33,9 @@ DT_PS = 0.004
 
 def child(arm, ensemble):
     import openmm as mm, openmm.unit as u
-    here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, os.path.join(here, '..', 'tests'))   # (systems.py)
+    here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, os.path.join(here, '..', 'tests'))   # for systems.py
     import systems
-    if arm != 'stock':   # (the stock arm runs without openmm_opt installed, e.g. beside another OpenMM)
+    if arm != 'stock':   # the stock arm also runs without openmm_opt installed
         import openmm_opt
         openmm_opt.load()
         openmm_opt.set_drop_in(True)
@@ -47,7 +46,7 @@ def child(arm, ensemble):
     s, pos, box = systems.make(a.system, 1.0, 5e-4, 1.5, a.amber_suite)
     if ensemble == 'npt': s.addForce(mm.MonteCarloBarostat(1 * u.bar, 300 * u.kelvin, 25))
     if a.cmm is None:
-        if not any(isinstance(f, mm.CMMotionRemover) for f in s.getForces()): s.addForce(mm.CMMotionRemover(1))   # (createSystem's own, every step, where it has one: not a second)
+        if not any(isinstance(f, mm.CMMotionRemover) for f in s.getForces()): s.addForce(mm.CMMotionRemover(1))   # add one only if createSystem did not
     else:
         for i in reversed(range(s.getNumForces())):
             if isinstance(s.getForce(i), mm.CMMotionRemover): s.removeForce(i)
@@ -58,7 +57,7 @@ def child(arm, ensemble):
     c = mm.Context(s, integ, mm.Platform.getPlatformByName('CUDA'), {'Precision': 'mixed', 'DeterministicForces': 'true'})
     c.setPositions(pos); c.setVelocitiesToTemperature(300 * u.kelvin, 1)
     integ.step(a.warmup); c.getState(getEnergy=True)
-    tuning = 0   # (openmm-opt's list timing, NVT: ~13k-25k steps on DHFR - its candidates' blocks are not the run's speed)
+    tuning = 0   # steps spent on list timing, which are excluded from the timed blocks
     while arm == 'openmm-opt' and not openmm_opt.list_tuned(c) and tuning < 100000:
         integ.step(500); tuning += 500
     c.getState(getEnergy=True)

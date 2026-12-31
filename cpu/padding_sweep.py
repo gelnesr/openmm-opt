@@ -1,17 +1,16 @@
-"""OpenMM's CPU platform with the neighbor list's padding set by libOpenMMOptCPU (cpu/OmmCpu.cpp): first a check that
-a thinner list still holds every pair, then the speed at each padding.
+"""Sweep the CPU neighbor list padding set by libOpenMMOptCPU (cpu/OmmCpu.cpp): check that a thinner list still
+holds every pair, then time each padding.
 
   python -u cpu/padding_sweep.py --lib=PATH/libOpenMMOptCPU.so [--system=dhfr] [--threads=8]
          [--paddings=0.225,0.15,0.1,0.075,0.05] [--amber-suite=DIR] [--seconds=8]
 
-Run from the openmm-opt checkout (tests/systems.py builds the systems as the benchmarks do: 0.9 nm cutoff, PME at
-5e-4, HBonds, hydrogen mass 1.5 amu, LangevinMiddleIntegrator at 4 fs, 300 K). OPENMM_CPU_THREADS is set to --threads
-before any Context, so the CPU PME's own thread pool (which otherwise takes every core) uses the same count.
+Run from the openmm-opt checkout. Systems come from tests/systems.py (0.9 nm cutoff, PME at 5e-4, HBonds, hydrogen
+mass 1.5 amu, LangevinMiddleIntegrator at 4 fs, 300 K). OPENMM_CPU_THREADS is set to --threads before any Context so
+the CPU PME thread pool uses the same count.
 
-Check: at the thinnest padding, 2000 steps, then the forces against a fresh Context at the same positions and box
-(stock padding, a list built there): a pair the thin list lost would show as a force difference far above float
-rounding (~1e-7 relative). Speed: each padding on one Context in turn, 300 untimed steps after the change (the
-rebuild that takes it up comes within them), then --seconds timed."""
+Check: 2000 steps at the thinnest padding, then forces are compared with a fresh Context at stock padding. A lost pair
+shows as a force difference far above float rounding (~1e-7 relative). Speed: each padding in turn on one Context,
+300 untimed steps (which include the rebuild), then --seconds timed."""
 import argparse, ctypes, os, sys, time
 import numpy as np
 
@@ -55,7 +54,7 @@ cut, padded = get_list(c)
 print(f'{a.system}: {system.getNumParticles()} atoms, OpenMM {mm.__version__} CPU, {a.threads} threads; '
       f'stock list: cutoff {cut:.3f} nm, padding {padded - cut:.3f} nm', flush=True)
 
-# the check
+# Check
 thin = min(paddings)
 set_padding(c, thin); integ.step(2000)
 st = c.getState(getForces=True, getEnergy=True, getPositions=True)
@@ -70,7 +69,7 @@ print(f'check, padding {thin:.3f} after 2000 steps: forces rel RMS {rel:.2e}, en
 del ref, ri
 if not ok: sys.exit(1)
 
-# the speed
+# Speed
 res = {}
 for p in paddings:
     set_padding(c, p); integ.step(300); c.getState(getEnergy=True)

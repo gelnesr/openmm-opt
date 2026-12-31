@@ -1,30 +1,29 @@
-// The sorted layout (NonbondedParams::sorted): no pair list. Every step each atom is put back in the xy column it is in
-// and each column re-sorted by z (sortOut, sortIn: a migrate and a sort),
-// and the pair kernel (columnPairs) finds each group's partners from the columns directly: for every column within the
-// cutoff of the group's box, the contiguous run of slots whose z can reach it, found from a per-column z index. No
-// skins, no relists, no overflow atoms; the pairs are the cutoff's.
+// The sorted layout (NonbondedParams::sorted), which uses no pair list. Every step each atom is moved to the xy column
+// it is in and each column is re-sorted by z (sortOut, then sortIn). The pair kernel (columnPairs) then finds a group's
+// partners directly: for each column within the cutoff of the group's bounding box, the contiguous run of slots whose
+// z can reach it, located with a per-column z index. There are no skins, rebuilds or overflow atoms.
 //
-// Layout: column c holds its atoms in slots [c * cap, c * cap + colN[c]), z-sorted; the rest of its cap is empty
-// (slotAtom -1). A group is GS consecutive slots of a column. Exclusions are per atom: bit d - 1 of exm[a] says the
-// pair (a, a + d) is an exception (d = 1..64; setup refuses a system with an exception further apart in index).
+// Layout: column c holds its atoms z-sorted in slots [c * cap, c * cap + colN[c]); the rest of its cap is empty
+// (slotAtom -1). A group is GS consecutive slots of one column. Exclusions are per atom: bit d - 1 of exm[a] marks the
+// pair (a, a + d) as an exception, for d = 1..64 (setup rejects systems with exceptions further apart in index).
 #pragma once
 
 namespace omm {
 
-// z bins a column (zbin[c * (SZB + 1) + b]: the first slot whose z >= b Lz / SZB; [SZB]: the end)
+// z bins per column: zbin[c * (SZB + 1) + b] is the first slot with z >= b Lz / SZB, and entry SZB is the column's end.
 constexpr int SZB = 128;
-constexpr int SINB = 64;    // atoms a column can take from other columns a step
-constexpr int SCAPP = 1024; // a column's cap, at most (the sort is in shared memory)
+constexpr int SINB = 64;    // atoms a column can receive from other columns per step
+constexpr int SCAPP = 1024; // maximum column capacity (the sort runs in shared memory)
 
 __device__ __forceinline__ float wrapIn(float x, int k) {      // into [0, L)
     x -= PC.L[k] * floorf(x * PC.invL[k]);
-    return (x >= PC.L[k] || x < 0.f) ? 0.f : x;   // (invL rounded high puts x just under a multiple of L at -1 ulp)
+    return (x >= PC.L[k] || x < 0.f) ? 0.f : x;   // invL rounded up can leave x at -1 ulp just below a multiple of L
 }
 __device__ __forceinline__ int columnOf(float x, float y, int ncx, int ncy) {
     return min(ncx - 1, (int)(x * (1.f / PC.colw[0]))) * ncy + min(ncy - 1, (int)(y * (1.f / PC.colw[1])));
 }
 
-// atoms that left their column: into the column they are in now's inbox
+// Atoms that left their column are appended to the inbox of the column they are now in.
 __global__ void sortOut(int nslots, int cap, int ncx, int ncy, const int* colN, const int* slotAtom, const float4* posq,
                         int* inbox, int* inboxN, int* flags) {
     const int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= nslots) return;
@@ -36,9 +35,9 @@ __global__ void sortOut(int nslots, int cap, int ncx, int ncy, const int* colN, 
     if (k < SINB) inbox[d * SINB + k] = a; else atomicMax(flags, 700000 + k + 1);
 }
 
-// a column: the atoms that stayed and those that came in, sorted by z (bitonic, in shared memory), written as its slots
-// (positions wrapped into the box, charges, LJ, atoms, exclusion masks; the atom -> slot map), its z index and count;
-// its forces zeroed
+// One block per column: gather the atoms that stayed and those in the inbox, bitonic-sort them by z in shared memory,
+// and write the slots (wrapped positions with charge, LJ, atom index, exclusion mask, and the atom -> slot map), the
+// z index and the count. The column's slot forces are zeroed.
 __global__ void __launch_bounds__(256)
     sortIn(int cap, int ncx, int ncy, int* colN, const int* slotAtomOld, int* slotAtomNew, const float4* posq,
         const float2* lj, const unsigned long long* exm, int* inbox, int* inboxN, float4* spos, float2* slj,
@@ -86,7 +85,7 @@ __global__ void __launch_bounds__(256)
     }
     for (int b = t; b <= SZB; b += blockDim.x) {
         const float z = b * PC.L[2] * (1.f / SZB);
-        int lo = 0, hi = nc;                     // the first r with key[r] >= z
+        int lo = 0, hi = nc;                     // binary search for the first r with key[r] >= z
         while (lo < hi) { const int mid = (lo + hi) >> 1; if (key[mid] < z) lo = mid + 1; else hi = mid; }
         zbin[c * (SZB + 1) + b] = base + (b == SZB ? nc : lo);
     }
@@ -100,9 +99,9 @@ __device__ __forceinline__ bool excludedPair(int ai, int aj, unsigned long long 
     return true;
 }
 
-// A warp a group: the runs of slots that can reach it, from every column in the half-plane of offsets (each pair of
-// columns once; a column with itself, the slots after the group's first and the +Lz image of the column's bottom),
-// packed end to end, a lane a slot; each j against the group's GS atoms, as groupForcesT.
+// One warp per group. For every column offset in a half-plane (so each column pair is visited once; within the
+// group's own column only later slots and the +Lz image), the runs of slots that can reach the group are packed end to
+// end, one slot per lane, and each j is evaluated against the group's GS atoms as in groupForcesT.
 template <bool ENERGY>
 __global__ void __launch_bounds__(128)
     columnPairs(int ncx, int ncy, int cap, int R, const int* colN, const int* zbin, const float4* spos,
@@ -140,14 +139,15 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
     for (int a = 0; a < GS; a++) fi[a][0] = fi[a][1] = fi[a][2] = 0.f;
     float e = 0.f;
-    // the group's atoms' index span: a j further than 64 from all of them is excluded from none (most of them)
+    // The group's atom-index span: a j more than 64 away from all of them cannot be excluded, which skips most checks.
     int amin = l < ni ? ia[wl][l] : 0x7fffffff, amax = l < ni ? ia[wl][l] : -0x7fffffff;
     for (int o = 16; o; o >>= 1) {
         amin = min(amin, __shfl_xor_sync(0xffffffffu, amin, o));
         amax = max(amax, __shfl_xor_sync(0xffffffffu, amax, o));
     }
     int qh = 0, qn = 0;
-    // the ring's j (slot | the 8 pairs it may make, in bits 24-31), 32 at a time, every lane busy
+    // Evaluate j's from the 64-entry ring, 32 at a time so every lane is busy. Each entry is a slot index, with bit 31
+    // set when it is in the group's own column.
     auto pairsFromRing = [&](int cnt) {
         if (l >= cnt) return;
         const int at = (qh + l) & 63, code = qs[wl][at], sl = code & 0x7fffffff; const bool self = code < 0;
@@ -155,7 +155,7 @@ __global__ void __launch_bounds__(128)
         const float2 lj = slj[sl];
         const int aj = slotAtom[sl];
         const unsigned long long mj = sexm[sl];
-        const bool exNear = aj >= amin - 64 && aj <= amax + 64;   // (else no exclusion with any of the group)
+        const bool exNear = aj >= amin - 64 && aj <= amax + 64;   // otherwise no exclusion with any group atom
         float gx = 0.f, gy = 0.f, gz = 0.f;
 #pragma unroll
         for (int a = 0; a < GS; a++) {
@@ -189,7 +189,7 @@ __global__ void __launch_bounds__(128)
         }
     };
     for (int o0 = 0; o0 < noff; o0 += 32) {
-        // a lane an offset: its column's runs (the unshifted one, and the z images below and above) and its xy image
+        // One lane per column offset: its runs (the unshifted one and the z images below and above) and its xy image shift.
         const int ci = o0 + l;
         int st[3] = {0, 0, 0}, nn[3] = {0, 0, 0}; float sx = 0.f, sy = 0.f;
         if (ci < noff) {
@@ -198,7 +198,7 @@ __global__ void __launch_bounds__(128)
                 const int X = cx + dx, Y = cy + dy;
                 const int qx = X < 0 ? X + ncx : (X >= ncx ? X - ncx : X),
                           qy = Y < 0 ? Y + ncy : (Y >= ncy ? Y - ncy : Y);
-                // the column's image near the group: (X - qx) is 0 or +-ncx
+                // The column's image nearest the group: (X - qx) is 0 or +-ncx.
                 sx = (X - qx) * wx; sy = (Y - qy) * wy;
                 const float ddx = fmaxf(0.f, fmaxf(X * wx - x1, x0 - (X + 1) * wx)),
                             ddy = fmaxf(0.f, fmaxf(Y * wy - y1, y0 - (Y + 1) * wy));
@@ -224,8 +224,8 @@ __global__ void __launch_bounds__(128)
 #pragma unroll
         for (int q = 0; q < 3; q++) { rS[wl][q][l] = st[q]; rN[wl][q][l] = nn[q]; }
         __syncwarp();
-        // the runs packed end to end, a lane a slot: each against the group's box; the ones that can reach it go to the
-        // ring with the pairs they may make (the exclusions; in the group's own column, only the later slots)
+        // The runs packed end to end, one slot per lane. Slots within the cutoff of the group's box (and, in the group's
+        // own column, only later slots) are pushed to the ring.
         for (int b0 = 0; b0 < all; b0 += 32) {
             const int it = b0 + l;
             bool keep = false; float4 pj = make_float4(0.f, 0.f, 0.f, 0.f); int sl = 0; bool self = false;

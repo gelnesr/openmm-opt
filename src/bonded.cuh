@@ -1,8 +1,7 @@
-// The bonded forces in OpenMM's forms: HarmonicBondForce E = k/2 (r - r0)^2, HarmonicAngleForce E = k/2 (theta -
-// theta0)^2, PeriodicTorsionForce E = k (1 + cos(n phi - phase)). A thread a term, system order, minimum image on every
-// vector, forces added atomically. Held to OpenMM's own bonded forces (omm-md --check).
+// Bonded forces in OpenMM's forms: HarmonicBondForce E = k/2 (r - r0)^2, HarmonicAngleForce E = k/2 (theta - theta0)^2,
+// PeriodicTorsionForce E = k (1 + cos(n phi - phase)). Every vector uses the minimum image.
 #pragma once
-#include "shortrange.cuh"   // PC (the box), wrap
+#include "shortrange.cuh"   // PC (the box), wrap3
 #include <functional>
 #include <vector>
 
@@ -14,7 +13,7 @@ struct TorsionTerm { int i, j, k, l, n; float phase, kk; };
 
 __device__ __forceinline__ float3 dvec(const float4* x, int a, int b) {     // x_a - x_b, minimum image
     float4 p = x[a], q = x[b];
-    // (a triclinic box's image: a term across its c face moves in x and y too)
+    // In a triclinic box, wrapping across the c face also shifts x and y.
     float dx = p.x - q.x, dy = p.y - q.y, dz = p.z - q.z; wrap3(dx, dy, dz);
     return make_float3(dx, dy, dz);
 }
@@ -35,7 +34,7 @@ __global__ void bondedForces(int nb, const BondTerm* bonds, int na, const AngleT
         BondTerm b = bonds[t];
         float3 d = dvec(x, b.i, b.j); float r = sqrtf(dot3(d, d)), dr = r - b.r0;
         if (ENERGY) e += 0.5f * b.k * dr * dr;
-        float s = r > 0.f ? -b.k * dr / r : 0.f;   // (two atoms on one point: no direction, no force - as OpenMM)
+        float s = r > 0.f ? -b.k * dr / r : 0.f;   // coincident atoms get no force, as in OpenMM
         addf(f, b.i, s * d.x, s * d.y, s * d.z); addf(f, b.j, -s * d.x, -s * d.y, -s * d.z);
     } else if (t < nb + na) {
         AngleTerm a = angles[t - nb];
@@ -55,8 +54,8 @@ __global__ void bondedForces(int nb, const BondTerm* bonds, int na, const AngleT
         addf(f, a.j, -fi.x - fk.x, -fi.y - fk.y, -fi.z - fk.z);
     } else if (t < nb + na + nt) {
         TorsionTerm q = tors[t - nb - na];
-        // GROMACS's form (do_dih_fup): r_ij = x_i - x_j, r_kj = x_k - x_j, r_kl = x_k - x_l, m = r_ij x r_kj, n = r_kj
-        // x r_kl
+        // GROMACS's form (do_dih_fup): r_ij = x_i - x_j, r_kj = x_k - x_j, r_kl = x_k - x_l, m = r_ij x r_kj,
+        // n = r_kj x r_kl.
         float3 rij = dvec(x, q.i, q.j), rkj = dvec(x, q.k, q.j), rkl = dvec(x, q.k, q.l);
         float3 m = cross3(rij, rkj), nn = cross3(rkj, rkl);
         float lkj2 = dot3(rkj, rkj), lkj = sqrtf(lkj2);
@@ -81,18 +80,15 @@ __global__ void bondedForces(int nb, const BondTerm* bonds, int na, const AngleT
     }
 }
 
-// The bonded terms and the exceptions without atomics, in two passes. termForces: a thread a term (bonds, then angles,
-// torsions, exceptions - contiguous ranges, so a warp rarely mixes kinds) writes the force on each of its atoms into a
-// slot of its own. sumSlots: a thread an atom adds its slots and stores the atom's force. (A thread a term adding into
-// its atoms was ~1.8M float atomics a step on ApoA1: bonded 57 us and exceptions 41. A thread an atom computing every
-// term it is in was 180 us on DHFR: a few protein atoms carry ~100 terms and their warps ran long after the rest.)
-// Exceptions here are the nonbonded force's: their own Coulomb and LJ at full range, minus the mesh's share qi qj
-// g(s)/r (PC holds the split).
+// Bonded terms and nonbonded exceptions in two passes, avoiding one atomic per term per atom. termForces: one thread
+// per term (bonds, then angles, torsions and exceptions in contiguous ranges, so a warp rarely mixes kinds) writes the
+// force on each of its atoms into a slot of its own. sumSlotsChunk then sums the slots per atom. Exceptions are the
+// nonbonded force's: their own Coulomb and LJ at full range, minus the mesh's share qi qj g(s)/r (PC holds the split).
 struct ExceptionTerm { int i, j; float qq, sig, eps; };
 struct TermBases { int nb, na, nt, nx; };   // counts of each kind
 
 constexpr int SCH = 256;
-// a warp's chunk of SCH slots from b0, summed into f (sumSlotsChunk's body; a slot's w: its atom, written with it)
+// Sum one warp's chunk of SCH slots starting at b0 into f (the body of sumSlotsChunk). A slot's w holds its atom index.
 __device__ __forceinline__ void sumChunk(int b0, int nslots, const float4* slot, float4* f) {
     const int l = threadIdx.x & 31;
     float4 g[SCH / 32]; int o[SCH / 32];
@@ -104,9 +100,8 @@ __device__ __forceinline__ void sumChunk(int b0, int nslots, const float4* slot,
 #pragma unroll
     for (int it = 0; it < SCH / 32; it++) {
         float x = g[it].x, y = g[it].y, z = g[it].z; const int ow = o[it];
-        // the run's first lane: an atom can come back after others within 32 slots (its slots of the next kind), and
-        // the scan must not add an earlier run of it across them (every lane: in the ballot's || lane 0 skipped it, and
-        // the warp waited for it)
+        // Find the first lane of this lane's run. An atom can reappear within 32 slots (its slots of the next kind), so
+        // the scan must not join two separate runs of the same atom. Every lane takes part in the shuffle and ballot.
         const int before = __shfl_up_sync(0xffffffffu, ow, 1);
         const unsigned heads = __ballot_sync(0xffffffffu, l == 0 || ow != before);
         const int start = 31 - __clz(heads & (0xffffffffu >> (31 - l)));
@@ -125,20 +120,14 @@ __device__ __forceinline__ void sumChunk(int b0, int nslots, const float4* slot,
     }
 }
 template <bool ENERGY>
-// tslot: each term's slots, one an atom of it (2 ints a bond, 3 an angle, 4 a torsion, 2 an exception, each kind after
-// the last) - numbered kind by kind and, within a kind, atom by atom: an atom's slots of a kind are contiguous, so the
-// sum streams them, and a kind's terms write its own stretch of the slots densely (numbered by term, the sum gathered
-// from all over memory: 76 us on ApoA1; numbered atom by atom across the kinds, each kind's terms wrote a strided part
-// of every atom's stretch: termForces 120 -> 107 us on Cellulose). A slot stays a float4: 12-byte slots, unaligned
-// stores, were 137-173 us.
+// tslot: each term's slot indices, one per atom (2 per bond, 3 per angle, 4 per torsion, 2 per exception, kinds in that
+// order). Slots are numbered kind by kind and, within a kind, atom by atom, so an atom's slots of one kind are
+// contiguous (the sum streams them) and each kind writes its own dense range. Slots are float4 for aligned stores.
 __global__ void termForces(TermBases T, const BondTerm* bonds, const AngleTerm* angles, const TorsionTerm* tors,
     const ExceptionTerm* exc, const int* tslot, const float4* x, float4* slot, double* energy, int* work = nullptr) {
-    // work: the grid is a few blocks an SM, each taking the next 256 terms from the counter until none are left -
-    // blocks that are all resident at once, so a kernel submitted after this one (the pair kernel) runs beside it and
-    // not behind (a step's kernels otherwise run one after another: a kernel's blocks are handed out after those of the
-    // one submitted before it). Cellulose 1221 -> 1205 us a step and STMV 2948 -> 2910 with a block an SM (two: 1209,
-    // four: 1227); DHFR and ApoA1, whose plain grids are a few blocks an SM, lose 0.5% to it and keep the plain grid.
-    // The sum fused in behind a count of blocks done, so that it too ran beside the pair kernel, gained nothing.
+    // work (optional): a persistent grid of resident blocks, each taking the next blockDim.x terms from this counter
+    // until none are left. Because all blocks are resident at once, a kernel launched after this one (the pair kernel)
+    // can run concurrently instead of waiting for this kernel's blocks to drain. Without it, one thread per term.
     float e = 0.f;
     __shared__ int nextBase;
     const int total = T.nb + T.na + T.nt + T.nx;
@@ -159,8 +148,8 @@ __global__ void termForces(TermBases T, const BondTerm* bonds, const AngleTerm* 
         BondTerm b = bonds[t];
         float3 d = dvec(x, b.i, b.j); float r = sqrtf(dot3(d, d)), dr = r - b.r0;
         if (ENERGY) e += 0.5f * b.k * dr * dr;
-        float s = r > 0.f ? -b.k * dr / r : 0.f;   // (two atoms on one point: no direction, no force - as OpenMM)
-        // (loaded before the stores: the compiler cannot tell the two arrays apart)
+        float s = r > 0.f ? -b.k * dr / r : 0.f;   // coincident atoms get no force, as in OpenMM
+        // Load the slot indices before the stores: the compiler cannot prove tslot and slot do not alias.
         const int o0 = tslot[2 * t], o1 = tslot[2 * t + 1];
         slot[o0] = make_float4(s * d.x, s * d.y, s * d.z, __int_as_float(b.i));
         slot[o1] = make_float4(-s * d.x, -s * d.y, -s * d.z, __int_as_float(b.j));
@@ -204,7 +193,7 @@ __global__ void termForces(TermBases T, const BondTerm* bonds, const AngleTerm* 
         float r2 = dot3(d, d), ir = rsqrtf(r2), ir2 = ir * ir;
         float qm = PC.k_coul * x[q.i].w * x[q.j].w, qe = PC.k_coul * q.qq;
         float fr = qe * ir * ir2, ee = qe * ir;
-        if (PC.pmeA > 0.f) {   // (OpenMM's PME: erf at any distance, as its exclusion term - erfSplit)
+        if (PC.pmeA > 0.f) {   // OpenMM's PME: subtract the erf part at any distance, as its exclusion term does
             float pgRc, dps; erfSplit<float>(PC.pmeA, PC.pmeG, r2, ir, pgRc, dps);
             ee -= qm * pgRc; fr += qm * dps;
         } else if (r2 < PC.rc2) {
@@ -227,26 +216,25 @@ __global__ void termForces(TermBases T, const BondTerm* bonds, const AngleTerm* 
         if ((threadIdx.x & 31) == 0) atomicAdd(energy, (double)e);
     }
 }
-// sumSlotsChunk: a warp a fixed chunk of SCH slots (whatever atoms they belong to), every load issued before the sums,
-// which are a segmented shuffle reduction keyed on each slot's atom; the last lane of each atom's run in a pass adds it
-// into f atomically (f zeroed beforehand) - an atomic triple a run, not a term. (A thread an atom walking its own slots
-// was 45 us on ApoA1; 32 atoms a warp left warps with protein atoms looping long after the rest: 42.)
+// sumSlotsChunk: one warp per fixed chunk of SCH slots, whatever atoms they belong to. All loads are issued first, then
+// a segmented shuffle reduction keyed on each slot's atom; the last lane of each atom's run adds the sum into f
+// atomically (f must be zeroed beforehand). Fixed chunks keep the load balanced even for atoms with many terms.
 __global__ void sumSlotsChunk(int nslots, const float4* slot, float4* f) {
     const int b0 = ((blockIdx.x * blockDim.x + threadIdx.x) >> 5) * SCH;
     if (b0 < nslots) sumChunk(b0, nslots, slot, f);
 }
 
-// OpenMM's CMAPTorsionForce: a term two torsions (atoms a[0..3], a[4..7]) and a map - the energy a bicubic patch in the
-// two angles, each in [0, 2 pi), its sixteen coefficients a grid cell (OpenMM's own: CMAPTorsionForceImpl's
-// calcMapDerivatives), as OpenMM's kernel evaluates it. A thread a term, forces added atomically (a term a residue:
-// few).
+// OpenMM's CMAPTorsionForce: each term has two torsions (atoms a[0..3] and a[4..7]) and a map. The energy is a bicubic
+// patch in the two angles, each in [0, 2 pi), with sixteen coefficients per grid cell (from OpenMM's
+// CMAPTorsionForceImpl::calcMapDerivatives), evaluated as OpenMM's kernel does. One thread per term with atomic adds,
+// since there are few terms.
 struct CmapTerm { int map; int a[8]; };
-struct CmapMap { int offset, size; };   // (offset: the map's first coefficient)
+struct CmapMap { int offset, size; };   // offset: index of the map's first coefficient
 __device__ __forceinline__ float cmapAngle(float3 v0, float3 v1, float3 v2, float3& cp0, float3& cp1) {
     cp0 = cross3(v0, v1); cp1 = cross3(v1, v2);
     const float n0 = dot3(cp0, cp0), n1 = dot3(cp1, cp1), cosang = dot3(cp0, cp1) * rsqrtf(n0 * n1);
     float ang;
-    if (cosang > 0.99f || cosang < -0.99f) {   // (near the singularity: by the cross product)
+    if (cosang > 0.99f || cosang < -0.99f) {   // near 0 or pi, use the cross product for accuracy
         const float3 cr = cross3(cp0, cp1);
         ang = asinf(fminf(1.f, sqrtf(dot3(cr, cr) / (n0 * n1))));
         if (cosang < 0) ang = 3.14159265358979f - ang;
@@ -288,7 +276,7 @@ __global__ void cmapForces(
     cmapApply(dEdB / delta, v0b, v1b, v2b, c0b, c1b, T.a + 4, f);
 }
 
-// OpenMM's RBTorsionForce: E = sum_n c_n cos^n(psi), psi the torsion less 180 degrees. A thread a term, atomics.
+// OpenMM's RBTorsionForce: E = sum_n c_n cos^n(psi), with psi = torsion - 180 degrees. One thread per term, atomic adds.
 struct RBTerm { int a[4]; float c[6]; };
 __global__ void rbForces(int nterms, const RBTerm* terms, const float4* x, float4* f) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x; if (t >= nterms) return;
@@ -302,8 +290,7 @@ __global__ void rbForces(int nterms, const RBTerm* terms, const float4* x, float
     cmapApply(-d * sp, v0, v1, v2, c0, c1, T.a, f);
 }
 
-// the bonded terms and the exceptions in two passes (termForces, then sumSlots): each term's per-atom forces in slots
-// of their own, numbered atom by atom, and every slot's atom
+// Device buffers for the two-pass bonded and exception forces (termForces, then sumSlotsChunk).
 struct TermSet {
     TermBases TB{}; int nTerms = 0, nSlots = 0;
     int* tl = nullptr; ExceptionTerm* x = nullptr; float4* slot = nullptr;
@@ -311,7 +298,7 @@ struct TermSet {
         const std::vector<TorsionTerm>& ht, const std::vector<ExceptionTerm>& hx) {
         TB = TermBases{(int)hb.size(), (int)ha.size(), (int)ht.size(), (int)hx.size()};
         nTerms = TB.nb + TB.na + TB.nt + TB.nx;
-        // slots numbered kind by kind, atom by atom within a kind (bonded.cuh)
+        // Number slots kind by kind, and atom by atom within a kind.
         std::vector<int> tslot; nSlots = 0;
         auto kind = [&](size_t count, int atoms, const std::function<int(size_t, int)>& atomOf) {
             std::vector<int> start(n + 1, 0);

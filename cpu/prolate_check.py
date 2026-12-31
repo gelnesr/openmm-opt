@@ -1,17 +1,16 @@
-"""The prolate split on OpenMM's CPU platform (cpu/OmmCpuProlate.cpp): its forces and energy against OpenMM's PME
-converged (tolerance 1e-6), its forces against its own energy's derivative, and its speed against OpenMM's PME.
+"""Check the prolate split on OpenMM's CPU platform (cpu/OmmCpuProlate.cpp): forces and energy against converged
+PME (tolerance 1e-6), forces against its own energy's derivative, and speed against OpenMM's PME.
 
   python -u cpu/prolate_check.py --lib=PATH/libOpenMMOptCPU.so [--systems=dhfr,dhfr-npt] [--threads=8] [--seconds=8]
          [--amber-suite=DIR] [--check-only] [--speed-only] [--no-stock]
 
-Run from the openmm-opt checkout (tests/systems.py: 0.9 nm cutoff, PME at 5e-4 - the split's default case - HBonds,
-hydrogen mass 1.5 amu; LangevinMiddleIntegrator 4 fs, 300 K).
+Run from the openmm-opt checkout. Systems come from tests/systems.py (0.9 nm cutoff, PME at 5e-4, HBonds, hydrogen
+mass 1.5 amu, LangevinMiddleIntegrator 4 fs, 300 K).
 
-Accuracy: after 500 steps, at the same positions - the split; OpenMM's CPU PME at the system's tolerance (5e-4); and
-OpenMM's CPU PME at 1e-6, the reference. The GPU engine's split measured 2.75e-4 force rel RMS on DHFR against it
-(plugin/OmmForce.cu); stock PME at 5e-4 sits near 3e-4. Consistency: along a path moving every atom 0.02 nm RMS in a
-random direction, the energy change against the integral of -F.dx (within 1e-4): the forces are the energy's gradient. Groups: the direct and
-reciprocal parts (setReciprocalSpaceForceGroup) add to the whole."""
+Accuracy: after 500 steps, the split and OpenMM's CPU PME at 5e-4 are compared with OpenMM's CPU PME at 1e-6 at the
+same positions. Consistency: along a path moving every atom 0.02 nm RMS in a random direction, the energy change must
+match the integral of -F.dx within 1e-4. Groups: the direct and reciprocal parts (setReciprocalSpaceForceGroup) must
+add up to the whole."""
 import argparse, ctypes, os, sys, time
 import numpy as np
 
@@ -77,7 +76,7 @@ for name in a.systems.split(','):
         lib.ommCpuProlateStats(prof, 1)
         f, e = fe(c)
         lib.ommCpuProlateStats(prof, 1)
-        taken = prof[9] > 0       # the split's kernel ran (it times each of its steps), or OpenMM's own did
+        taken = prof[9] > 0       # nonzero if the split's kernel ran rather than OpenMM's
         fd, ed = fe(c, {0}); fr_, er_ = fe(c, {1})
         sref, _, _ = build(name, 1e-6)
         r, ri = context(sref, P, B, False); fref, eref = fe(r); del r, ri
@@ -88,13 +87,13 @@ for name in a.systems.split(','):
               f'stock PME 5e-4: {rs:.2e}, {e5 - eref:+.2f}', flush=True)
         if taken:
             ok1 = ra < 4e-4 and abs(e - eref) < max(25.0, 3 * abs(e5 - eref))
-        else:   # a case the split leaves to OpenMM (a triclinic box, ...): then it must be OpenMM's PME, as stock
+        else:   # unsupported case (e.g. triclinic box): the result must match OpenMM's PME exactly
             ok1 = rel(f, f5) < 1e-5 and abs(e - e5) < 1e-5 * abs(e5)
             print(f'  not the split\'s case: OpenMM\'s own PME ran; against stock PME 5e-4: forces {rel(f, f5):.1e}, '
                   f'energy {e - e5:+.2e} kJ/mol', flush=True)
-        # the forces as the energy's gradient: the energy change along a path (every atom moved 0.02 nm RMS along a
-        # random direction, 40 intervals) against the integral of -F.dx (Simpson). A two-point finite difference can't
-        # tell: the CPU platform sums energy in float, and stock PME misses it by 1e-2 at any step size.
+        # Check that forces are the energy's gradient: compare the energy change along a path (every atom moved
+        # 0.02 nm RMS in a random direction, 40 intervals) with the Simpson integral of -F.dx. A two-point finite
+        # difference is too noisy because the CPU platform sums energy in float.
         x0 = np.asarray(P.value_in_unit(NM))
         rng = np.random.default_rng(1); d = rng.normal(size=x0.shape); d /= np.linalg.norm(d); D = 0.02 * np.sqrt(len(x0))
         def work(cc, n=40):

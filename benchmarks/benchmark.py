@@ -18,8 +18,8 @@ One arm per process (the plugin replaces OpenMM's kernels in the process that lo
   python -u benchmarks/benchmark.py --arm=stock|openmm-opt --system=dhfr|apoa1|jac|cellulose|stmv --ensemble=nvt|npt \\
       [--wait-tuned] [--amber-suite=DIR]
 
---wait-tuned (openmm-opt): step until its pair-list timing is done before timing, so the timed runs see the settings it
-chose. The README's numbers use it.
+--wait-tuned (openmm-opt): step until the pair-list timing is done, so the timed runs use the chosen settings. The
+README's numbers use it.
 
 The README's tables, every system both ways in one session:
   for s in dhfr jac apoa1 cellulose stmv; do for a in stock openmm-opt; do for e in nvt npt; do
@@ -61,7 +61,7 @@ if npt: s.addForce(mm.MonteCarloBarostat(1.0 * u.bar, T, 25))
 
 if a.arm == 'stock':
     try:
-        import openmm_opt; openmm_opt.set_drop_in(False)   # (installed: keep OpenMM's own kernels)
+        import openmm_opt; openmm_opt.set_drop_in(False)   # if installed, keep OpenMM's own kernels
     except ImportError: pass
     integ = mm.LangevinMiddleIntegrator(T, FRIC, DT)
     props['DeterministicForces'] = 'true'

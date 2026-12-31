@@ -1,42 +1,38 @@
-// Constraint components past a water or an X-H star, stepped whole: in one block (OmmBig) or across blocks (OmmGrid).
-// (part of OmmIntegrator.cuh, included there inside namespace OmmPlugin after its includes: not a standalone header)
+// Constraint components larger than a water or an X-H star, stepped whole: in one block (OmmBig) or across blocks
+// (OmmGrid). Part of OmmIntegrator.cuh, included inside namespace OmmPlugin; not a standalone header.
 
-// ---- constraint components past a water or an X-H star (AllBonds, HAngles): the whole step of such a component in one
-// block, every pass of its constraints inside the kernel behind a barrier and repeated until the worst constraint is
-// within the tolerance: no host in the loop (OpenMM's CCMA reads its convergence back each iteration: its solver was
-// most of an AllBonds step, DHFR 372 ns/day over omm's force). The scheme is the unit kernel's (ommIntegrate): the
-// kick, the velocities' constraints, half a drift, the thermostat, half a drift, the positions' constraints, the
-// velocities corrected by what the constraints moved. A pass is CCMA's (Eastman & Pande 2010): the constraints'
-// residuals r, the solution K r - K the host's inverse of the coupling matrix S B M^-1 B^T S at the reference angles,
-// its small elements dropped - and each atom moved by its constraints' solutions along their directions B (the
-// positions' at the step's start). The positions' first pass is LINCS's projection, the later ones its correction for
-// the rotation. A block is one SM, and an SM reads about a cache line of device memory a cycle - a load whose 32 lanes
-// are 32 lines is 32 cycles. So (every vector in device memory, a record a constraint: 115,000 lines a pass, 1.1 ms a
-// step on DHFR)
-// - what a pass gathers - the atoms' corrections, the residuals, the constraints' corrections - is in the block's
-//   shared memory, in float (corrections of 1e-3 nm to 1e-10: the positions and velocities they are added to stay
-//   double);
-// - what a pass reads of a constraint or an atom is an array a field, a warp's lanes side by side in it (thread t
-//   has the constraints t, t + 1024, ...: 32 consecutive ones a warp);
-// - K a warp's 32 rows at a time, element q of the 32 side by side (a line: the constraint's place and the value in 16
-//   bits each), the rows padded to the longest of the 32 (the host numbers a component's constraints by their rows'
-//   lengths: little padding) and to a multiple of 4, the 4 loaded together; an atom's constraints the same way (the
-//   atoms numbered by how many they have, in the shared arrays - in the device's, they keep the system's order, as the
-//   context's arrays have them: perm between the two);
-// - where the constraints need their atoms' positions or velocities in double (the directions, the velocities along
-//   them, the differences after the drift), the atoms put them in the shared memory first, over the three arrays.
+// ---- Components larger than a water or an X-H star (AllBonds, HAngles): the whole step of one component runs in one
+// block. Each constraint pass is separated by a barrier and repeated until the worst constraint is within tolerance,
+// with no host round trip (OpenMM's CCMA reads its convergence back every iteration). The scheme matches the unit
+// kernel (ommIntegrate): kick, velocity constraints, half drift, thermostat, half drift, position constraints, then
+// velocities corrected by what the constraints moved.
+// A pass is CCMA's (Eastman & Pande 2010): from the residuals r, the solution K r, where K is the host-computed inverse
+// of the coupling matrix S B M^-1 B^T S at the reference angles with small elements dropped; each atom then moves by
+// its constraints' solutions along their directions B (taken from the positions at the step's start). The first
+// position pass is the LINCS projection, later ones its rotation correction.
+// A block is one SM, which reads about one cache line of device memory per cycle, so the layout keeps loads coalesced:
+// - What a pass gathers (atom corrections, residuals, constraint corrections) lives in shared memory in float. The
+//   corrections are 1e-3 to 1e-10 nm, while the positions and velocities they are added to stay double.
+// - Per-constraint and per-atom data are structure-of-arrays, one array per field, with a warp's lanes adjacent
+//   (thread t handles constraints t, t + 1024, ...; 32 consecutive ones per warp).
+// - K is stored 32 rows at a time with element q of the 32 rows adjacent (each entry packs the column and a 16-bit
+//   value), rows padded to the longest of the 32 and to a multiple of 4 so 4 entries load together. The host orders
+//   constraints by row length to keep padding small. Atom-constraint lists use the same layout, with atoms ordered by
+//   constraint count in the shared arrays; device arrays keep the system's order, and perm maps between the two.
+// - Where constraints need their atoms' positions or velocities in double (directions, velocities along them,
+//   differences after the drift), the atoms first write them into shared memory, overlaying the three float arrays.
 struct OmmBig {
     int ncomp, maxA, maxC; float kScale;
     const int *aOff, *cOff /* a component's first atom and constraint (multiples of 32), */, *aCnt,
         *cCnt /* and their numbers */, *atom, *aiOff,
         *aiDeg /* a group of 32 atoms (shared order): its constraints' start, their number */,
         *aInc /* constraint << 1 | end */, *kOff, *kLen /* a group of 32 constraints */;
-    const unsigned *kE;   // place | value << 16 (in kScale)
+    const unsigned *kE;   // column | value << 16 (value in units of kScale)
     const unsigned short *cA, *cB, *perm; const float *cS, *cInvD, *aWf /* shared order */; const double *cD, *aW;
-    // the step's, a constraint: its direction (3 arrays), its last pass's solution, B.(v_a - v_b) before the
-    // corrections, x_a - x_b before them (3 arrays)
+    // Per-constraint step state: direction (3 arrays), last pass's solution, B.(v_a - v_b) before the corrections,
+    // and x_a - x_b before them (3 arrays).
     float *cBv, *cPrev; double *cRV, *cDU;
-    size_t NC; double *X, *V;   // 3 an atom
+    size_t NC; double *X, *V;   // 3 per atom
     int* flag; int maxIt; float tol;
 };
 constexpr int OMM_BIGT = 1024;
@@ -45,13 +41,13 @@ __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* inte
     double4* velm, const long long* force, int padded, const unsigned long long* stepPtr, int stepOffset, double4* mom,
     const long long* ctxStep, int cmFreq, double4* bins, int phase = 0, const double* scalePtr = nullptr,
     double* keBins = nullptr, omm::StepArgs A = omm::StepArgs{}) {
-    // (A.x: omm-md's loop's arrays, not OpenMM's - ommNatOut)
-    // (phase: ommIntegrate's - 0 the whole Langevin step; Nose-Hoover's 1, to the velocities' constraints, their
-    // kinetic energy into keBins for the chain, and 2, the rest from those velocities (kept in V, the positions in X,
-    // the directions in cBv) scaled by *scalePtr)
+    // A.x set: read and write the native loop's arrays instead of OpenMM's (ommNatOut).
+    // phase, as in ommIntegrate: 0 is the whole Langevin step. Nose-Hoover uses 1 (up to the velocity constraints, with
+    // their kinetic energy into keBins for the chain) and 2 (the rest, from those velocities scaled by *scalePtr; V, X
+    // and the directions in cBv carry over between the two).
     extern __shared__ double shd[];
     __shared__ float shm[OMM_BIGT / 32];
-    // an atom's correction (3), a constraint's residual, a constraint's correction S sol B (3; one more, zero)
+    // atom corrections (3 each), constraint residuals, constraint corrections S sol B (3 each, plus one zero entry)
     float *u = (float*)shd, *r = u + 3 * G.maxA, *f = r + G.maxC;
     const int m = blockIdx.x, t = threadIdx.x, lane = t & 31, a0 = G.aOff[m], na = G.aCnt[m], c0 = G.cOff[m],
               nc = G.cCnt[m];
@@ -90,7 +86,7 @@ __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* inte
     const double scale = 1.0 / 4294967296.0, hdt = 0.5 * omm::IC.dt;
     if (A.x) vcm = make_double3(A.Pprev[0] * A.invM, A.Pprev[1] * A.invM, A.Pprev[2] * A.invM);
     if (phase != 2) {
-    // the atoms in: positions, the kick
+    // load the atoms' positions and apply the kick
     for (int i = t; i < na; i += OMM_BIGT) {
         const int at = G.atom[a0 + i], li = perm[i]; const double w = W[i]; double x, y, z, vx, vy, vz;
         if (A.x) {
@@ -133,13 +129,13 @@ __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* inte
         shd[3 * li] = x; shd[3 * li + 1] = y; shd[3 * li + 2] = z;
     }
     __syncthreads();
-    // the constraints' directions, from the positions as they are (constrained)
+    // constraint directions from the current (constrained) positions
     for (int c = t; c < nc; c += OMM_BIGT) {
         const int a = cA[c], b = cB[c];
         const double dx = shd[3 * a] - shd[3 * b], dy = shd[3 * a + 1] - shd[3 * b + 1],
                      dz = shd[3 * a + 2] - shd[3 * b + 2], ir = rsqrt(dx * dx + dy * dy + dz * dz);
         bx[c] = (float)(dx * ir); by[c] = (float)(dy * ir); bz[c] = (float)(dz * ir);
-        dux[c] = dx * ir; duy[c] = dy * ir; duz[c] = dz * ir;   // (in double until the velocities along them are taken)
+        dux[c] = dx * ir; duy[c] = dy * ir; duz[c] = dz * ir;   // kept in double until the velocities along them are taken
     }
     __syncthreads();
     for (int i = t; i < na; i += OMM_BIGT) {
@@ -157,10 +153,9 @@ __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* inte
     __syncthreads();
     zero();
     }
-    // the residuals r in: each constraint's correction S (K r) B, then each atom moved by its constraints'. After a
-    // solve's first pass, a little of the pass before is added (a second-order iteration: for K M within 0.22 of the
-    // identity, as the later passes' factor says it is, 0.012 - measured: 0.012 a third of a pass less for the
-    // velocities and a sixth for the positions, 0.02 and 0.03 no better than none, a longer or shorter step worse)
+    // One pass: from the residuals r, each constraint's correction S (K r) B, then each atom moved by its constraints'
+    // corrections. After a solve's first pass, 0.012 of the previous pass's solution is added (a second-order
+    // iteration, tuned for K M within about 0.22 of the identity).
     auto pass = [&](bool first) {
         for (int c = t; c < nc; c += OMM_BIGT) {
             const int g = (c0 + c) >> 5, len = G.kLen[g]; const unsigned* E = G.kE + (size_t)G.kOff[g] + lane;
@@ -188,12 +183,12 @@ __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* inte
         }
         __syncthreads();
     };
-    // A tolerance under 1e-6: once the worst constraint is within 1e-5, the corrections so far are added to the double
-    // they correct and start again from zero - a float correction's own rounding (6e-8 of it) was where a tolerance
-    // of 1e-8 stopped converging
+    // For a tolerance under 1e-6, once the worst constraint is within 1e-5 the corrections so far are folded into the
+    // double values and restart from zero, because a float correction's own rounding (about 6e-8 relative) would stop
+    // convergence at tighter tolerances.
     const bool tight = G.tol < 1e-6f; bool failed = false, rebased = false;
     if (phase != 2) {
-    // the velocities' constraints: B . (v_a - v_b) = 0, to the tolerance as a length over a step
+    // velocity constraints B . (v_a - v_b) = 0, to the tolerance as a length over one step
     for (int it = 0;; it++) {
         float worst = 0;
         for (int c = t; c < nc; c += OMM_BIGT) {
@@ -233,7 +228,7 @@ __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* inte
         pass(it == 0);
     }
     rebased = false;
-    // the velocities corrected; half a drift, the thermostat, half a drift
+    // apply the velocity corrections; then half drift, thermostat, half drift
     for (int i = t; i < na; i += OMM_BIGT) {
         const int li = perm[i];
         V[3 * i] += u[3 * li];
@@ -242,7 +237,7 @@ __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* inte
     }
     __syncthreads();
     }
-    // (Nose-Hoover: the constrained velocities' kinetic energy to the chain; the rest of the step is phase 2's)
+    // Nose-Hoover: send the constrained velocities' kinetic energy to the chain; phase 2 does the rest of the step.
     if (phase == 1) {
         double e = 0;
         for (int i = t; i < na; i += OMM_BIGT) {
@@ -279,7 +274,7 @@ __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* inte
     }
     __syncthreads();
     zero();
-    // the positions' constraints
+    // position constraints
     for (int it = 0;; it++) {
         float worst = 0;
         for (int c = t; c < nc; c += OMM_BIGT) {
@@ -297,7 +292,7 @@ __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* inte
         worst = blockMax(worst);
         if (worst < G.tol) break;
         if (it == G.maxIt) { failed = true; break; }
-        if (tight && !rebased && worst < 1e-5f) {   // (and the velocities take what the constraints moved so far)
+        if (tight && !rebased && worst < 1e-5f) {   // the velocities also take what the constraints moved so far
             rebased = true;
             for (int i = t; i < na; i += OMM_BIGT) { const int li = perm[i];
 #pragma unroll
@@ -326,7 +321,7 @@ __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* inte
         pass(it == 0);
     }
     if (failed && t == 0) *G.flag = 1;
-    // out: the velocities corrected by what the constraints moved, the positions, the momentum for the next removal
+    // write out positions, velocities corrected by what the constraints moved, and momentum for the next removal
     double4 pm = make_double4(0, 0, 0, 0); float drift = 0.f;
     for (int i = t; i < na; i += OMM_BIGT) {
         const int at = G.atom[a0 + i], li = perm[i]; const double w = W[i];
@@ -373,21 +368,21 @@ __global__ void __launch_bounds__(OMM_BIGT) ommBigStep(OmmBig G, const int* inte
         }
     }
 }
-// ---- the same step for a component too large for a block's shared memory (a chain past ~370 residues under
-// AllBonds), or asked for: each loop of the block kernel a kernel of its own over every SM, a kernel's end the barrier.
-// The vectors are in device memory - gathers spread over a hundred SMs, not one - and kept a constraint, not an atom:
-// its multiplier lam (the passes' solutions summed) and F = S lam B, an atom's correction w sum(+-F) gathered where it
-// is wanted (in double: no float correction to fold back for a tight tolerance). A graph has no branch, so a solve is
-// P residual-and-pass pairs, each kernel returning at once when the solve is done (done: set by the pass kernel that
-// finds the worst residual within the tolerance; a kernel that only returns is 1.3 us - with 24 pairs a solve they were
-// 110 us a step, more than the passes), then ommGridTail for a solve that needs more. P is what the solves need: one
-// more than a typical step's, raised when the tail runs in more than a step in ten (execute).
+// ---- The same step for a component too large for a block's shared memory (e.g. a chain past ~370 residues under
+// AllBonds), or when requested: each loop of the block kernel becomes its own kernel over every SM, with the kernel
+// boundary as the barrier. The vectors live in device memory, so gathers spread across all SMs. State is kept per
+// constraint rather than per atom: the multiplier lam (the passes' solutions summed) and F = S lam B; an atom's
+// correction w sum(+-F) is gathered where needed, in double, so there is no float correction to fold back.
+// A graph cannot branch, so a solve is P residual-and-pass kernel pairs, each returning at once once the solve is done
+// (done is set by the pass kernel that finds the worst residual within tolerance), followed by ommGridTail for a solve
+// that needs more. P is one more than a typical step needs and is raised when the tail runs on more than one step in
+// ten (see execute).
 struct OmmGrid {
     int NA, NC, D, P[2] /* a solve's residual-and-pass pairs in a graph (the velocities', the positions') */; float tol;
     const int *atom, *aInc /* [q * NA + atom]: constraint << 1 | end, -1 past its last */, *cA, *cB, *nbOff, *nbLen,
         *nbJ /* a group of 32 constraints: the constraints at its two atoms */, *kOff, *kLen, *kJ;
     const float *nbC /* +-w: x_a - x_b's correction is sum nbC F[nbJ] */, *kV, *cS, *cInvD; const double *cD, *aW;
-    double *X, *V /* 3 an atom */, *B /* 3 arrays */, *rv, *du /* 3 arrays */, *lam, *F /* 3 a constraint */;
+    double *X, *V /* 3 per atom */, *B /* 3 arrays */, *rv, *du /* 3 arrays */, *lam, *F /* 3 per constraint */;
     float *r, *prev;
     int *worst /* [phase][pass]: the worst residual's bits */, *done /* [phase] */,
         *tail /* [phase]: the solves that ran past their pairs */, *flag;
@@ -411,7 +406,7 @@ __global__ void ommGridIn(OmmGrid G, const int* internal, const P* posq, const f
     const long long* force, int padded, const double4* mom, const long long* ctxStep, int stepOffset, int cmFreq,
     omm::StepArgs A = omm::StepArgs{}) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= G.NA) return;
-    if (A.x) {   // (omm-md's loop's arrays)
+    if (A.x) {   // the native loop's arrays
         const int at = G.atom[i];
         const double w = G.aW[i];
         const double3 xx = A.x[at], vv = A.v[at];
@@ -469,7 +464,7 @@ __global__ void ommGridIn(OmmGrid G, const int* internal, const P* posq, const f
     }
     G.X[3 * i] = x; G.X[3 * i + 1] = y; G.X[3 * i + 2] = z; G.V[3 * i] = vx; G.V[3 * i + 1] = vy; G.V[3 * i + 2] = vz;
 }
-// phase 0: the directions and the velocities along them; 1: x_a - x_b after the drift. Both: the multipliers from zero
+// Phase 0: directions and velocities along them; phase 1: x_a - x_b after the drift. Both reset the multipliers.
 __global__ void ommGridStart(OmmGrid G, int phase) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c < OMM_GRIDW) G.worst[phase * OMM_GRIDW + c] = 0;
@@ -486,10 +481,10 @@ __global__ void ommGridStart(OmmGrid G, int phase) {
     } else { G.du[c] = dx; G.du[N + c] = dy; G.du[2 * N + c] = dz; }
     G.lam[c] = 0; G.F[3 * c] = G.F[3 * c + 1] = G.F[3 * c + 2] = 0;
 }
-// the constraint's residual into r; its size against the tolerance
+// Writes the constraint's residual into r and returns its size relative to the tolerance.
 __device__ __forceinline__ float ommGridResOf(const OmmGrid& G, int phase, int pass, int c) {
     const int g = c >> 5, len = G.nbLen[g]; const size_t o = (size_t)G.nbOff[g] + (c & 31), N = G.NC;
-    double ux = 0, uy = 0, uz = 0;   // what the constraints so far moved x_a - x_b (v_a - v_b) by
+    double ux = 0, uy = 0, uz = 0;   // how far the constraints so far moved x_a - x_b (or v_a - v_b)
     for (int q = 0; q < len; q++) {
         const int j = G.nbJ[o + (size_t)q * 32];
         const double cf = G.nbC[o + (size_t)q * 32];
@@ -509,7 +504,7 @@ __device__ __forceinline__ float ommGridResOf(const OmmGrid& G, int phase, int p
     G.r[c] = (float)(S * (d - (p2 > 0 ? sqrt(p2) : 0.0)));
     return (float)fabs(sqrt(l2) - d) * G.cInvD[c];
 }
-// the constraint's solution K r, into its multiplier and F
+// Adds the constraint's solution K r to its multiplier and updates F.
 __device__ __forceinline__ void ommGridPassOf(const OmmGrid& G, int pass, int c) {
     const int g = c >> 5, len = G.kLen[g]; const size_t o = (size_t)G.kOff[g] + (c & 31), N = G.NC;
     float sol = 0;
@@ -520,7 +515,7 @@ __device__ __forceinline__ void ommGridPassOf(const OmmGrid& G, int pass, int c)
 #pragma unroll
         for (int k = 0; k < 4; k++) sol += v[k] * G.r[j[k]];
     }
-    if (pass) sol += 0.012f * G.prev[c];   // (the second-order pass: ommBigStep's)
+    if (pass) sol += 0.012f * G.prev[c];   // second-order term, as in ommBigStep
     G.prev[c] = sol;
     const double lam = G.lam[c] + sol, sl = G.cS[c] * lam; G.lam[c] = lam;
     G.F[3 * c] = sl * G.B[c]; G.F[3 * c + 1] = sl * G.B[N + c]; G.F[3 * c + 2] = sl * G.B[2 * N + c];
@@ -537,8 +532,8 @@ __global__ void ommGridPass(OmmGrid G, int phase, int pass) {
     if (__int_as_float(G.worst[phase * OMM_GRIDW + pass]) < G.tol) { if (c == 0) G.done[phase] = 1; return; }
     if (c < G.NC) ommGridPassOf(G, pass, c);
 }
-// after a solve's P pairs: done, or (a harder step than the pairs were captured for) the rest of the solve in this one
-// block, pass after pass behind barriers - an SM's worth of gathers a pass, but no pass count a step can run out of
+// Runs after a solve's P pairs. If the step needs more passes than were captured, the rest of the solve runs in this
+// one block with barriers between passes: slower per pass, but with no fixed pass count to run out of.
 __global__ void __launch_bounds__(1024) ommGridTail(OmmGrid G, int phase) {
     __shared__ float shm[32];
     const int t = threadIdx.x, P = G.P[phase];
@@ -557,7 +552,8 @@ __global__ void __launch_bounds__(1024) ommGridTail(OmmGrid G, int phase) {
         if (pass == P + 60) { if (t == 0) *G.flag = 1; break; }
     }
 }
-// Nose-Hoover: the velocities' constraints into V, their kinetic energy to the chain (ommGridMid then takes V as it is)
+// Nose-Hoover: applies the velocity constraints to V and sends the kinetic energy to the chain; ommGridMid then uses V
+// as is.
 __global__ void ommGridKE(OmmGrid G, double* keBins) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x; double e = 0;
     if (i < G.NA) {
@@ -573,7 +569,7 @@ __global__ void ommGridMid(OmmGrid G, const unsigned long long* stepPtr, int ste
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= G.NA) return;
     const unsigned long long st = *stepPtr + stepOffset + 1; const double hdt = 0.5 * omm::IC.dt, w = G.aW[i];
-    const double3 u = scalePtr ? make_double3(0, 0, 0) : ommGridU(G, i);   // (Nose-Hoover: ommGridKE added it)
+    const double3 u = scalePtr ? make_double3(0, 0, 0) : ommGridU(G, i);   // under Nose-Hoover, ommGridKE already added it
     const double oa = scalePtr ? *scalePtr : omm::IC.a, ob2 = scalePtr ? 0.0 : omm::IC.kT * (1 - omm::IC.a * omm::IC.a);
     double x = G.X[3 * i], y = G.X[3 * i + 1], z = G.X[3 * i + 2], vx = G.V[3 * i] + u.x, vy = G.V[3 * i + 1] + u.y,
            vz = G.V[3 * i + 2] + u.z;
@@ -635,7 +631,7 @@ __global__ void ommGridOut(OmmGrid G, const int* internal, P* posq, float4* corr
         }
     }
 }
-// the kinetic energy from the half-step velocities (as OpenMM reports its LangevinMiddleIntegrator's)
+// Kinetic energy from the half-step velocities, as OpenMM reports it for LangevinMiddleIntegrator.
 __global__ void ommKinetic(int n, const double4* velm, double* ke) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
     double e = 0;

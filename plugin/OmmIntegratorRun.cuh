@@ -1,8 +1,8 @@
-// IntegrateOmmLangevinMiddleKernel's setup and stepping: initialize, oneStep, execute and the graphs, kineticEnergy.
-// (part of OmmIntegrator.cuh, included there inside namespace OmmPlugin after its includes: not a standalone header)
+// IntegrateOmmLangevinMiddleKernel: initialize, oneStep, execute (with CUDA graphs) and kineticEnergy.
+// Part of OmmIntegrator.cuh, included inside namespace OmmPlugin; not a standalone header.
 
 void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const OmmLangevinMiddleIntegrator& integ) {
-    // (an integrator's kernel initialises the context's arrays: OpenMM's own do)
+    // The integrator kernel initialises the context's arrays, as OpenMM's own integrator kernels do.
     cu.getPlatformData().initializeContexts(system);
     ContextSelector selector(cu);
     if (cu.getUseDoublePrecision() == false && cu.getUseMixedPrecision() == false)
@@ -14,18 +14,18 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
     if (K < 1) throw OpenMMException("openmm-opt: graphSteps must be at least 1");
     std::vector<double> mass(n), wv(n);
     for (int i = 0; i < n; i++) { mass[i] = system.getParticleMass(i); wv[i] = mass[i] == 0 ? 0 : 1 / mass[i]; }
-    // constraint clusters (connected components of the constraint graph): waters (SETTLE) and stars (SHAKE), as
-    // omm-md's
+    // Constraint clusters are the connected components of the constraint graph: waters (SETTLE) and X-H stars (SHAKE).
     std::vector<int> parent(n); for (int i = 0; i < n; i++) parent[i] = i;
     std::function<int(int)> root = [&](int a) { while (parent[a] != a) a = parent[a] = parent[parent[a]]; return a; };
     std::vector<int> ci, cj; std::vector<double> cd;
     for (int k = 0; k < system.getNumConstraints(); k++) {
         int p, q; double d; system.getConstraintParameters(k, p, q, d);
-        if (mass[p] == 0 && mass[q] == 0) continue;   // (two fixed atoms: left out, as OpenMM leaves it)
+        if (mass[p] == 0 && mass[q] == 0) continue;   // two fixed atoms: skipped, as in OpenMM
         ci.push_back(p); cj.push_back(q); cd.push_back(d); parent[root(p)] = root(q);
     }
     const int nc = ci.size();
-    // a component that is not a water or a star (AllBonds' chains, HAngles' triangles) is a 'big' one: ommBigStep's
+    // A component that is neither a water nor a star (AllBonds chains, HAngles triangles) is 'big': it is solved by
+    // ommBigStep or the ommGrid* kernels.
     std::vector<char> bigRoot(n, 0);
     { std::vector<int> cna(n, 0), cnc(n, 0), deg(n, 0), maxDeg(n, 0);
       for (int k = 0; k < nc; k++) { deg[ci[k]]++; deg[cj[k]]++; cnc[root(ci[k])]++; }
@@ -43,7 +43,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
       for (int r = 0; r < n; r++) {
           if (!cnc[r]) continue;
           bool ok = cna[r] <= 4 && cnc[r] <= 3 && cnc[r] == cna[r] - 1 && maxDeg[r] == cnc[r];   // a star
-          if (cna[r] == 3 && cnc[r] == 3) {   // a water: an oxygen and two hydrogens of one mass, two equal O-H lengths
+          if (cna[r] == 3 && cnc[r] == 3) {   // a water: an oxygen, two equal-mass hydrogens, two equal O-H lengths
               int o = -1, h[2], nh2 = 0; std::vector<int> at;
               for (int k : consOf[r])
                   for (int a : {ci[k], cj[k]})
@@ -120,13 +120,11 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
         C = S;
     }
     std::vector<char> inCl(n, 0); for (auto& C : hc) for (int a = 0; a < C.na; a++) inCl[C.atom[a]] = 1;
-    // the big components' arrays
+    // Arrays for the big components.
     { std::vector<int> compOf(n, -1), order; int ncomp = 0;
-      // the components that are a block each first (ommBigStep: those that fit one's shared memory, or all by
-      // constraint_kernel='block'), then the others (ommGrid*). A block where it fits: many components are many blocks
-      // side by side, each done when it is done (Cellulose's 108 chains: 123 ns/day in blocks, 86 on the grid, where
-      // every component takes the passes the worst needs); one component is about the same either way (DHFR: the grid
-      // 2-10% ahead in most settings, 4% behind at 4 fs)
+      // Components solved one block each by ommBigStep come first (those that fit one block's shared memory, or all
+      // with constraint_kernel='block'), then the rest for the ommGrid* kernels. Blocks let each component finish
+      // independently, whereas the grid runs every component for as many passes as the worst one needs.
       int nb = 0;
       {
           std::vector<int> cntA(n, 0), cntC(n, 0);
@@ -197,19 +195,17 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
               }
           }
           acStart.push_back(acIdx.size());
-          // (the rest at the first step: K takes the structure's angles where they are not the force field's)
+          // The rest is built at the first step, because K uses the structure's angles where they differ from the force
+          // field's.
           const System* sysp = &system; const double tolC = integ.getConstraintTolerance();
           bigBuild = [=](const std::vector<Vec3>& pos) mutable {
           const size_t NA = atom.size(), NC = ca.size();
-          // K: the inverse of the coupling matrix at the reference angles - where two constraints share an atom, the
-          // angle a third constraint between their other atoms fixes, else the HarmonicAngleForce term's (OpenMM's CCMA
-          // makes those choices) - unless the structure's own angle, at the first step, is more than 0.12 in its cosine
-          // from that, and then the structure's: a ring's angles are not its force field's equilibrium ones (a
-          // histidine's five: 120 degrees each by the force field, 105-110 in the ring), and with those K was wrong
-          // exactly there - the rings' constraints were the last to converge, 0.37 a pass where the rest were 0.2
-          // (DHFR: 4.5 position passes a step to 3, 5.2 velocity passes to 4.5). Under 0.12 the difference is the
-          // structure's thermal motion, and the force field's angle is the better mean (every angle from the structure:
-          // HAngles 10 velocity passes for 6). M_cj = delta + w_shared S_c S_j cos(angle).
+          // K is the inverse of the coupling matrix M_cj = delta + w_shared S_c S_j cos(angle). For two constraints
+          // sharing an atom, the angle is fixed by a third constraint between their other atoms if there is one, else
+          // taken from the HarmonicAngleForce term (the same choices as OpenMM's CCMA). If the structure's angle at the
+          // first step differs from that by more than 0.12 in cosine, the structure's angle is used instead: ring angles
+          // are not the force field's equilibrium ones, and a wrong K there slows convergence. Smaller differences are
+          // thermal motion, for which the force field's angle is the better mean.
           std::map<std::pair<int, int>, double> consLen; std::map<std::tuple<int, int, int>, double> angle0;
           for (int k = 0; k < nc; k++) consLen[{std::min(ci[k], cj[k]), std::max(ci[k], cj[k])}] = cd[k];
           for (int f = 0; f < sysp->getNumForces(); f++)
@@ -241,7 +237,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
                           known = true;
                       }
                   }
-                  { double v1[3], v2[3], n1 = 0, n2 = 0, dt = 0;   // (the angle as the structure has it)
+                  { double v1[3], v2[3], n1 = 0, n2 = 0, dt = 0;   // the structure's own angle
                       for (int k = 0; k < 3; k++) {
                           v1[k] = pos[a1][k] - pos[as][k];
                           v2[k] = pos[a2][k] - pos[as][k];
@@ -253,12 +249,12 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
                     if (std::isfinite(sc) && (!known || std::fabs(sc - cs) > 0.12)) { cs = sc; known = true; } }
                   if (known) M[c].push_back({j - cbase, wv[as] * S[g] * S[j] * cs});
               }
-              // reverse Cuthill-McKee, a banded Cholesky factor, a column of the inverse a constraint
+              // Reverse Cuthill-McKee ordering, a banded Cholesky factor, then one column of the inverse per constraint.
               std::vector<int> perm, pos(N, -1); perm.reserve(N);
               { std::vector<char> seen(N, 0);
                 for (int s0 = 0; s0 < N; s0++) { if (seen[s0]) continue;
                     int start = s0;
-                    for (int pass = 0; pass < 2; pass++) {   // a far node of the start's: a narrower band
+                    for (int pass = 0; pass < 2; pass++) {   // start from a far node, which gives a narrower band
                         std::vector<int> q{start}; std::vector<char> v2(N, 0); v2[start] = 1;
                         for (size_t h = 0; h < q.size(); h++)
                             for (auto& e : M[q[h]])
@@ -328,9 +324,9 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
               });
               for (auto& t : th) t.join();
           }
-          // the kernel's arrays. A component's atoms and constraints start at a multiple of 32 (a warp's 32 are a group
-          // of K's layout, and of the atoms' constraints'); the constraints are numbered by their rows' lengths, the
-          // atoms (in the shared arrays) by their constraints' number, the longest first
+          // Kernel arrays. Each component's atoms and constraints start at a multiple of 32, since a warp handles one
+          // group of 32 in K's layout and in the atom-constraint lists. Constraints are ordered by K row length and atoms
+          // (in the shared arrays) by number of constraints, longest first.
           int maxA = 0, maxC = 0; std::vector<int> cOffP(1, 0), aOffP(1, 0), aCnt, cCnt;
           for (int m = 0; m < nb; m++) {
               const int A = aOff[m + 1] - aOff[m], C = cOff[m + 1] - cOff[m];
@@ -341,8 +337,8 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
               aOffP.push_back(aOffP.back() + A); cOffP.push_back(cOffP.back() + C);
               if (m + 1 < nb) { aOffP.back() = (aOffP.back() + 31) & ~31; cOffP.back() = (cOffP.back() + 31) & ~31; }
           }
-          // (shared: the atoms' corrections, the residuals, the constraints' corrections - and under them, the atoms'
-          // positions in double)
+          // Shared memory: atom corrections, residuals and constraint corrections, overlaid by the atoms' positions in
+          // double.
           bigShared = std::max((3 * (size_t)maxA + 4 * (size_t)maxC + 3) * 4, 24 * (size_t)maxA);
           bigShared = (bigShared + 7) & ~(size_t)7;
           const size_t NAP = aOffP.back(), NCP = cOffP.back(), NGA = (NAP + 31) / 32, NGC = (NCP + 31) / 32;
@@ -358,7 +354,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
               std::vector<int> ord(N), aord(A), aNew(A);
               for (int c = 0; c < N; c++) ord[c] = cb0 + c;
               std::stable_sort(ord.begin(), ord.end(), [&](int x, int y) { return Kof[x].size() > Kof[y].size(); });
-              for (int c = 0; c < N; c++) newOf[ord[c]] = c;   // (the place in the component)
+              for (int c = 0; c < N; c++) newOf[ord[c]] = c;   // index within the component
               auto degOf = [&](int i) { return acStart[i + 1] - acStart[i]; };
               for (int i = 0; i < A; i++) aord[i] = ab0 + i;
               std::stable_sort(aord.begin(), aord.end(), [&](int x, int y) { return degOf(x) > degOf(y); });
@@ -448,7 +444,8 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
                   ommBigStep<double4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bigShared));
           else
               CK(cudaFuncSetAttribute(ommBigStep<float4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bigShared));
-          // the components past a block: ommGrid*'s arrays, the same K (its rows a group of 32 constraints at a time)
+          // Components too large for a block: arrays for the ommGrid* kernels, using the same K (rows grouped 32
+          // constraints at a time).
           const int ga0 = aOff[nb], gc0 = cOff[nb], GA = (int)NA - ga0, GC = (int)NC - gc0;
           if (GC) {
               std::vector<int> ord(GC), gnew(GC); for (int c = 0; c < GC; c++) ord[c] = gc0 + c;
@@ -500,7 +497,8 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
                   nLen[g0 >> 5] = Ln;
                   nJ.resize(at + (size_t)Ln * 32, 0);
                   nC.resize(at + (size_t)Ln * 32, 0.f);
-                  // x_a - x_b's correction: + w_a sum over a's constraints, - w_b over b's (each +-F by its end there)
+                  // Correction to x_a - x_b: +w_a times the sum over a's constraints, -w_b over b's (each signed by the
+                  // end the atom is on).
                   for (int c = g0; c < g1; c++) { const int o = ord[c]; int q = 0;
                       for (int end = 0; end < 2; end++) { const int ap = end ? cb[o] : ca[o];
                           for (int e = acStart[ap]; e < acStart[ap + 1]; e++, q++) {
@@ -566,25 +564,25 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
     const double dt = integ.getStepSize(), kB = 0.00831446261815324;
     ic.dt = dt; ic.inv_dt = 1 / dt; ic.a = std::exp(-integ.getFriction() * dt); ic.kT = kB * integ.getTemperature();
     ic.bn = std::sqrt(ic.kT * (1 - ic.a * ic.a));
-    // (0: a fresh seed, as OpenMM's)
+    // seed 0 means a fresh random seed, as in OpenMM
     ic.seed = integ.getRandomNumberSeed() ? (unsigned)integ.getRandomNumberSeed() : (unsigned)std::random_device{}();
     ic.tol = (float)integ.getConstraintTolerance();
     Vec3 a, b, c; system.getDefaultPeriodicBoxVectors(a, b, c);
-    // (wrapv: a cluster split by the box)
+    // box constants for wrapv, which rejoins a cluster split by the periodic box
     ic.L[0] = a[0]; ic.L[1] = b[1]; ic.L[2] = c[2]; for (int k = 0; k < 3; k++) ic.invL[k] = 1 / ic.L[k];
     ic.off[0] = b[0]; ic.off[1] = c[0]; ic.off[2] = c[1];
     CK(cudaMemcpyToSymbol(omm::IC, &ic, sizeof ic)); shared->constsOf = this;
-    // a run of steps can be one graph only if every force evaluates on the device alone and keeps no state between
-    // steps a graph would freeze: the forces known to (the bonded, the custom bonded and external ones, omm's), the
-    // CMMotionRemover, which the graph does itself, and a MonteCarloBarostat, whose moves are on steps taken directly.
-    // Anything else - another barostat, OpenMM's NonbondedForce (its list checks its size on the host), a force from
-    // another plugin - and the steps are taken one at a time, OpenMM's way.
+    // A run of steps can be one graph only if every force evaluates on the device alone and keeps no state between
+    // steps that a graph would freeze: the bonded, custom bonded and external forces, the engine's own forces, the
+    // CMMotionRemover (done inside the graph) and a MonteCarloBarostat (its moves happen on directly taken steps).
+    // Anything else, such as OpenMM's NonbondedForce (its list checks its size on the host) or another plugin's force,
+    // means steps are taken one at a time, OpenMM's way.
     for (int i = 0; i < system.getNumForces(); i++) {
         const Force& f = system.getForce(i);
         if (auto* cm = dynamic_cast<const CMMotionRemover*>(&f)) { cmFreq = std::max(1, cm->getFrequency()); continue; }
         if (asOmm(&f, &cu)) ommGroups |= 1 << f.getForceGroup();
-        // (OpenMM's four Monte Carlo barostats count their calls the same way and move the box through the same kernel;
-        // two in one System, or one with frequency 0, and the steps are taken one at a time)
+        // OpenMM's four Monte Carlo barostats count calls the same way and move the box through the same kernel. Two in
+        // one System, or one with frequency 0, means steps are taken one at a time.
         { int fq = -1;
             if (auto* mc = dynamic_cast<const MonteCarloBarostat*>(&f)) {
                 fq = mc->getFrequency();
@@ -605,29 +603,29 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
                 baroKind = 3;
             }
           if (fq > 0 && !barostat) { barostat = true; baroFreq = fq; baroForce = &f; continue; } }
-        // (a CustomExternalForce: its energy is not a rigid molecule's to keep, and periodic it takes the box as a
-        // launch argument - both omm-md's loop's own kernel's to take; outside the loop the barostat's moves are
-        // OpenMM's, and with a periodic one the steps are taken one at a time: executeIn)
+        // A CustomExternalForce's energy is not preserved by rigid molecule moves, and a periodic one takes the box as a
+        // launch argument; the native loop's own kernel handles both. Outside the loop the barostat's moves are
+        // OpenMM's, and a periodic one means steps are taken one at a time (see executeIn).
         if (dynamic_cast<const CustomExternalForce*>(&f)) {
             externalForce = true;
             if (f.usesPeriodicBoundaryConditions()) periodicExt = true;
         }
-        // (a CustomCentroidBondForce: a kernel of omm-md's loop's; OpenMM's own is not known to run in a graph -
-        // outside the loop the steps are taken one at a time)
+        // CustomCentroidBondForce, RMSDForce and CustomCVForce run in the native loop. OpenMM's own kernels are not
+        // known to work in a graph (a CustomCVForce's expression is evaluated on the host), so outside the loop steps
+        // are taken one at a time.
         else if (dynamic_cast<const CustomCentroidBondForce*>(&f) || dynamic_cast<const RMSDForce*>(&f) ||
             cvNative(f)) {
             needLoop = true;
             continue;
         }
-        // (a CustomNonbondedForce the loop takes: OpenMM's own keeps a list of its utilities' - the host between steps)
+        // A CustomNonbondedForce the loop handles; OpenMM's own keeps a neighbour list that needs the host between steps.
         else if (pairNative(f, system)) {
             needLoop = true;
             pairForces = true;
             continue;
         } else if ((dynamic_cast<const CustomGBForce*>(&f) || dynamic_cast<const GBSAOBCForce*>(&f)) &&
             shared->deviceForces.count(&f))
-            continue;   // (a CustomGBForce or GBSAOBCForce in omm's own kernels: OmmGB.cuh - on the device alone)   //
-                        // (a CustomCVForce of the loop's kinds: OpenMM evaluates its expression on the host)
+            continue;   // GB forces computed by the engine's own kernels (OmmGB.cuh) run on the device alone
         else if (!asOmm(&f, &cu) && f.usesPeriodicBoundaryConditions()) boxInGraphs = false;
         if (dynamic_cast<const HarmonicBondForce*>(&f) || dynamic_cast<const HarmonicAngleForce*>(&f) ||
             dynamic_cast<const PeriodicTorsionForce*>(&f) || dynamic_cast<const RBTorsionForce*>(&f) ||
@@ -648,7 +646,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
         graphable = false;
     }
     icBox[0] = seenBox[0] = a; icBox[1] = seenBox[1] = b; icBox[2] = seenBox[2] = c;
-    // omm-md's loop in the graphs (Native): what the System must be for it
+    // Requirements on the System for running the native loop inside the graphs.
     { auto no = [&](const std::string& w) { if (nat.why.empty()) nat.why = w; };
       if (!integ.nativeLoop) no("nativeLoop is off");
       std::vector<OmmSite> hSites; std::vector<OmmLocalSite> hLocal; std::vector<OmmSymSite> hSym;
@@ -690,7 +688,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
               for (int d = 0; d < 3; d++) L.l[d] = lp[d];
               hLocal.push_back(L); continue;
           }
-#ifndef OMMOPT_NO_SYMSITE   // (SymmetrySite: newer OpenMM only)
+#ifndef OMMOPT_NO_SYMSITE   // SymmetrySite exists only in newer OpenMM
           else if (auto* sy = dynamic_cast<const SymmetrySite*>(&vs)) {
               OmmSymSite Y{};
               Y.site = i;
@@ -712,9 +710,9 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
       const int groups = integ.getIntegrationForceGroups(); int ommForces = 0;
       for (int i = 0; i < system.getNumForces(); i++) {
           const Force& f = system.getForce(i);
-          // (every frequency: the step's start zeroes the momentum it removes on the steps between)
+          // any frequency: the step's start zeroes the momentum removed on the steps between
           if (auto* cm = dynamic_cast<const CMMotionRemover*>(&f)) continue;
-          if (&f == baroForce) continue;   // (the barostat, its moves on the device: nativeOn)
+          if (&f == baroForce) continue;   // the barostat's moves run on the device (nativeOn)
           if (asOmm(&f, &cu)) ommForces++;
           else if (!dynamic_cast<const HarmonicBondForce*>(&f) && !dynamic_cast<const HarmonicAngleForce*>(&f) &&
               !dynamic_cast<const PeriodicTorsionForce*>(&f) && !dynamic_cast<const CMAPTorsionForce*>(&f) &&
@@ -724,8 +722,8 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
               !dynamic_cast<const CustomCentroidBondForce*>(&f) && !dynamic_cast<const RMSDForce*>(&f) &&
               !cvNative(f) && !pairNative(f, system))
               no("the System's " + f.getName());
-          // (a force outside the integration's groups is no part of the step - but a barostat's move takes every
-          // force's energy: one whose energy a move changes keeps the loop off beside a barostat)
+          // A force outside the integration's groups is not part of the step, but a barostat move uses every force's
+          // energy, so with a barostat such a force whose energy a move changes rules out the loop.
           if (!((groups >> f.getForceGroup()) & 1) &&
               (asOmm(&f, &cu) ||
                   (baroForce &&
@@ -735,7 +733,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
       }
       if (ommForces != 1) no("not one force openmm-opt computes in the System");
       if (nat.why.empty()) {
-          // the step kernel's units, compact (integrate.cuh's Unit and UnitShape; md.cu)
+          // The step kernel's units in compact form (Unit and UnitShape in integrate.cuh).
           std::vector<omm::Unit> hU;
           std::vector<omm::UnitShape> hS;
           std::map<std::vector<double>, int> seen;
@@ -743,7 +741,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
           for (int i = 0; i < n; i++) total += mass[i];
           for (int u = 0; u < nunits; u++) {
               const omm::Cluster& C = hc[u]; omm::UnitShape S{};
-              if (C.na == 1 && system.isVirtualSite(C.atom[0])) continue;   // (a site: ommSitePlace's)
+              if (C.na == 1 && system.isVirtualSite(C.atom[0])) continue;   // virtual sites are placed by ommSitePlace
               hU.push_back(omm::Unit{});
               omm::Unit& U_ = hU.back();
               S.na = C.na;
@@ -783,10 +781,10 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
               CK(cudaMalloc(&nat.dSites, hSites.size() * sizeof(OmmSite)));
               CK(cudaMemcpy(nat.dSites, hSites.data(), hSites.size() * sizeof(OmmSite), cudaMemcpyHostToDevice));
           }
-          nat.invM = cmFreq && total > 0 ? 1 / total : 0;   // (no CMMotionRemover: no removal)
+          nat.invM = cmFreq && total > 0 ? 1 / total : 0;   // no CMMotionRemover: no momentum removal
           CK(cudaMalloc(&nat.dU, hU.size() * sizeof(omm::Unit)));
           CK(cudaMemcpy(nat.dU, hU.data(), hU.size() * sizeof(omm::Unit), cudaMemcpyHostToDevice));
-          // (filled at each graph's start: ommLaneSlots)
+          // filled at each graph's start by ommLaneSlots
           if (nat.nU) CK(cudaMalloc(&nat.laneSlot, hU.size() * 4 * sizeof(int)));
           CK(cudaMalloc(&nat.dShape, hS.size() * sizeof(omm::UnitShape)));
           CK(cudaMemcpy(nat.dShape, hS.data(), hS.size() * sizeof(omm::UnitShape), cudaMemcpyHostToDevice));
@@ -810,13 +808,13 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
           {
               int perSM = 2048;
               CK(cudaDeviceGetAttribute(&perSM, cudaDevAttrMaxThreadsPerMultiProcessor, cu.getDeviceIndex()));
-              // (lanes a unit for this GPU and system: integrate.cuh)
+              // lanes per unit for this GPU and system (integrate.cuh)
               nat.lanes = omm::stepLanes(nat.nU, nat.nSM, perSM);
           }
           if (const char* e = std::getenv("OPENMM_OPT_LANES")) {
               const int l = std::atoi(e);
               if (l == 1 || l == 4) nat.lanes = l;
-          }   // (tests only: either path on any system - the one another GPU would choose)
+          }   // testing only: force either path on any system
       } }
     if (nh) {
         if (integ.nhChain > 8) throw OpenMMException("openmm-opt: a chain of at most 8 beads");
@@ -832,7 +830,8 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
                                           : nullptr;
         if (!W) throw OpenMMException("openmm-opt: the number of Yoshida-Suzuki weights must be 1, 3, 5 or 7");
         if (integ.nhMTS < 1) throw OpenMMException("openmm-opt: at least one multiple time step");
-        // (OpenMM's count: three a particle with mass, less the constraints, less three with a CMMotionRemover)
+        // Degrees of freedom as OpenMM counts them: three per particle with mass, minus the constraints, minus three
+        // with a CMMotionRemover.
         int massive = 0; for (int i = 0; i < n; i++) massive += system.getParticleMass(i) > 0;
         nhK.len = integ.nhChain;
         nhK.mts = integ.nhMTS;
@@ -840,8 +839,8 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
         nhK.ndof = 3 * massive - nc - (cmFreq ? 3 : 0);
         for (int k = 0; k < integ.nhYS; k++) nhK.w[k] = W[k];
         nhK.kT = kB * integ.getTemperature(); nhK.dt = (float)dt; nhK.freq = (float)integ.nhFrequency;
-        // (the chain's masses are ndof kT / freq^2 and kT / freq^2: none at all - a division by zero, NaN in every
-        // velocity)
+        // The chain's masses are ndof kT / freq^2 and kT / freq^2, so a zero temperature or frequency would divide by
+        // zero.
         if (!(integ.getTemperature() > 0))
             throw OpenMMException("openmm-opt's NoseHooverIntegrator: the temperature must be above zero");
         if (!(integ.nhFrequency > 0))
@@ -860,14 +859,13 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
 
 void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ,
     cudaStream_t st, int offset, bool captured, bool move, int next) {
-    // the step's start as OpenMM's integrators take it: the forces' updates (a CMMotionRemover, a barostat), or inside
-    // a graph the CMMotionRemover's removal on the device (the barostat's moves on the device: OpenMM's barostat is not
-    // called - the other forces' updates as ContextImpl makes them) omm's force, when it is the context's one and every
-    // atom is a unit's, with nothing moving atoms or forces behind the step kernel (single or mixed precision; no
-    // virtual sites): its forces are read by the step kernel from the engine's slots - no ommOut - and, when a step
-    // follows in the graph (next; 2: a barostat's move), that step's positions go to the engine from the step kernel -
-    // no ommIn (OmmForce.cu: OmmSlotForces, OmmNextIn). Both kernels were passes over every atom alone on the device,
-    // 39 and 19 us of Cellulose's step
+    // One step. Outside a graph the step starts as in OpenMM's integrators, with the forces' updates (CMMotionRemover,
+    // barostat). Inside a graph the CMMotionRemover's removal and the barostat's moves run on the device, and OpenMM's
+    // barostat is not called.
+    // When the engine's force is the context's only one, in mixed precision, with no virtual sites or big components,
+    // the step kernel reads its forces straight from the engine's slots (OmmSlotForces), and when another step follows
+    // in the graph (next; 2 means a barostat move) it writes that step's positions to the engine (OmmNextIn). This
+    // avoids two separate passes over every atom (OmmForce.cu).
     OmmNextIn N; OmmSlotForces F;
     const bool own = captured && !cu.getUseDoublePrecision() &&
         !(shared->links.size() == 1 && shared->links[0]->nb->prm.dbl) && !big.ncomp && !grid.NC && !vsites &&
@@ -888,9 +886,9 @@ void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLa
         ommMomentumBins<<<1, OMM_PBINS, 0, st>>>(momBins, mom, ctxStep, offset, cmFreq, offset > 0);
         if (offset == 0) ommMomentum<<<(n + 255) / 256, 256, 0, st>>>(n, velm, mom, ctxStep, offset, cmFreq);
     }
-    // (after a barostat's move the buffer holds this state's forces already - OmmShared - and a rejected move leaves
-    // only the list to bring back to the old box; not with virtual sites, whose forces OpenMM moves at an evaluation's
-    // end, nor with a CustomNonbondedForce, whose forces it leaves out when asked for the energy alone)
+    // After a barostat move the buffer already holds this state's forces (OmmShared), and a rejected move only needs
+    // the list restored to the old box. This does not hold with virtual sites, whose forces OpenMM redistributes at the
+    // end of an evaluation, nor with a CustomNonbondedForce, whose forces OpenMM omits when asked only for the energy.
     if (!captured && shared->baroMoved && shared->baroForcesOk && graphable && !vsites && !pairForces) {
         if (shared->baroRejected) for (OmmLink* l : shared->links) l->listOnly(context);
     } else {
@@ -904,12 +902,12 @@ void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLa
             throw;
         }
         if (move) shared->links[0]->beforeOut = nullptr;
-        // (not in the integration's force groups: not evaluated)
+        // not in the integration's force groups, so not evaluated
         if (own && shared->links[0]->noOut) { shared->links[0]->noOut = false; N = OmmNextIn{}; F = OmmSlotForces{}; }
     }
-    // (omm's forces, beside OpenMM's: OmmForce.cu)
+    // wait for the engine's forces, computed beside OpenMM's (OmmForce.cu)
     for (OmmLink* l : shared->links) if (l->pending) { CK(cudaStreamWaitEvent(st, l->done, 0)); l->pending = false; }
-    // (an accepted move: OpenMM's positions scaled - after its bonded kernel has read them - and the step kernel's box)
+    // An accepted move: scale OpenMM's positions (after its bonded kernel has read them) and the step kernel's box.
     if (move) {
         const int* atomIndex = (const int*)cu.getAtomIndexArray().getDevicePointer();
         if (cu.getUseDoublePrecision())
@@ -922,7 +920,7 @@ void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLa
     }
     const long long* force = (const long long*)cu.getLongForceBuffer().getDevicePointer();
     double4* velm = (double4*)cu.getVelm().getDevicePointer();
-    // (Nose-Hoover: the kick, the chain from its kinetic energy, the rest of the step - phases 1 and 2)
+    // Nose-Hoover splits the step: phase 1 is the kick (then the chain from its kinetic energy), phase 2 the rest.
     for (int phase = nh ? 1 : 0; phase <= (nh ? 2 : 0); phase++) {
         const int cmf = captured && phase != 2 ? cmFreq : 0;
         double4* bins = captured && cmFreq && phase != 1 ? momBins : nullptr;
@@ -935,7 +933,7 @@ void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLa
                 (float4*)cu.getPosq().getDevicePointer(), (float4*)cu.getPosqCorrection().getDevicePointer(), velm,
                 force, cu.getPaddedNumAtoms(), invm, stepCount, offset, mom, ctxStep, cmf, bins, phase,
                 nhState ? nhState + 16 : nullptr, keBins, N, F);
-    if (big.ncomp || grid.NC) {   // (the components past a water or a star: their step, beside the units')
+    if (big.ncomp || grid.NC) {   // big components, stepped beside the units
         const int pad = cu.getPaddedNumAtoms(); const bool dbl = cu.getUseDoublePrecision();
         void* posq = (void*)cu.getPosq().getDevicePointer();
         float4* corr = dbl ? nullptr : (float4*)cu.getPosqCorrection().getDevicePointer();
@@ -984,14 +982,13 @@ void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLa
 #undef OMM_CHAIN
         }
     }
-    // (a step kernel that could not be launched - its block past the device's registers - is an error here, not a run
-    // that integrates nothing)
+    // A step kernel that failed to launch (e.g. its block needs more registers than the device has) is an error, not
+    // a silent no-op.
     CK(cudaGetLastError());
-    cu.getIntegrationUtilities().computeVirtualSites();   // (massless sites placed from their atoms' new positions)
-    if (captured) {   // (the step's end, for the next step's forces to start from: OmmShared's evPrev - this kernel's
-                      // event, made in its CUDA context and gone with it: the shared record outlives a context, and a
-                      // later one at the same address found the old context's event there - a crash in a suite's 30th
-                      // case)
+    cu.getIntegrationUtilities().computeVirtualSites();   // massless sites placed from their atoms' new positions
+    if (captured) {   // record the step's end for the next step's forces (OmmShared's evPrev)
+                      // The event is owned by this kernel and its CUDA context, because the shared record can outlive
+                      // a context.
         if (!evPrev) CK(cudaEventCreateWithFlags(&evPrev, cudaEventDisableTiming));
         shared->evPrev = evPrev; CK(cudaEventRecord(evPrev, st)); shared->prevSet = true;
     }
@@ -1007,35 +1004,35 @@ void IntegrateOmmLangevinMiddleKernel::execute(
 }
 void IntegrateOmmLangevinMiddleKernel::executeIn(
     ContextImpl& context, const OmmLangevinMiddleIntegrator& integ, int steps) {
-    if (steps <= 0) return;   // (OpenMM's step(0) does nothing; a negative count would take noiseUsed back)
+    if (steps <= 0) return;   // OpenMM's step(0) does nothing; a negative count would rewind noiseUsed
     ContextSelector selector(cu);
     cudaStream_t st = (cudaStream_t)cu.getCurrentStream();
     const double dt = integ.getStepSize();
     const double kT = 0.00831446261815324 * integ.getTemperature(), a = std::exp(-integ.getFriction() * dt);
-    // setStepSize, setTemperature or setFriction since the last call, or another of a CompoundIntegrator's wrote its
-    // own: the step kernels read these from constant memory, so the graphs need not be captured again
+    // setStepSize, setTemperature or setFriction since the last call, or another integrator in a CompoundIntegrator
+    // wrote its own constants. The step kernels read these from constant memory, so the graphs need not be recaptured.
     if (dt != ic.dt || kT != ic.kT || a != ic.a || shared->constsOf != this) {
         if (nh && !(kT > 0))
             throw OpenMMException("openmm-opt's NoseHooverIntegrator: the temperature must be above zero");
-        // (the chain takes its step and kT as launch arguments)
+        // the chain takes its step and kT as launch arguments
         if (nh && (dt != ic.dt || kT != nhK.kT)) { nhK.dt = (float)dt; nhK.kT = kT; dropGraphs(); }
         ic.dt = dt; ic.inv_dt = 1 / dt; ic.a = a; ic.kT = kT; ic.bn = std::sqrt(kT * (1 - a * a));
         CK(cudaMemcpyToSymbolAsync(omm::IC, &ic, sizeof ic, 0, cudaMemcpyHostToDevice, st)); shared->constsOf = this;
-        icBox[0] = Vec3();   // (the box written again below)
+        icBox[0] = Vec3();   // forces the box to be written again below
     }
-    relabel(st);   // (positions set, or the atoms reordered, since the last call)
+    relabel(st);   // positions set, or atoms reordered, since the last call
     gridSteps = steps;
     if (bigBuild) { std::vector<Vec3> p; context.getPositions(p); bigBuild(p); bigBuild = nullptr; }
-    // (setConstraintTolerance since the last call)
+    // setConstraintTolerance since the last call
     if (const double tol = integ.getConstraintTolerance(); (float)tol != ic.tol) {
         ic.tol = big.tol = grid.tol = (float)tol; gridPairs(tol);
         CK(cudaMemcpyToSymbolAsync(
             omm::IC, &ic.tol, sizeof ic.tol, offsetof(omm::IntegratorConsts, tol), cudaMemcpyHostToDevice, st));
-        if (big.ncomp || grid.NC) dropGraphs();   // (their kernels take it as a launch argument)
+        if (big.ncomp || grid.NC) dropGraphs();   // their kernels take it as a launch argument
     }
     if (barostat && !baro) for (ForceImpl* fi : context.getForceImpls()) if (&fi->getOwner() == baroForce) baro = fi;
     if (barostat && !baro) throw OpenMMException("openmm-opt: the System's barostat has no ForceImpl in the context");
-    // (setFrequency since the last call - 0 turns a barostat off: OpenMM's own reads it every step)
+    // setFrequency since the last call; 0 turns a barostat off, and OpenMM's own reads it every step
     if (barostat && graphable) {
         const int fq = baroKind == 0 ? static_cast<const MonteCarloBarostat*>(baroForce)->getFrequency()
             : baroKind == 1          ? static_cast<const MonteCarloAnisotropicBarostat*>(baroForce)->getFrequency()
@@ -1044,16 +1041,16 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
         if (fq != baroFreq) { dropGraphs(); baroFreq = fq; baroResync = true; }
     }
     if (barostat && spanMol < 0) {
-        // the device's moves keep each molecule rigid and evaluate no bonded term again: every angle, torsion and
-        // compound bond must then be inside one molecule (bonds and centroid bonds make OpenMM's molecules)
+        // Device moves keep each molecule rigid and do not re-evaluate bonded terms, so every angle, torsion and
+        // compound bond must lie inside one molecule (OpenMM's molecules are defined by bonds and centroid bonds).
         const System& sys_ = context.getSystem(); const auto& mols = context.getMolecules(); std::vector<int> mo(n);
         for (size_t m = 0; m < mols.size(); m++) for (int a_ : mols[m]) mo[a_] = (int)m;
-        spanMol = symSites ? 1 : 0;   // (a SymmetrySite is not its molecule's rigid part: a move's are OpenMM's)
+        spanMol = symSites ? 1 : 0;   // a SymmetrySite does not move rigidly with its molecule
         if (!shared->baroRigid) spanMol = 1;
         for (int i = 0; i < sys_.getNumForces(); i++)
             if (dynamic_cast<const RMSDForce*>(&sys_.getForce(i)))
-                spanMol = 1;   // (an RMSDForce of the System's own: its energy changes with a move - as a
-                               // CustomCVForce's variable it is taken at the trial)
+                spanMol = 1;   // a top-level RMSDForce's energy changes with a move
+                               // (inside a CustomCVForce it is evaluated at the trial)
         auto chk = [&](std::initializer_list<int> at) { for (int a_ : at) if (mo[a_] != mo[*at.begin()]) spanMol = 1; };
         for (int i = 0; i < sys_.getNumForces() && !spanMol; i++) {
             const Force& f = sys_.getForce(i); int p[8], q; double d[6]; std::vector<double> pv; std::vector<int> ps;
@@ -1087,8 +1084,8 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
                     ct->getTorsionParameters(k, p[0], p[1], p[2], p[3], pv);
                     chk({p[0], p[1], p[2], p[3]});
                 }
-            // (a one-particle compound bond reading its coordinates - a restraint to a point - changes with a move; one
-            // over several, read as differences, does not: an expression's invariance is not checked past that)
+            // A one-particle compound bond that reads its coordinates (a restraint to a point) changes with a move;
+            // multi-particle ones, read as differences, do not. Expression invariance is not checked beyond that.
             else if (auto* cc = dynamic_cast<const CustomCompoundBondForce*>(&f)) {
                 if (cc->getNumParticlesPerBond() == 1 && usesXYZ(cc->getEnergyFunction())) spanMol = 1;
                 for (int k = 0; k < cc->getNumBonds() && !spanMol; k++) {
@@ -1097,8 +1094,8 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
                         if (mo[a_] != mo[ps[0]]) spanMol = 1;
                 }
             }
-            // (centroid bonds: the same for a one-group bond, and every group of a bond inside one molecule - OpenMM's
-            // molecules need not join them: a one-group bond joins nothing)
+            // Centroid bonds: the same rule for one-group bonds, and every group of a bond must lie in one molecule
+            // (a one-group bond joins nothing into OpenMM's molecules).
             else if (auto* cg = dynamic_cast<const CustomCentroidBondForce*>(&f)) {
                 if (cg->getNumGroupsPerBond() == 1 && usesXYZ(cg->getEnergyFunction())) spanMol = 1;
                 std::vector<int> gm(cg->getNumGroups(), -2); std::vector<int> ga; std::vector<double> gw;
@@ -1117,20 +1114,20 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
             }
         }
     }
-    // what a user changed since the last call (OpenMM tells the integrator: stateChanged): new positions - the first
-    // steps taken directly, so the force sees them (and rebuilds its list); new parameters, which OpenMM's kernels take
-    // as arguments - captured again; a new box - the first steps taken directly too, so omm's force takes it (captured
-    // again where a periodic force takes the box as an argument)
+    // React to what the user changed since the last call (OpenMM's stateChanged). New positions: the first steps are
+    // taken directly so the force sees them and rebuilds its list. New parameters, which OpenMM's kernels take as
+    // arguments: recapture. A new box: direct steps too, so the engine's force takes it (and recapture where a periodic
+    // force takes the box as an argument).
     Vec3 bx[3]; context.getPeriodicBoxVectors(bx[0], bx[1], bx[2]);
     if (bx[0] != seenBox[0] || bx[1] != seenBox[1] || bx[2] != seenBox[2]) {
         warm = 0;
         if (!boxInGraphs || (periodicExt && !nativeOn())) dropGraphs();
     }
-    // (new positions: their span checked again before the loop takes them)
+    // new positions: their span is checked again before the loop takes them
     if (integ.positionsChanged) { warm = 0; nat.chain = false; nat.checked = false; }
-    // steps taken since this kernel's last call by another (a CompoundIntegrator's other integrator, or a step count
-    // set): the slots the last graph left are not the atoms', and OpenMM's barostat counted calls this kernel did not -
-    // the next move OpenMM's, both counts begun again from it
+    // Steps taken by another integrator (in a CompoundIntegrator), or a step count set, since this kernel's last call:
+    // the slots the last graph left no longer match the atoms, and OpenMM's barostat counted calls this kernel did not.
+    // The next move is OpenMM's, and both counts restart from it.
     if (stepSeen >= 0 && context.getStepCount() != stepSeen) {
         warm = 0;
         nat.chain = false;
@@ -1141,18 +1138,17 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
         ContextImpl& c;
         ~StepSeen() { s = c.getStepCount(); }
     } stepSeenAt{stepSeen, context};
-    // (the graphs hold the old groups' forces, and omm-md's loop was built for them)
+    // the graphs hold the old groups' forces, and the native loop was built for them
     if (integ.getIntegrationForceGroups() != intGroups) {
         intGroups = integ.getIntegrationForceGroups(); dropGraphs(); warm = 0; nat.used = false;
         if (nat.why.empty())
             nat.why = "the integration's force groups changed since the Context was made or reinitialized";
     }
-    // (direct steps first: a force takes new values on a step it is called on)
+    // direct steps first: a force takes new values on a step it is called on
     if (integ.parametersChanged) { dropGraphs(); warm = 0; }
-    // (a force's updateParametersInContext, or a parameter: omm-md's loop's bonded terms read again before its next
-    // graph) (a CustomNonbondedForce in the engine's pass takes the omm force's exceptions as its exclusions:
-    // exceptions changed since, by updateParametersInContext, must still hold its exclusions - OpenMM's own cannot
-    // change its exclusions in a Context)
+    // After updateParametersInContext or a parameter change, the native loop's bonded terms are reread before its next
+    // graph. A CustomNonbondedForce in the engine's pass uses the engine force's exceptions as its exclusions, so
+    // changed exceptions must still cover those exclusions (OpenMM's own cannot change exclusions in a Context).
     if (integ.systemChanged && pairForces) {
         const System& sy = context.getSystem();
         for (int i = 0; i < sy.getNumForces(); i++)
@@ -1160,15 +1156,14 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
                 throw OpenMMException(
                     "openmm-opt: the NonbondedForce's exceptions no longer cover the CustomNonbondedForce's exclusions, which openmm-opt computes from them - reinitialize the Context");
     }
-    // (the graphs dropped by the build, where its arrays changed)
+    // the build drops the graphs if its arrays changed
     if (integ.systemChanged || integ.parametersChanged) nat.dirty = true;
     integ.positionsChanged = integ.parametersChanged = integ.systemChanged = false;
-    // (a timing does not span two calls: the host's time between them)
+    // a timing does not span two calls, which would include the host's time between them
     tuneOn = integ.tuneList; if (tune.state == 1) tune.phase = 1;
-    // (the noise's counter is the context's step count too: a checkpoint restores that, so a run loaded from one
-    // replays the same noise - a counter of the integrator's own, from 0, drew a different stream: 0.11 nm apart in 200
-    // steps) (but never behind what it has drawn: setState and setStepCount take the step count back too. Ahead of the
-    // count by whole periods of the CMMotionRemover, whose phase it is in omm-md's loop)
+    // The noise counter is the context's step count, so a run loaded from a checkpoint replays the same noise. It never
+    // goes behind what has already been drawn (setState and setStepCount can move the step count back); it then runs
+    // ahead by whole CMMotionRemover periods, because the native loop ties that phase to the counter.
     long long noise = context.getStepCount();
     if (integ.noiseUsed > noise) {
         const int period = std::max(1, cmFreq);
@@ -1182,7 +1177,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
         CK(cudaMemcpyAsync(stepCount, &noise, 8, cudaMemcpyHostToDevice, st));
         CK(cudaStreamSynchronize(st));
     }
-    devCtx = devNoise = -1;   // (until this call ends as it should)
+    devCtx = devNoise = -1;   // unknown until this call ends normally
     while (steps > 0) {
         const void* pos = (const void*)cu.getPosq().getDevicePointer();
         const void* frc = (const void*)cu.getLongForceBuffer().getDevicePointer();
@@ -1192,9 +1187,9 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
         // the run's next graph: K steps, or with a barostat the steps up to its next move (0: this step moves it)
         int len = K;
         const bool dev = baroOn();
-        // (a call's last steps: a graph of their length, not one at a time - however few when the device's barostat's
-        // move is due, which a step taken directly leaves to the next graph: a run stepped a step a call would never
-        // move its box)
+        // A call's last steps run as a graph of their length rather than one at a time, however few when a device
+        // barostat move is due: a direct step leaves the move to the next graph, so one step per call would never move
+        // the box.
         if (steps < len && (steps >= 4 || (dev && sinceMove % baroFreq == baroFreq - 1))) len = steps;
         if (barostat && !dev && !baroResync && integ.deviceBarostat && !baroSaid && warm >= 2) {
             baroSaid = true;
@@ -1204,22 +1199,22 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
         if (dev && !baroS) baroSetup(context);
         if (baro && baroFreq > 0 && !dev)
             len = baroResync ? 0 : std::min<long long>(len, (baroFreq - (baroCalls + 1) % baroFreq) % baroFreq);
-        // (omm-md's loop: the device's moves on a graph's first step, where the re-sort that begins each of its graphs
-        // has just rebuilt the list the move's trial needs - on a graph's last step the next graph's re-sort rebuilt it
-        // again a step later: DHFR NPT, 50 of 630 rebuilds in 2,500 steps. A graph cut short to get there, where the
-        // graphs' length keeps the moves there: a multiple of the barostat's frequency, or a divisor)
+        // In the native loop, device moves happen on a graph's first step, where the re-sort at the start of each graph
+        // has just rebuilt the list the move's trial needs (on the last step, the next graph's re-sort would rebuild it
+        // again one step later). A graph is cut short to reach that point when K keeps the moves aligned: K a multiple
+        // or a divisor of the barostat frequency.
         if (dev && len == K && graphable && warm >= 2 && (K % baroFreq == 0 || baroFreq % K == 0) && nativeOn()) {
             const int lead = (baroFreq - 1 - sinceMove % baroFreq) % baroFreq;
             if (lead > 0 && lead < len) len = lead;
         }
-        // (the device's moves: offset s of a graph moves when it is the baroFreq-th step since the last move)
+        // device moves: offset s of a graph moves when it is the baroFreq-th step since the last move
         const int phase = dev ? sinceMove % baroFreq : 0; const bool moves = dev && phase + len >= baroFreq;
-        // (a force to be called: OmmForce.cu; or lists grown since the graphs were captured)
+        // a force that must be called directly (OmmForce.cu), or lists grown since the graphs were captured
         for (OmmLink* l : shared->links) if ((l->wantsDirect && l->wantsDirect()) || l->nb->listsStale) warm = 0;
-        // (a force joined, left or was built again)
+        // a force joined, left or was rebuilt
         if (shared->generation != seenGeneration) { dropGraphs(); seenGeneration = shared->generation; }
-        // (an omm force's parameters changed: omm-md's loop's terms and charges are its own copies - steps taken
-        // directly first, the force's charges in with them, and the terms read again)
+        // An engine force's parameters changed. The native loop keeps its own copies of terms and charges, so take
+        // direct steps first (which bring the charges in) and reread the terms.
         if (shared->paramGeneration != seenParam) {
             seenParam = shared->paramGeneration;
             if (nat.why.empty()) {
@@ -1227,9 +1222,9 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
                 dropGraphs();
                 warm = 0;
             }
-        }   // (always: the charges reach the loop's positions only through a step taken directly)
-        // (a periodic CustomExternalForce beside a barostat outside omm-md's loop: OpenMM's kernel takes the box as a
-        // launch argument, a graph's frozen)
+        }   // charges reach the loop's positions only through a direct step
+        // A periodic CustomExternalForce beside a barostat outside the native loop: OpenMM's kernel takes the box as a
+        // launch argument, which a graph would freeze.
         const bool hostBox = ((barostat && periodicExt) || needLoop) && warm >= 2 && !nativeOn();
         if (hostBox && !hostBoxSaid && !(baroResync && baroFreq > 0)) {
             hostBoxSaid = true;
@@ -1241,9 +1236,9 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
                 why.c_str());
         }
         if (graphable && !hostBox && warm >= 2 && len > 0 && steps >= len) {
-            const bool native = nativeOn();   // (omm-md's loop: a graph of it re-sorts at its start)
-            // (not after the loop's arrays were built again - the slot order's parameters are written by a re-sort -
-            // nor into a graph whose first step moves the box, which wants the re-sort's list: 33b7bb4)
+            const bool native = nativeOn();   // the native loop's graphs re-sort at their start
+            // Do not chain after the loop's arrays were rebuilt (a re-sort writes the slot-order parameters), nor into a
+            // graph whose first step moves the box, which needs the re-sort's list.
             const bool chained = native && nat.chain && !nat.dirty && !(dev && phase == baroFreq - 1) &&
                 shared->links.size() == 1 && *shared->links[0]->sinceSort == nat.sortAt;
             nat.chain = false;
@@ -1263,32 +1258,31 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
                         nat.live = false;
                         continue;
                     }
-                }   // (the positions as they came: nothing to write back)
+                }   // positions are unchanged: nothing to write back
             } else nativeOut(gs);
             if (moves) baroUpload(context, st);
             std::vector<int> since; for (OmmLink* l : shared->links) since.push_back(*l->sinceSort);
             cudaGraphExec_t& graph = graphs[key]; const bool capturedNow = !graph;
             if (!graph) {
-                // (the count as the capture reads it: a re-sort at the first step, or none)
+                // the count as the capture reads it: a re-sort at the first step, or none
                 for (OmmLink* l : shared->links) *l->sinceSort = sortFirst ? OMM_RESORT - 1 : -1000000;
-                // len steps, OpenMM's force evaluation with them, captured from OpenMM's stream; a force that
-                // synchronises or reads back on the host breaks the capture, and the steps are then taken one at a time
-                // from here on
+                // Capture len steps with OpenMM's force evaluation from OpenMM's stream. A force that synchronises or
+                // reads back on the host breaks the capture, and steps are then taken one at a time from here on.
                 cudaGraph_t g = nullptr; bool ok = true;
-                // (the shear's bound, from the graph's first re-sort on)
+                // the shear bound, from the graph's first re-sort on
                 if (dev && baroKind == 3) shared->links[0]->nb->imgMax = &baroS->imgM;
-                // (the buffers the capture uses, sized before it: no free or allocation inside it)
+                // size the capture's buffers beforehand: no allocation or free inside a capture
                 if (dev) baroSize();
                 if (native) nativeSize(*shared->links[0]->nb);
-                // (OpenMM works on the legacy default stream, which cannot be captured: its current queue is pointed at
-                // our stream - blocking, so ordered with the default stream's work - for the capture, and the graph
-                // runs there)
+                // OpenMM works on the legacy default stream, which cannot be captured. For the capture its current
+                // queue points at our stream, which is blocking and so ordered with the default stream; the graph runs
+                // there.
 #ifdef OMMOPT_NO_QUEUE
                 cu.setCurrentStream((CUstream)gs);
 #else
                 cu.setCurrentQueue(gq);
 #endif
-                {   // (a capture that cannot begin: OpenMM's queue given back before the error goes up)
+                {   // if the capture cannot begin, give OpenMM its queue back before raising
                     const cudaError_t eb = cudaStreamBeginCapture(gs, cudaStreamCaptureModeRelaxed);
                     if (eb != cudaSuccess) {
 #ifdef OMMOPT_NO_QUEUE
@@ -1299,14 +1293,14 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
                         CK(eb);
                     }
                 }
-                // (omm's forces leave out what the constraints take: OmmForce.cu)
+                // the engine's forces leave out what the constraints take (OmmForce.cu)
                 shared->dynamicsOnly = true; shared->prevSet = false;
                 try {
                     if (native) nativeCapture(len, gs, dev, phase, sortFirst);
                     else {
                     for (int s = 0; s < len; s++) {
                         const bool mv = dev && (phase + s) % baroFreq == baroFreq - 1;
-                        // (the step after a move: the list, the old box's, rebuilt if the move was accepted)
+                        // the step after a move rebuilds the list (built for the old box) if the move was accepted
                         if (dev && s > 0 && (phase + s - 1) % baroFreq == baroFreq - 1)
                             shared->links[0]->relistIf = &baroS->accept;
                         const int next = s + 1 < len ? (dev && (phase + s + 1) % baroFreq == baroFreq - 1 ? 2 : 1) : 0;
@@ -1336,9 +1330,8 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
 #else
                 cu.restoreDefaultQueue();
 #endif
-                // (omm-md's loop below NATIVE_PRIORITY_MIN atoms without the streams' priorities, as md.cu's graph:
-                // with them the mesh runs beside the pairs and both slow - ApoA1 566 against 580, and again on the split
-                // cutoff: NVT 317 against 324, NPT 340 against 347; from there with them - Cellulose 1169 against 1186)
+                // The native loop below NATIVE_PRIORITY_MIN atoms is instantiated without stream priorities: with them
+                // the mesh kernels run beside the pair kernels and both slow down.
                 if (!ok || e != cudaSuccess ||
                     instantiateGraph(&graph, g, !(native && n < NATIVE_PRIORITY_MIN)) != cudaSuccess) {
                     cudaGetLastError(); if (g) cudaGraphDestroy(g); graphs.erase(key); dropGraphs(); graphable = false;
@@ -1354,16 +1347,16 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
             for (size_t i = 0; i < since.size(); i++)
                 *shared->links[i]->sinceSort = sortFirst
                     ? (native ? len - 1 : (len - 1) % OMM_RESORT)
-                    : since[i] + len;   // (omm-md's loop re-sorts only at a graph's start)
+                    : since[i] + len;   // the native loop re-sorts only at a graph's start
             if (moves) {
-                // (a move the graph's last step: the list is rebuilt after an accepted one by the step that follows,
-                // which may be any - a re-sort there, whichever way the move went)
+                // A move on the graph's last step: the list must be rebuilt by whatever step follows an accepted move,
+                // so force a re-sort there either way.
                 if ((phase + len) % baroFreq == 0) *shared->links[0]->sinceSort = OMM_RESORT;
-                baroStale = true; shared->links[0]->nb->deviceBox = true;   // (Nonbonded::mirrorDeviceBox)
+                baroStale = true; shared->links[0]->nb->deviceBox = true;   // see Nonbonded::mirrorDeviceBox
             }
             if (dev) sinceMove = (phase + len) % baroFreq;
             if (native) { nat.chain = len % 2 == 0; nat.sortAt = *shared->links[0]->sinceSort; }
-            // (the barostat's calls for these steps: each only counts - the next that moves is this run's next step)
+            // the barostat's calls for these steps only count; the next one that moves is this run's next step
             if (baro && !dev) {
                 bool invalid = false; shared->baroMoved = false;
                 for (int s = 0; s < len; s++) baro->updateContextState(context, invalid); baroCalls += len;
@@ -1371,11 +1364,11 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
                     throw OpenMMException(
                         "openmm-opt: the barostat moved the box on a call that only counts (its frequency is not what its Force says)");
             }
-            // (the force's flags - a list or spread tile past its room - every few graphs: a synchronisation, ~0.1% of
-            // the run)
+            // Check the force's overflow flags (a list or spread tile past its room) every few graphs, since it
+            // synchronises.
             ++launches; sinceCheck += len;
-            // (tests only, OPENMM_OPT_CHECK_EACH: the flags after every graph, and the step and the list timing's state
-            // said with a blown run's error - where a NaN begins)
+            // Testing only (OPENMM_OPT_CHECK_EACH): check the flags after every graph and report the step and the
+            // list-tuning state with a blown run's error, to locate where a NaN begins.
             const bool checkNow = !shared->links.empty() && (sinceCheck >= 4 * K || checkEach);
             if (checkEach && checkNow) {
                 CK(cudaStreamSynchronize(gs)); int z = 0;
@@ -1391,27 +1384,26 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
             }
             if (checkNow) {
                 sinceCheck = 0; CK(cudaStreamSynchronize(gs));
-                if (spanDue) { spanDue = false; nativeSpanRead(); }   // (an earlier call's span, read with the flags)
+                if (spanDue) { spanDue = false; nativeSpanRead(); }   // a previous call's span, read with the flags
                 for (OmmLink* l : shared->links) {
                     l->nb->checkFlags("OmmLangevinMiddleIntegrator");
                     if (l->nb->listsStale) {
                         shared->generation++;
                         warm = 0;
                     }
-                }   // (a list grown: steps taken directly, the force rebuilding it, graphs captured again)
+                }   // a list grew: direct steps let the force rebuild it, then graphs are recaptured
             }
-            // the box the moves left, for the host's mirrors - every few graphs (a synchronisation; until then the
-            // device's box is ahead of the host's, which nothing between graphs reads: OpenMM reorders its atoms, by
-            // the host's box, only with a cutoff of its own utilities - then every graph), before a step taken directly
-            // and at the call's end
+            // Copy the box the moves left to the host's mirrors every few graphs (this synchronises), before a direct
+            // step, and at the call's end. Until then the device's box is ahead of the host's, which nothing between
+            // graphs reads, except OpenMM's atom reordering when its own utilities use a cutoff (then every graph).
             if (baroStale &&
                 ((cu.getNonbondedUtilities().getUseCutoff() && !native) || checkNow || warm < 2 || baroNear))
                 baroCatchUp(context, st);
             context.setTime(context.getTime() + len * dt);
             context.setStepCount(context.getStepCount() + len);
             steps -= len;
-            // (OpenMM's arrays are not the loop's: its atoms are reordered - and its molecules wrapped - on the steps
-            // taken directly)
+            // OpenMM's arrays are not the native loop's: for the loop, OpenMM's atoms are reordered (and molecules
+            // wrapped) only on direct steps.
             if (!native) {
                 cu.reorderAtoms();
                 if (cu.getAtomsWereReordered()) {
@@ -1420,7 +1412,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
                     nat.chain = false;
                 }
             }
-            // (as the run's last step would have left it: OmmForce.cu)
+            // as the run's last step would have left it (OmmForce.cu)
             for (OmmLink* l : shared->links) *l->seenReorder = cu.getStepsSinceReorder() - 1;
             stepNow = context.getStepCount();
             if (tuning) {
@@ -1431,36 +1423,36 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
             }
             continue;
         } else {
-            // (a step on OpenMM's arrays: the next graph re-sorts)
+            // a step on OpenMM's arrays: the next graph re-sorts
             baroCatchUp(context, st); nativeOut(gs); nat.chain = false;
-            // (a move due in a call that ends before any graph - a parameter or positions set every step or two:
-            // OpenMM's barostat makes it)
+            // A move due in a call that ends before any graph (e.g. parameters or positions set every step or two) is
+            // made by OpenMM's barostat.
             if (dev && sinceMove == baroFreq - 1 && warm + steps <= 2) {
                 bool invalid = false;
                 for (int s = 0; s < baroFreq; s++) baro->updateContextState(context, invalid);
                 sinceMove = -1;
             }
             oneStep(context, integ, st, 0, false); ommAdvance<<<1, 1, 0, st>>>(stepCount, ctxStep, 1);
-            // (counted from the first step, before the force's engine is there to say it can take the moves)
+            // counted from the first step, before the engine's force exists to confirm it can take the moves
             if (devBaroOk && sinceMove < baroFreq - 1) sinceMove++;
             if (baroResync && shared->baroMoved) { baroResync = false; baroCalls = sinceMove = 0; }
             context.setTime(context.getTime() + dt); context.setStepCount(context.getStepCount() + 1); steps--; warm++;
-            // (the box omm's force took on this step)
+            // the box the engine's force took on this step
             context.getPeriodicBoxVectors(seenBox[0], seenBox[1], seenBox[2]);
         }
         cu.reorderAtoms(); if (cu.getAtomsWereReordered()) relabel(st);
-        // (a step taken directly next, so the force sees the reordering)
+        // a direct step comes next, so the force sees the reordering
         if (cu.getAtomsWereReordered()) { warm = 0; nat.chain = false; }
     }
     baroCatchUp(context, st);
-    // (the loop's positions and velocities out without a wait: OpenMM's own work - a State's copies - is on the legacy
-    // default stream, ordered after gs, a blocking stream. Their span, and the force's flags, read every 4 K steps, as
-    // inside a call: with a call of fewer, at the end of the one that gets there)
+    // Copy the loop's positions and velocities out without waiting: OpenMM's own work (a State's copies) is on the
+    // legacy default stream, which is ordered after gs because gs is a blocking stream. Their span and the force's
+    // flags are read every 4 K steps, as inside a call; with shorter calls, at the end of the call that reaches it.
     if (nat.live) { nativeOut(gs); spanDue = true; }
-    // (a long call's wait costs it nothing)
+    // a long call can afford the wait
     const bool due = sinceCheck >= 4 * K || launches == 0 || !graphable || warm < 2 || steps0 >= 4 * K;
     if (big.ncomp || grid.NC) { CK(cudaStreamSynchronize(st)); CK(cudaStreamSynchronize(gs)); checkBig(); }
-    if (grid.NC) {   // (a solve's pairs: two more where the tail ran in over a tenth of this call's steps)
+    if (grid.NC) {   // give a solve two more pass pairs if its tail ran in over a tenth of this call's steps
         int tl[2]; CK(cudaMemcpy(tl, grid.tail, 8, cudaMemcpyDeviceToHost)); bool more = false;
         for (int ph = 0; ph < 2; ph++) {
             if (gridSteps >= 50 && (tl[ph] - gridTail[ph]) * 10 > gridSteps && grid.P[ph] < OMM_GRIDW - 3) {
@@ -1483,7 +1475,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
                     warm = 0;
                 }
             }
-        }   // (as in the loop: graphs hold the old lists)
+        }   // as in the loop: graphs hold the old lists
     }
     devCtx = ctx0 + steps0; devNoise = noise0 + steps0;
 }

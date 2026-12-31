@@ -1,26 +1,24 @@
-"""The CPU neighbor list built by libOpenMMOptCPU (cpu/OmmCpu.cpp) against OpenMM's own build: forces, then speed.
+"""Compare the CPU neighbor list built by libOpenMMOptCPU (cpu/OmmCpu.cpp) with OpenMM's own build: forces, then speed.
 
   python -u cpu/fastlist_check.py --lib=PATH/libOpenMMOptCPU.so [--systems=dhfr,dhfr-npt,dhfr-nopbc,dhfr-dodec]
          [--threads=8] [--steps=2000] [--seconds=8] [--amber-suite=DIR] [--speed-only] [--check-only]
 
-Run from the openmm-opt checkout (tests/systems.py builds the systems as the benchmarks do: 0.9 nm cutoff, PME at
-5e-4, HBonds, hydrogen mass 1.5 amu, LangevinMiddleIntegrator at 4 fs, 300 K). OPENMM_CPU_THREADS is set to --threads
-before any Context, so the CPU PME's own thread pool (which otherwise takes every core) uses the same count.
+Run from the openmm-opt checkout. Systems come from tests/systems.py (0.9 nm cutoff, PME at 5e-4, HBonds, hydrogen
+mass 1.5 amu, LangevinMiddleIntegrator at 4 fs, 300 K). OPENMM_CPU_THREADS is set to --threads before any Context so
+the CPU PME thread pool uses the same count.
 
-The library is installed before any Context, so every CPU Context runs its kernel; ommCpuSetFastList(0) makes it
-build with OpenMM's code (CpuNeighborList::computeNeighborList) instead, on the same rebuild test. Systems:
-  dhfr, apoa1, ... (tests/systems.py)  as built there; NVT
-  NAME-npt                             with a MonteCarloBarostat (1 bar, every 25 steps): the box changes
-  NAME-nopbc                           NonbondedForce CutoffNonPeriodic, no box: the non-periodic grid
-  water-dodec                          TIP3P in a rhombic dodecahedron (triclinic): OpenMM's build (the fallback)
-  water-small                          TIP3P in a 3 nm cube, narrower than the build here takes: OpenMM's build
+ommCpuSetFastList(0) makes the library build the list with OpenMM's CpuNeighborList::computeNeighborList instead.
+Systems:
+  dhfr, apoa1, ... (tests/systems.py)  NVT
+  NAME-npt                             with a MonteCarloBarostat (1 bar, every 25 steps), so the box changes
+  NAME-nopbc                           CutoffNonPeriodic, no box
+  water-dodec                          TIP3P in a rhombic dodecahedron; triclinic, so OpenMM's build is used
+  water-small                          TIP3P in a 3 nm cube, too small for this build, so OpenMM's build is used
 
-Check, per system: a Context on the list here runs --steps steps in 4 parts; after each, its forces and energy against
-a fresh Context built with OpenMM's code at the same positions and box. A pair missing from either list shows as a
-force difference far above float rounding (~1e-7 relative: the two lists hold the pairs in different orders, so the
-sums round differently).
-Speed, per system: one Context, the list here and OpenMM's build in turn (each 300 untimed steps, then --seconds
-timed), twice each."""
+Check: --steps steps in 4 parts; after each, forces and energy are compared with a fresh Context using OpenMM's list
+at the same positions and box. A missing pair shows as a force difference far above float rounding (~1e-7 relative,
+since the lists order pairs differently).
+Speed: one Context alternating between the two lists (300 untimed steps, then --seconds timed), twice each."""
 import argparse, ctypes, os, sys, time
 import numpy as np
 
@@ -42,7 +40,7 @@ import systems
 lib = ctypes.CDLL(os.path.abspath(a.lib))
 err = ctypes.create_string_buffer(1024)
 if lib.ommCpuInstall(err, len(err)): sys.exit(err.value.decode())
-lib.ommCpuSetProlate(0)     # OpenMM's own NonbondedForce kernel in both arms: this checks the list, not the split
+lib.ommCpuSetProlate(0)     # use OpenMM's NonbondedForce kernel in both arms so only the list differs
 def fast(on): lib.ommCpuSetFastList(1 if on else 0)
 def stats(reset):
     sec, n = ctypes.c_double(), ctypes.c_longlong()
@@ -106,8 +104,7 @@ for name in a.systems.split(','):
     periodic = box is not None
     fast(True)
     c, integ = context(system, pos, box)
-    # a freshly built water box is minimized to convergence: after 200 iterations it can still blow up at 4 fs, with
-    # OpenMM's own list too (one seed in four within 500 steps)
+    # Minimize freshly built water boxes to convergence; 200 iterations can still leave them unstable at 4 fs.
     mm.LocalEnergyMinimizer.minimize(c, 10, 0 if name.startswith('water-') else 200)
     c.setVelocitiesToTemperature(300 * u.kelvin, 1)
     print(f'{name}: {system.getNumParticles()} atoms, OpenMM {mm.__version__} CPU, {a.threads} threads', flush=True)

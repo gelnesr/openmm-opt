@@ -1,6 +1,6 @@
-// openmm-opt CPU: the neighbor list build (cpu/OmmCpu.cpp's header comment describes it), shared by the forces kernel
-// (OpenMM's list) and the prolate nonbonded kernel (its own list, with the reach by role). Internal: everything here
-// has internal linkage, one copy per source file.
+// Neighbor list build for the CPU platform (described in cpu/OmmCpu.cpp). Used by the forces kernel to fill OpenMM's
+// list and by the prolate nonbonded kernel for its own list with per-role cutoffs. Everything here has internal
+// linkage, so each source file gets its own copy.
 #pragma once
 #include "openmm/Vec3.h"
 #include "openmm/internal/ThreadPool.h"
@@ -17,9 +17,9 @@ namespace {
 using namespace OpenMM;
 using std::vector;
 
-// --- reaching members OpenMM keeps private. An explicit template instantiation may name a private member (C++
-// [temp.explicit]); the friend it defines hands the member pointer out. The layout is the installed header's, which
-// is the one the CPU platform was built with.
+// Access to CpuNeighborList's private members. An explicit template instantiation may name a private member
+// (C++ [temp.explicit]), and the friend it defines returns the member pointer. This relies on the installed header
+// matching the one the CPU platform was built with.
 template<typename Tag, typename Tag::type M> struct Rob { friend typename Tag::type get(Tag) { return M; } };
 #define OMM_ROB(TAG, CLASS, TYPE, MEMBER) \
     struct TAG { typedef TYPE CLASS::*type; friend type get(TAG); }; \
@@ -30,30 +30,28 @@ OMM_ROB(NlExclusions, CpuNeighborList, vector<vector<CpuNeighborList::BlockExclu
 OMM_ROB(NlDense, CpuNeighborList, bool, dense)
 OMM_ROB(NlNumAtoms, CpuNeighborList, int, numAtoms)
 
-// --- the build
 struct FastList {
     typedef CpuNeighborList::BlockExclusionMask Mask;
-    // exclusions, flat: excl[exclStart[a]..exclStart[a+1]) are the atoms a must skip
+    // Flat exclusions: excl[exclStart[a]..exclStart[a+1]) are the atoms a must skip.
     vector<int> exclStart, excl;
-    // per build
+    // Per-build scratch.
     vector<unsigned long long> keys;
     vector<float> P;                    // positions, in the box when periodic
-    vector<float> X, Y, Z;              // positions in sorted order, padded to whole blocks (padding far away)
+    vector<float> X, Y, Z;              // positions in sorted order, padded to whole blocks with far-away atoms
     vector<float> bc, bh;               // per block: center and half extents (3 each)
     vector<float> hmax, tmp;            // per block: largest half extent
-    vector<char> isBig;                 // blocks wider than hcap: not in the grid, tested against all by minimum image
+    vector<char> isBig;                 // blocks wider than hcap: kept out of the grid, tested by minimum image
     vector<int> big, cellStart, cellOf;
     vector<float> ec, eh;               // grid entries in cell order: center, half extents (3 each)
-    vector<int> eb;                     //   and block, increasing within a cell
-    vector<vector<int> > where;         // per thread: where[atom] = its place in the block's list, or -1
+    vector<int> eb;                     // grid entries' block index, increasing within a cell
+    vector<vector<int> > where;         // per thread: where[atom] = index in the current block's list, or -1
     std::atomic<int> next{0};
-    // the build's parameters, for the blocks
     int n, bs, nc[3];
     float R, R2, hcap, L[3], invL[3], origin[3], cs[3], inv[3];
     bool periodic;
     const int* sorted;
-    // reach by role: a pair reaches R only if both its atoms are flagged (lj), else Rc (shorter). F: the flags in
-    // sorted order (1/0), padded with 0; without flags every atom is flagged (one reach, R)
+    // Per-role cutoff: a pair uses R only if both atoms are flagged (lj), otherwise the shorter Rc. F holds the flags
+    // in sorted order (1/0), padded with 0. Without flags every atom is flagged and R applies to all pairs.
     vector<float> F;
     float RC2;
 
@@ -65,8 +63,8 @@ struct FastList {
         for (int i = 0; i < na; i++) std::copy(ex[i].begin(), ex[i].end(), excl.begin() + exclStart[i]);
     }
 
-    // block c's atoms against block b's (count of them), c's shifted by sh (or each pair to its nearest image):
-    // c's atoms within reach of any of b's join b's list (the reach: R for two flagged atoms, else Rc)
+    // Test block c's atoms against block b's `count` atoms, with c shifted by sh (or, if nearest, each pair taken to
+    // its nearest image). Atoms of c within reach of any atom of b are added to b's list.
     template<int BS>
     inline void test(int b, int count, const float* bx, const float* by, const float* bz, int c, float shx, float shy,
                      float shz, bool nearest, vector<int>& list, vector<Mask>& masks, vector<int>& pos) {
@@ -92,7 +90,7 @@ struct FastList {
                 }
         for (int j = 0; j < BS; j++) {
             int si = c*BS + j;
-            if (!(m[j] < 0) || si >= n) continue;           // (padding atoms sit far away; never listed)
+            if (!(m[j] < 0) || si >= n) continue;           // padding atoms are never listed
             int atom = sorted[si];
             pos[atom] = (int) list.size();
             list.push_back(atom);
@@ -101,10 +99,9 @@ struct FastList {
         }
     }
 
-    // block c against block b where c is not reached through the grid (one of them is wide): the nearest image of
-    // c's center. Where both blocks fit within half the box along every axis, that image is the only one in which
-    // any pair can come within R (R + both half extents < L/2), so the boxes are tested in it and the atoms with its
-    // shift; otherwise each atom pair is taken to its own nearest image.
+    // Test block c against block b outside the grid (one of them is wide), using the nearest image of c's center.
+    // If R plus both half extents is under L/2 on every axis, that image is the only one where a pair can be within
+    // R, so one shift is used; otherwise each atom pair is taken to its own nearest image.
     template<int BS>
     inline void pairByImage(int b, int count, const float* bx, const float* by, const float* bz, const float* cb,
                             const float* hb, int c, vector<int>& list, vector<Mask>& masks, vector<int>& pos) {
@@ -131,15 +128,15 @@ struct FastList {
         masks.clear();
         const float* bx = &X[first]; const float* by = &Y[first]; const float* bz = &Z[first];
         const float* cb = &bc[3*b]; const float* hb = &bh[3*b];
-        if (isBig[b]) {                                     // a wide block: every block up to it
+        if (isBig[b]) {                                     // a wide block is tested against every block up to it
             for (int c = 0; c <= b; c++) pairByImage<BS>(b, count, bx, by, bz, cb, hb, c, list, masks, pos);
             return;
         }
-        for (int c : big) {                                 // and the wide blocks before this one
+        for (int c : big) {                                 // wide blocks before this one
             if (c > b) break;
             pairByImage<BS>(b, count, bx, by, bz, cb, hb, c, list, masks, pos);
         }
-        // grid cells whose blocks may come within R of this one; a cell past the box is reached through a shift
+        // Visit grid cells whose blocks may come within R of this one; cells outside the box are wrapped with a shift.
         int z0 = (int) std::floor((cb[2]-R-hb[2]-hcap-origin[2])*inv[2]), z1 = (int) std::floor((cb[2]+R+hb[2]+hcap-origin[2])*inv[2]);
         int y0 = (int) std::floor((cb[1]-R-hb[1]-hcap-origin[1])*inv[1]), y1 = (int) std::floor((cb[1]+R+hb[1]+hcap-origin[1])*inv[1]);
         if (!periodic) { z0 = std::max(z0, 0); z1 = std::min(z1, nc[2]-1); y0 = std::max(y0, 0); y1 = std::min(y1, nc[1]-1); }
@@ -160,7 +157,7 @@ struct FastList {
                 int x0 = (int) std::floor((cb[0]-ext-origin[0])*inv[0]), x1 = (int) std::floor((cb[0]+ext-origin[0])*inv[0]);
                 if (!periodic) { x0 = std::max(x0, 0); x1 = std::min(x1, nc[0]-1); }
                 const int row = (wz*nc[1] + wy)*nc[0];
-                // the cells x0..x1 of this row: one run of entries, or two where the row wraps
+                // Cells x0..x1 of this row are one run of entries, or two if the row wraps.
                 for (int start = x0; start <= x1; ) {
                     int wx = start; float shx = 0;
                     if (periodic) { int w = (int) std::floor((float) start/nc[0]); wx = start - w*nc[0]; shx = w*L[0]; }
@@ -196,8 +193,8 @@ struct FastList {
         for (int atom : list) pos[atom] = -1;
     }
 
-    // the list for blocks of nl's size (4 or 8; false: another, left to the caller) within cutoff - or, given lj
-    // (a flag per atom), within cutoff of two flagged atoms and cutoffOther (shorter) of any other pair
+    // Build nl for pairs within cutoff. Given lj (one flag per atom), pairs of two flagged atoms use cutoff and all
+    // others use the shorter cutoffOther. Returns false if nl's block size is not 4 or 8.
     bool build(CpuNeighborList& nl, int numAtoms, const float* posq, const Vec3* box, bool isPeriodic, float cutoff,
                ThreadPool& threads, const char* lj = nullptr, float cutoffOther = 0) {
         n = numAtoms; bs = nl.getBlockSize(); R = cutoff; R2 = R*R; periodic = isPeriodic;
@@ -206,8 +203,8 @@ struct FastList {
         const int numBlocks = (n + bs - 1)/bs;
         const int nThreads = threads.getNumThreads();
 
-        // positions: in the box when periodic (the grid's cells cover [0, L) only). The platform wraps posq when its
-        // isPeriodic is set; wrapped here too, so a caller that leaves it unset still gets every pair
+        // Wrap positions into [0, L) when periodic, since the grid only covers that range. This does not rely on
+        // the platform having wrapped posq.
         P.resize(3*(size_t) n);
         for (int d = 0; d < 3; d++) L[d] = periodic ? (float) box[d][d] : 0;
         for (int i = 0; i < n; i++)
@@ -215,7 +212,7 @@ struct FastList {
                 float v = posq[4*i+d];
                 if (periodic) {
                     v -= L[d]*std::floor(v/L[d]);
-                    if (!(v >= 0 && v < L[d])) v = 0;     // (a value just under L can round up to it)
+                    if (!(v >= 0 && v < L[d])) v = 0;     // a value just under L can round up to L
                 }
                 P[3*i+d] = v;
             }
@@ -223,8 +220,8 @@ struct FastList {
         for (int i = 1; i < n; i++)
             for (int d = 0; d < 3; d++) { float v = P[3*i+d]; lo[d] = std::min(lo[d], v); hi[d] = std::max(hi[d], v); }
 
-        // atom order: OpenMM's (CpuNeighborList: hilbert_c2i(3, 8, ...) over a cube of the largest span / 255, ties
-        // by index)
+        // Atom order matches CpuNeighborList: hilbert_c2i(3, 8, ...) over bins of the largest span / 255, ties by
+        // index.
         keys.resize(n);
         float binWidth = std::max(std::max(hi[0]-lo[0], hi[1]-lo[1]), hi[2]-lo[2])/255.0f;
         float invBin = 1.0f/binWidth;
@@ -248,7 +245,7 @@ struct FastList {
             F[i] = lj ? (lj[a] ? 1.0f : 0.0f) : 1.0f;
         }
 
-        // blocks: center, half extents; the widest 1% (Hilbert jumps) are tested apart
+        // Block centers and half extents. The widest 1% (Hilbert curve jumps) are handled outside the grid.
         bc.resize(3*numBlocks); bh.resize(3*numBlocks); hmax.resize(numBlocks);
         for (int b = 0; b < numBlocks; b++) {
             int first = b*bs, count = std::min(bs, n-first);
@@ -268,7 +265,7 @@ struct FastList {
         big.clear();
         for (int b = 0; b < numBlocks; b++) if (hmax[b] > hcap) { isBig[b] = 1; big.push_back(b); }
 
-        // grid over block centers: cells about R/2 across, coarser if that would make far more cells than blocks
+        // Grid over block centers: cells about R/2 across, coarser if that would give far more cells than blocks.
         for (int d = 0; d < 3; d++) {
             if (periodic) { L[d] = (float) box[d][d]; origin[d] = 0; }
             else { L[d] = std::max(hi[d]-lo[d], 1e-3f); origin[d] = lo[d]; }
@@ -284,12 +281,12 @@ struct FastList {
         }
         for (int d = 0; d < 3; d++) {
             cs[d] = L[d]/nc[d]; inv[d] = 1.0f/cs[d];
-            // a block reaches R + its half extent + hcap from its center: the cells it visits along an axis must not
-            // wrap onto themselves (each block in reach, at one image); a box narrower than that takes every block by
-            // its nearest image (slow, but only a small box is that narrow)
+            // A block reaches R + its half extent + hcap from its center. The cells it visits along an axis must not
+            // wrap onto themselves, so each block is seen at only one image. Narrower boxes fall back to testing
+            // every block by nearest image, which is slow but only happens for small boxes.
             if (periodic && 2*(R + 2*hcap) + 2*cs[d] > L[d]) narrow = true;
         }
-        if (narrow) {               // too narrow for the grid: every block against every block before it, by image
+        if (narrow) {               // too narrow for the grid: test all earlier blocks by nearest image
             std::fill(isBig.begin(), isBig.end(), 1);
             big.clear();
             for (int b = 0; b < numBlocks; b++) big.push_back(b);
@@ -310,7 +307,7 @@ struct FastList {
         ec.resize(3*numEntries); eh.resize(3*numEntries); eb.resize(numEntries);
         {
             vector<int> fill(cellStart.begin(), cellStart.end()-1);
-            for (int b = 0; b < numBlocks; b++) {         // in block order, so each cell's entries increase
+            for (int b = 0; b < numBlocks; b++) {         // block order keeps each cell's entries increasing
                 if (cellOf[b] < 0) continue;
                 int e = fill[cellOf[b]]++;
                 for (int d = 0; d < 3; d++) { ec[3*e+d] = bc[3*b+d]; eh[3*e+d] = bh[3*b+d]; }
@@ -318,7 +315,7 @@ struct FastList {
             }
         }
 
-        // the list
+        // Fill the list.
         vector<int>& sortedOut = nl.*get(NlSorted());
         vector<vector<int> >& nbrs = nl.*get(NlNeighbors());
         vector<vector<Mask> >& excls = nl.*get(NlExclusions());
@@ -330,9 +327,8 @@ struct FastList {
         excls.resize(numBlocks);
         if ((int) where.size() < nThreads) where.resize(nThreads);
         next = 0;
-        // Each thread takes runs of blocks and builds a block's list in its own buffers, then copies it in once: the
-        // lists' vectors sit side by side in the list object, and growing them from several threads at once shares
-        // cache lines between the threads (most of this loop's time when they did).
+        // Each thread builds a block's list in its own buffers and copies it in once. The per-block vectors sit side
+        // by side in the list object, so growing them from several threads would share cache lines.
         const int chunk = 8;
         threads.execute([&] (ThreadPool&, int t) {
             vector<int>& pos = where[t];
@@ -352,7 +348,7 @@ struct FastList {
         });
         threads.waitForThreads();
 
-        // padding atoms fill the last block (as OpenMM's build)
+        // Padding atoms fill the last block, as in OpenMM's build.
         int numPadding = numBlocks*bs - n;
         if (numPadding > 0) {
             const Mask mask = (Mask) ((~0) << (bs - numPadding));

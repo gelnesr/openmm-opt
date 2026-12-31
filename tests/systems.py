@@ -1,14 +1,14 @@
-"""The benchmark systems, built the same way for omm's exporter and for the OpenMM harness.
+"""The benchmark systems, built the same way for every harness.
 
-  dhfr, apoa1          OpenMM's own benchmark PDBs with amber14 + TIP3P (DHFR's in tests/data, from OpenMM's
-                       examples/benchmarks, MIT; ApoA1's, 9 MB, from an OpenMM install's share/openmm/examples/benchmarks)
-  jac, cellulose, stmv the Amber20 benchmark suite's PME systems (https://ambermd.org/Amber20_Benchmark_Suite.tar.gz:
-                       PME/Topologies/<name>.prmtop, PME/Coordinates/<name>.inpcrd under --amber-suite), as OpenMM's
-                       benchmark.py builds them (amber20-dhfr, amber20-cellulose, amber20-stmv)
-  dhfr-dodec, dhfr-octa DHFR (5dfr_minimized.pdb) solvated by OpenMM's Modeller in a rhombic dodecahedron and a truncated
-                       octahedron (1 nm padding, 0.15 M NaCl): triclinic boxes, in OpenMM's reduced form - built once and
-                       kept beside the other systems (~/.cache/omm-systems/<name>.pdb), so every run takes the same one
-Every system: PME, HBonds (or the constraints passed); hmass (amu) repartitions hydrogen mass as benchmark.py does (1.5 with its 4 fs step).
+  dhfr, apoa1           OpenMM's benchmark PDBs with amber14 + TIP3P (DHFR's is in tests/data, from OpenMM's
+                        examples/benchmarks, MIT; ApoA1's is read from an OpenMM install's share/openmm/examples/benchmarks)
+  jac, cellulose, stmv  the Amber20 benchmark suite's PME systems (https://ambermd.org/Amber20_Benchmark_Suite.tar.gz,
+                        PME/Topologies/<name>.prmtop and PME/Coordinates/<name>.inpcrd under --amber-suite), built as
+                        OpenMM's benchmark.py builds them
+  dhfr-dodec, dhfr-octa DHFR solvated by OpenMM's Modeller in a rhombic dodecahedron and a truncated octahedron
+                        (1 nm padding, 0.15 M NaCl), giving triclinic boxes. Each is built and relaxed once and cached
+                        in ~/.cache/omm-systems/<name>.pdb so every run uses the same coordinates.
+Every system uses PME and HBonds (or the constraints passed). hmass (amu) repartitions hydrogen mass as benchmark.py does.
 """
 import os, sys
 import openmm as mm, openmm.app as app, openmm.unit as u
@@ -16,7 +16,7 @@ import openmm as mm, openmm.app as app, openmm.unit as u
 AMBER = {'jac': 'JAC', 'cellulose': 'Cellulose', 'stmv': 'STMV'}
 
 def bench(fname):
-    """one of OpenMM's benchmark PDBs: tests/data first (DHFR's are kept there), then OpenMM's install (conda's has none)"""
+    """Path to one of OpenMM's benchmark PDBs: tests/data first, then the OpenMM install."""
     for d in (os.path.join(os.path.dirname(os.path.abspath(__file__)), 'data'), os.path.join(sys.prefix, 'share/openmm/examples/benchmarks')):
         if os.path.exists(os.path.join(d, fname)): return os.path.join(d, fname)
     raise SystemExit(f'{fname}: not in tests/data or {sys.prefix}/share/openmm/examples/benchmarks (OpenMM source: examples/benchmarks)')
@@ -24,7 +24,7 @@ NAMES = ('dhfr', 'apoa1', 'dhfr-dodec', 'dhfr-octa') + tuple(AMBER)
 SHAPES = {'dhfr-dodec': 'dodecahedron', 'dhfr-octa': 'octahedron'}
 
 def make(name, cutoff, tol, hmass=None, amber_suite=None, constraints=app.HBonds):
-    """(system, positions, box vectors) - the system's NonbondedForce as built (dispersion correction left to the caller)"""
+    """Return (system, positions, box vectors). The dispersion correction is left as built; callers set it."""
     hm = None if hmass is None else hmass * u.amu
     if name in AMBER:
         if amber_suite is None: raise SystemExit(f'{name}: pass --amber-suite (the extracted Amber20_Benchmark_Suite directory)')
@@ -43,8 +43,8 @@ def make(name, cutoff, tol, hmass=None, amber_suite=None, constraints=app.HBonds
             pdb = app.PDBFile(bench('5dfr_minimized.pdb'))
             m = app.Modeller(pdb.topology, pdb.positions)
             m.addSolvent(ff, boxShape=SHAPES[name], padding=1.0 * u.nanometer, ionicStrength=0.15 * u.molar)
-            # (relaxed with stock OpenMM - minimised, 10 ps at 300 K - so its forces are an equilibrated system's, as the
-            # other benchmarks' are: freshly placed water's close contacts are not what a comparison should be made on)
+            # Minimise and run 10 ps at 300 K so the cached system is equilibrated like the other benchmarks,
+            # without the close contacts of freshly placed water.
             s = ff.createSystem(m.topology, nonbondedMethod=app.PME, nonbondedCutoff=0.9 * u.nanometer, constraints=app.HBonds)
             integ = mm.LangevinMiddleIntegrator(300, 1, 0.002); integ.setRandomNumberSeed(1)
             c = mm.Context(s, integ, mm.Platform.getPlatformByName('CUDA'), {'Precision': 'mixed'}); c.setPositions(m.positions)

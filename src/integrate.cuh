@@ -3,22 +3,22 @@
 //   v += dt f/m;  constrain v
 //   x' = x + v dt/2;  v = a v + sqrt(kT (1 - a^2)/m) N(0,1);  x' += v dt/2     (a = exp(-gamma dt))
 //   constrain x' (against x);  v += (x'_constrained - x'_unconstrained)/dt;  x = x'
-// (the thermostatted v is kept: v = (x' - x)/dt would average the velocities either side of the kick and cool the
-// system to half its temperature - which is how it showed)
+// The thermostatted v is kept: v = (x' - x)/dt would average the velocities on either side of the kick and cool the
+// system to half its temperature.
 //   remove the centre-of-mass momentum (OpenMM's CMMotionRemover, every step)
-// Constraints: clusters (a water; a heavy atom with its hydrogens) of up to 4 atoms and 3 constraints, a thread a
-// cluster. Velocities: the constraint equations are linear, so each cluster's (up to 3x3) system is solved exactly,
-// once. Positions: SETTLE for a water (analytic, Miyamoto & Kollman 1992, as GROMACS and OpenMM), iterated SHAKE to a
-// relative tolerance for the rest. (Iterated RATTLE and SHAKE on every cluster were 41 + 30 us a step on DHFR.) Random
-// numbers: Philox-4x32-10 counter-based on (seed, atom, step) - no state, so a captured graph replays correctly.
+// Constraints: clusters (a water, or a heavy atom with its hydrogens) of up to 4 atoms and 3 constraints, one thread per
+// cluster. Velocities: the constraint equations are linear, so each cluster's (up to 3x3) system is solved exactly.
+// Positions: SETTLE for a water (analytic, Miyamoto & Kollman 1992, as in GROMACS and OpenMM), iterated SHAKE to a
+// relative tolerance for the rest. Random numbers: counter-based Philox-4x32-10 on (seed, atom, step), with no state,
+// so a captured graph replays correctly.
 #pragma once
 #include <cuda_runtime.h>
 #include <cstdint>
 
 namespace omm {
 
-// water: atom[0] is the oxygen, atom[1..2] the hydrogens, dOH and dHH its distances (SETTLE); otherwise SHAKE
-// (d2 double: a float's target held SHAKE to ~3e-8 of a length)
+// water: atom[0] is the oxygen, atom[1..2] the hydrogens, dOH and dHH its distances (SETTLE); otherwise SHAKE.
+// d2 is double because a float target would limit SHAKE to ~3e-8 relative accuracy.
 struct Cluster { int atom[4]; int na, nc; int ca[3], cb[3]; double d2[3]; int water; double dOH, dHH; };
 
 __device__ __forceinline__ uint4 philox(uint4 ctr, uint2 key) {
@@ -31,8 +31,8 @@ __device__ __forceinline__ uint4 philox(uint4 ctr, uint2 key) {
     }
     return ctr;
 }
-// three standard normals by Box-Muller in single precision (the noise needs to be Gaussian, not to 1e-16; in double the
-// logarithms and sines were most of the step kernel)
+// Three standard normals by Box-Muller in single precision: the noise only needs to be Gaussian, not accurate to 1e-16,
+// and double-precision logarithms and sines would dominate the step kernel.
 __device__ __forceinline__ double3 gauss3(unsigned seed, int atom, unsigned long long step) {
     uint4 r = philox(
         make_uint4((unsigned)atom, (unsigned)step, (unsigned)(step >> 32), 0x6f6d6du), make_uint2(seed, 0x5eedu));
@@ -43,17 +43,17 @@ __device__ __forceinline__ double3 gauss3(unsigned seed, int atom, unsigned long
     return make_double3(m1 * c1, m1 * s1, m2 * c2);
 }
 
-// (off: a triclinic box's b_x, c_x, c_y)
-// (bn: sqrt(kT (1 - a^2)), the noise's scale before an atom's sqrt(1/m) - the step kernels' per-atom sqrt off the path)
+// off: a triclinic box's b_x, c_x, c_y.
+// bn: sqrt(kT (1 - a^2)), the noise scale before an atom's sqrt(1/m), precomputed to keep a sqrt out of the per-atom path.
 struct IntegratorConsts {
     double dt, inv_dt, a, kT, L[3], invL[3]; unsigned seed; float tol; double off[3]; double bn;
 };
 __constant__ IntegratorConsts IC;
 
-// (a double divide was a quarter of the step kernel's instructions)
+// multiplies by the inverse length to avoid a costly double divide
 __device__ __forceinline__ double wrapd(double d, int k) { return d - IC.L[k] * rint(d * IC.invL[k]); }
-// a displacement's nearest image, OpenMM's z-then-y-then-x reduction (a triclinic box's; a rectangular one's is
-// wrapd's)
+// A displacement's nearest image by OpenMM's z, then y, then x reduction (triclinic; for a rectangular box this equals
+// wrapd per component).
 __device__ __forceinline__ double3 wrapv(double x, double y, double z) {
     double s = rint(z * IC.invL[2]); z -= s * IC.L[2]; y -= s * IC.off[2]; x -= s * IC.off[1];
     s = rint(y * IC.invL[1]); y -= s * IC.L[1]; x -= s * IC.off[0];
@@ -66,8 +66,8 @@ __global__ void kick(int n, const float4* f, const double* invm, double3* v) {
     float4 g = f[i]; double3 u = v[i];
     u.x += IC.dt * g.x * w; u.y += IC.dt * g.y * w; u.z += IC.dt * g.z * w; v[i] = u;
 }
-// the velocity constraints exactly: corrections v_a += w_a sum_l g_l s_la r_l (s_la = +1 at p_l, -1 at q_l, r_l = x_p -
-// x_q) with r_k . (v'_pk - v'_qk) = 0 for every k - a linear system of at most 3, by Cramer's rule
+// Exact velocity constraints: corrections v_a += w_a sum_l g_l s_la r_l (s_la = +1 at p_l, -1 at q_l, r_l = x_p - x_q)
+// such that r_k . (v'_pk - v'_qk) = 0 for every k; a linear system of at most 3, solved by Cramer's rule.
 __global__ void constrainVelocities(int nc, const Cluster* cl, const double3* x, const double* invm, double3* v) {
     int c = blockIdx.x * blockDim.x + threadIdx.x; if (c >= nc) return;
     Cluster C = cl[c];
@@ -139,7 +139,7 @@ __device__ void settle(const Cluster& C, const double3* x, const double* invm, d
     b0 = wrapv(b0.x, b0.y, b0.z); c0 = wrapv(c0.x, c0.y, c0.z);
     double3 b1 = sub(B1, A1), c1 = sub(C1, A1);
     b1 = wrapv(b1.x, b1.y, b1.z); c1 = wrapv(c1.x, c1.y, c1.z);
-    // the H's images (a water split by the box keeps them)
+    // the hydrogens' periodic image shifts, so a water split by the box stays split the same way
     const double3 sB = sub(sub(B1, A1), b1), sC = sub(sub(C1, A1), c1);
     // new centre of mass, relative to A1; the new positions relative to it
     double3 com = make_double3((mH * (b1.x + c1.x)) / M, (mH * (b1.y + c1.y)) / M, (mH * (b1.z + c1.z)) / M);
@@ -170,7 +170,7 @@ __device__ void settle(const Cluster& C, const double3* x, const double* invm, d
     xp[C.atom[1]] = add(back(xb3d, yb3d, zb3d), sB);
     xp[C.atom[2]] = add(back(xc3d, yc3d, zc3d), sC);
 }
-// SETTLE and SHAKE on a cluster's own registers (stepUnits): x0 the old positions, w the inverse masses, xp in/out
+// SETTLE and SHAKE on a cluster's registers (stepUnits): x0 the old positions, w the inverse masses, xq in/out.
 __device__ void settleLocal(const Cluster& C, const double3* x0, const double* w, double3* xq) {
     const double mO = 1 / w[0], mH = 1 / w[1], M = mO + 2 * mH;
     const double rc = 0.5 * C.dHH, h = sqrt(C.dOH * C.dOH - rc * rc), ra = 2 * mH * h / M, rb = h - ra;
@@ -184,7 +184,7 @@ __device__ void settleLocal(const Cluster& C, const double3* x0, const double* w
     auto wr = [](double3 p) { return wrapv(p.x, p.y, p.z); };
     double3 b0 = wr(sub(x0[1], x0[0])), c0 = wr(sub(x0[2], x0[0]));
     double3 A1 = xq[0], b1 = wr(sub(xq[1], A1)), c1 = wr(sub(xq[2], A1));
-    // the H's images (a water split by the box keeps them)
+    // the hydrogens' periodic image shifts, so a water split by the box stays split the same way
     const double3 sB = sub(sub(xq[1], A1), b1), sC = sub(sub(xq[2], A1), c1);
     double3 com = make_double3((mH * (b1.x + c1.x)) / M, (mH * (b1.y + c1.y)) / M, (mH * (b1.z + c1.z)) / M);
     double3 a1 = make_double3(-com.x, -com.y, -com.z), bb1 = sub(b1, com), cc1 = sub(c1, com);
@@ -258,7 +258,7 @@ __global__ void constrainPositions(int nc, const Cluster* cl, const double3* x, 
     }
     for (int a = 0; a < C.na; a++) xp[C.atom[a]] = pr[a];
 }
-// v += (x'_c - x'_u)/dt, x = x'_c, the float copy the forces read; and the momentum sum for the centre-of-mass removal
+// v += (x'_c - x'_u)/dt, x = x'_c, the float copy the forces read, and the momentum sum for centre-of-mass removal.
 __global__ void finish(int n, double3* x, const double3* xp, const double3* xu, double3* v, const double* mass,
     const double* q, float4* posq, double* mom, unsigned long long* step) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -292,19 +292,17 @@ __global__ void kinetic(int n, const double3* v, const double* mass, double* ke)
     if ((threadIdx.x & 31) == 0) atomicAdd(ke, e);
 }
 
-// The whole integration step in one kernel, a thread a UNIT - a water (O, H, H: SETTLE), a STAR (a centre atom, local
-// 0, and up to three atoms bonded to it, locals 1..3: SHAKE), or an atom on its own:
-//   v -= P_prev / M (the centre-of-mass removal of the step before);  v += dt (f + f_slot)/m;  the velocity constraints
+// The whole integration step in one kernel, per UNIT: a water (O, H, H: SETTLE), a STAR (a centre atom, local 0, and up
+// to three atoms bonded to it, locals 1..3: SHAKE), or a single atom:
+//   v -= P_prev / M (the previous step's centre-of-mass removal);  v += dt (f + f_slot)/m;  the velocity constraints
 //   (exactly: a linear system of at most 3);  the drift with the thermostat;  SETTLE or SHAKE;  v += (x'_c - x'_u)/dt;
 //   x = x';  the float copy;  this step's momentum into P_next;  the flags for the next step's relist and the drift.
-// Every array index is a compile-time constant (the bond pairs of each shape are fixed; loops unrolled to 4 under a
-// predicate): indexed by values read from memory, the arrays were 704 bytes of local memory a thread and the kernel
-// 66 us on ApoA1.
-// the fused step's units, compact: a unit's atoms and its shape - one of a few tens (a water; a star of each bond
-// length and mass) in a table every warp has in cache - where a Cluster a unit and an inverse mass an atom were 30 and
-// 8 bytes an atom of a kernel bound by the bytes it moves
-struct Unit { int atom[4]; int shape; };   // (atoms past the unit's count repeat the first: loaded, not used)
-// (m: the atoms' masses, 0 where w is; sw: sqrt(w) - a double divide and a double sqrt an atom a step, precomputed)
+// Every array index is a compile-time constant (the bond pairs of each shape are fixed; loops are unrolled to 4 under a
+// predicate), because runtime indices would push the arrays into local memory.
+// Units are stored compactly: a unit's atoms plus a shape index into a small table (one entry per water type or star
+// of given bond lengths and masses) that stays in cache, since the kernel is bound by the bytes it moves.
+struct Unit { int atom[4]; int shape; };   // atoms past the unit's count repeat the first: loaded, not used
+// m: the atoms' masses (0 where w is 0); sw: sqrt(w). Both are precomputed to avoid a double divide and sqrt per atom.
 struct UnitShape { int na, nc, water; double d2[3]; double dOH, dHH, w[4], m[4], sw[4]; };
 struct StepArgs {
     int nunits; const Unit* units; const UnitShape* shapes; double3 *x, *v; const float4 *f, *fslot; const int* slotOf;
@@ -317,27 +315,26 @@ struct StepArgs {
     double invM;
     const unsigned long long* step;
     const float4* sortRef; unsigned* driftBits;     // the largest drift since the atoms were sorted into columns
-    int ovCap;                                      // overflow atoms a step at most (past it: a relist)
-    // (fD: a double context's force sums, in f's place)   // the engine in double (stepUnitsD..): its slots' forces,
-    // and the positions it takes, in double
+    int ovCap;                                      // maximum overflow atoms per step (beyond it: a relist)
+    // Double-precision engine (stepUnitsD...): slot forces and positions in double. fD replaces f with a double
+    // context's force sums.
     const double4* fslotD = nullptr; double4* posqD = nullptr; const double4* fD = nullptr;
-    // Nose-Hoover's two passes (stepUnitsKick, stepUnitsRest): the velocities' scale, the kinetic energy's bins
+    // Nose-Hoover's two passes (stepUnitsKick, stepUnitsRest): the velocity scale and the kinetic-energy bins
     const double* nhScale = nullptr; double* keBins = nullptr;
-    // stepUnits: thread t's atom's slot (units[t >> 2].atom[t & 3]'s, ommLaneSlots at a
+    // Slot of thread t's atom (units[t >> 2].atom[t & 3]), filled by ommLaneSlots at each graph's start
     const int* laneSlot = nullptr;
-    // graph's start), so the slot force's load waits on no other; null: slotOf[i]
-    // a position not finite, or past sqrt(far2) from the list's reference: *blown set
+    // so the slot force load depends on no other load; null means use slotOf[i].
+    // A position that is not finite, or farther than sqrt(far2) from the list's reference, sets *blown
     int* blown = nullptr; float far2 = 3e38f;
-    // and the engine given the reference in its place (Nonbonded::checkFlags fails)
+    // and the engine gets the reference position instead (Nonbonded::checkFlags then fails).
 };
 // the bond pairs of a shape: water (0,1) (0,2) (1,2); star (0,1) (0,2) (0,3)
 template <bool WATER> __device__ __forceinline__ int pa(int c) { return WATER ? (c == 2 ? 1 : 0) : 0; }
 template <bool WATER> __device__ __forceinline__ int pb(int c) { return WATER ? (c == 2 ? 2 : c + 1) : c + 1; }
 template <bool WATER, int NC>
 __device__ __forceinline__ void velocityConstraints(const double3* x0, double3* v0, const double* w_) {
-    // in double: in single precision (relative vectors, and SETTLE's) the step lost energy, -1240 to -1580 kJ/mol/ns on
-    // DHFR without a thermostat against +260 to +630 in double (stock OpenMM: +200 Verlet, -45 LangevinMiddle) - and at
-    // the same speed
+    // In double: single precision for the relative vectors (here and in SETTLE) causes a clear energy drift without a
+    // thermostat, at no gain in speed.
     double3 r[NC]; double rhs[NC], M_[NC][NC], w[4];
 #pragma unroll
     for (int a = 0; a < 4; a++) w[a] = w_[a];
@@ -407,13 +404,13 @@ __device__ __forceinline__ void shakeStar(const Cluster& C, const double3* x0, c
         if (done) break;
     }
 }
-// PH 0: the whole Langevin step. Nose-Hoover's two passes, the chain between them (the plugin's ommChain): 1 - the kick
-// and the velocities' constraints alone, the velocities stored and their kinetic energy summed into keBins (PBINS of
-// them); 2 - the rest of the step from those velocities, scaled by *nhScale where the Langevin step has its friction
-// and noise A unit's four atoms on four lanes: lane a loads, kicks, drifts and stores its atom a, and the lanes trade
-// positions and velocities by shuffles so that each runs the unit's constraints (all four the same solve, on the same
-// numbers). One thread a unit left the kernel latency-bound (~2.4 warps an SM on DHFR, each load a wait with nothing
-// else to run); four give the scheduler four times the warps, and each thread's loads are one atom's, not four.
+// PH 0 is the whole Langevin step. Nose-Hoover uses two passes with the chain (the plugin's ommChain) between them:
+// PH 1 does only the kick and velocity constraints, storing the velocities and summing their kinetic energy into keBins
+// (PBINS bins); PH 2 does the rest of the step from those velocities, scaled by *nhScale in place of the Langevin
+// friction and noise.
+// A unit's four atoms sit on four lanes: lane a loads, kicks, drifts and stores atom a, and the lanes exchange positions
+// and velocities by shuffles so each runs the unit's constraints (the same solve on the same numbers). One thread per
+// unit would leave the kernel latency-bound; four lanes give the scheduler four times the warps, each loading one atom.
 __device__ __forceinline__ double3 shfl3(double3 p, int src) {
     return make_double3(
         __shfl_sync(0xffffffffu, p.x, src), __shfl_sync(0xffffffffu, p.y, src), __shfl_sync(0xffffffffu, p.z, src));
@@ -424,15 +421,15 @@ __device__ __forceinline__ double3 pick4(const double3* p, int a) {   // p[a] wi
     for (int k = 1; k < 4; k++) if (a == k) r = p[k];
     return r;
 }
-// L lanes a unit: 4 (above) - or 1 where four a unit would not fit on the GPU at once (Cellulose, STMV: stepLanes), one
-// thread then loading, kicking and storing its unit's four atoms itself (NA 4 of them) and solving the constraints
-// once. The same arithmetic an atom either way; only the momentum's and kinetic energy's sums add in another order
+// L lanes per unit: 4 as above, or 1 when four lanes per unit would not fit on the GPU at once (stepLanes). With 1, one
+// thread loads, kicks and stores all four of its unit's atoms (NA = 4) and solves the constraints once. The per-atom
+// arithmetic is identical either way; only the momentum and kinetic-energy sums are added in a different order.
 template <int PH, bool DBL = false, int L = 4>
 __device__ __forceinline__ void stepUnitsBody(StepArgs& A) {
-    constexpr int NA = L == 4 ? 1 : 4;   // (atoms a thread)
+    constexpr int NA = L == 4 ? 1 : 4;   // atoms per thread
     const int t = blockIdx.x * blockDim.x + threadIdx.x, u = L == 4 ? t >> 2 : t, a0 = L == 4 ? t & 3 : 0,
               g0 = (threadIdx.x & 31) & ~3;
-    // (a unit's four lanes agree; lanes past the units load the last one, store nothing)
+    // a unit's four lanes agree; lanes past the last unit load the last one and store nothing
     const bool live = u < A.nunits;
     double px = 0, py = 0, pz = 0, ke = 0; bool mv = false; float drift = 0.f;
     const Unit* up = A.units + (live ? u : A.nunits - 1);
@@ -443,9 +440,9 @@ __device__ __forceinline__ void stepUnitsBody(StepArgs& A) {
 #pragma unroll
     for (int j = 0; j < NA; j++) {
         const int a = a0 + j;
-        const int i = up->atom[a];   // (atoms past the unit's count repeat the first: loaded, not used)
+        const int i = up->atom[a];   // atoms past the unit's count repeat the first: loaded, not used
         ia[j] = i; own[j] = live && a < S.na;
-        wa[j] = ma[j] = swa[j] = 0;   // (S.w[a] by selects: a runtime index put S in local memory)
+        wa[j] = ma[j] = swa[j] = 0;   // S.w[a] by selects, since a runtime index would put S in local memory
 #pragma unroll
         for (int k = 0; k < 4; k++) if (own[j] && a == k) { wa[j] = S.w[k]; ma[j] = S.m[k]; swa[j] = S.sw[k]; }
         x0a[j] = A.x[i]; v0a[j] = A.v[i];
@@ -455,7 +452,7 @@ __device__ __forceinline__ void stepUnitsBody(StepArgs& A) {
             so = A.laneSlot ? A.laneSlot[live ? 4 * u + a : 4 * (A.nunits - 1) + a] : A.slotOf[i];
         }
         r0[j] = r1[j] = make_float4(0, 0, 0, 0);
-        if (PH != 1 && A.ref) { r0[j] = A.ref[i]; r1[j] = A.sortRef[i]; }   // (ref.w: the atom's half skin)
+        if (PH != 1 && A.ref) { r0[j] = A.ref[i]; r1[j] = A.sortRef[i]; }   // ref.w is the atom's half skin
         double fd[3] = {0, 0, 0};
         if (PH != 2 && !DBL) { const float4 h = A.fslot[so]; fg.x += h.x; fg.y += h.y; fg.z += h.z; }
         if (PH != 2 && DBL) {
@@ -471,7 +468,7 @@ __device__ __forceinline__ void stepUnitsBody(StepArgs& A) {
             double3 vv = v0a[j];
             if (wa[j] != 0) { vv.x -= cx; vv.y -= cy; vv.z -= cz; }
             if (DBL) { vv.x += IC.dt * fd[0] * wa[j]; vv.y += IC.dt * fd[1] * wa[j]; vv.z += IC.dt * fd[2] * wa[j]; }
-            // (w 0: no force)
+            // w = 0 gives no force
             else { vv.x += IC.dt * fg.x * wa[j]; vv.y += IC.dt * fg.y * wa[j]; vv.z += IC.dt * fg.z * wa[j]; }
             v0a[j] = vv;
         }
@@ -483,7 +480,7 @@ __device__ __forceinline__ void stepUnitsBody(StepArgs& A) {
 #pragma unroll
     for (int k = 0; k < 4; k++) {
         if (L == 4) { x0[k] = shfl3(x0a[0], g0 + k); v0[k] = shfl3(v0a[0], g0 + k); }
-        else { x0[k] = x0a[k % NA]; v0[k] = v0a[k % NA]; }   // (L 1: NA 4, the thread's own)
+        else { x0[k] = x0a[k % NA]; v0[k] = v0a[k % NA]; }   // L = 1: the thread's own four atoms
         w[k] = live && k < S.na ? S.w[k] : 0;
     }
     if (PH != 2 && live) {
@@ -499,7 +496,7 @@ __device__ __forceinline__ void stepUnitsBody(StepArgs& A) {
 #pragma unroll
         for (int j = 0; j < NA; j++) if (own[j]) {
             A.v[ia[j]] = vm[j];
-            ke += 0.5 * (vm[j].x * vm[j].x + vm[j].y * vm[j].y + vm[j].z * vm[j].z) * ma[j];   // (m 0 where w is)
+            ke += 0.5 * (vm[j].x * vm[j].x + vm[j].y * vm[j].y + vm[j].z * vm[j].z) * ma[j];   // m is 0 where w is 0
         }
         for (int o = 16; o; o >>= 1) ke += __shfl_xor_sync(0xffffffffu, ke, o);
         if ((threadIdx.x & 31) == 0) atomicAdd(A.keBins + ((t >> 5) & (PBINS - 1)), ke);
@@ -522,8 +519,8 @@ __device__ __forceinline__ void stepUnitsBody(StepArgs& A) {
                 }
                 p.x += vv.x * hdt; p.y += vv.y * hdt; p.z += vv.z * hdt;
             }
-            // the constraints' velocity correction is (xp - xu) / dt: -xu / dt now, + xp / dt after them (in double
-            // the cancellation costs ~1e-12 nm/ps)
+            // The constraints' velocity correction is (xp - xu) / dt: subtract xu / dt now and add xp / dt after them
+            // (in double the cancellation error is ~1e-12 nm/ps).
             xpa[j] = p; vq[j] = make_double3(vv.x - p.x * IC.inv_dt, vv.y - p.y * IC.inv_dt, vv.z - p.z * IC.inv_dt);
         }
     }
@@ -548,9 +545,9 @@ __device__ __forceinline__ void stepUnitsBody(StepArgs& A) {
         float4* q4 = A.posq + i; q4->x = pf.x; q4->y = pf.y; q4->z = pf.z;
         if (DBL) { double4* qd = A.posqD + i; qd->x = xq.x; qd->y = xq.y; qd->z = xq.z; }
         const double m = ma[j]; px += m * vv.x; py += m * vv.y; pz += m * vv.z;
-        if (A.ref) {   // (a pair list's bookkeeping; none in the sorted layout)
+        if (A.ref) {   // pair-list bookkeeping; none in the sorted layout
             float dx = pf.x - r0[j].x, dy = pf.y - r0[j].y, dz = pf.z - r0[j].z;
-            // (a blown run: a NaN or a far position indexed past the engine's arrays)
+            // a blown run: a NaN or a far position would index past the engine's arrays
             if (!(dx * dx + dy * dy + dz * dz < A.far2)) {
                 markBlown(A.blown, i, pf.x, pf.y, pf.z, r0[j].x, r0[j].y, r0[j].z);
                 pf = make_float3(r0[j].x, r0[j].y, r0[j].z);
@@ -560,9 +557,9 @@ __device__ __forceinline__ void stepUnitsBody(StepArgs& A) {
                 dx = dy = dz = 0.f;
                 if (DBL) { double4* qd = A.posqD + i; qd->x = pf.x; qd->y = pf.y; qd->z = pf.z; }
             }
-            // past its half skin: an overflow atom next step (moved[1] the
+            // past its half skin: an overflow atom next step (moved[1] counts them, listed from moved[2])
             if (dx * dx + dy * dy + dz * dz > r0[j].w * r0[j].w) {
-                const int k = atomicAdd(A.moved + 1, 1);             // count, from moved[2]), or a relist past EXCAP
+                const int k = atomicAdd(A.moved + 1, 1);             // or a relist beyond ovCap
                 if (k < A.ovCap) A.moved[2 + k] = i; else mv = true;
             }
             const float ex = pf.x - r1[j].x, ey = pf.y - r1[j].y, ez = pf.z - r1[j].z;
@@ -574,7 +571,7 @@ __device__ __forceinline__ void stepUnitsBody(StepArgs& A) {
         py += __shfl_xor_sync(0xffffffffu, py, o);
         pz += __shfl_xor_sync(0xffffffffu, pz, o);
     }
-    // (into a bin: every warp adding into one total was 14,000 atomics on three addresses, 30 us of Cellulose's 140)
+    // into one of PBINS bins, to avoid every warp contending on the same three addresses
     if ((threadIdx.x & 31) == 0) {
         double* q = A.Pnext + 4 * ((t >> 5) & (PBINS - 1));
         atomicAdd(q, px);
@@ -591,12 +588,11 @@ template <int L = 4> __global__ void stepUnitsRest(StepArgs A) { stepUnitsBody<2
 template <int L = 4> __global__ void stepUnitsD(StepArgs A) { stepUnitsBody<0, true, L>(A); }
 template <int L = 4> __global__ void stepUnitsKickD(StepArgs A) { stepUnitsBody<1, true, L>(A); }
 template <int L = 4> __global__ void stepUnitsRestD(StepArgs A) { stepUnitsBody<2, true, L>(A); }
-// lanes a unit on this GPU: 4 where the 4-lane grid fits in one wave of resident threads (perSM an SM: 2048 on an A100,
-// 1536 on sm_86/89), else 1 - four a unit there only queue the threads behind each other (STMV: 1.56M threads, ~7 waves
-// on an A100; 1 lane ~1.7)
+// Lanes per unit on this GPU: 4 when the 4-lane grid fits in one wave of resident threads (perSM threads per SM, e.g.
+// 2048 on sm_80, 1536 on sm_86/89), else 1, since beyond that extra lanes only queue threads behind each other.
 inline int stepLanes(int nunits, int nSM, int perSM) { return 4LL * nunits <= (long long)perSM * nSM ? 4 : 1; }
 
-// the largest relative constraint violation, |r^2 - d^2| / d^2, into *err (float bits, atomicMax on non-negatives)
+// Largest relative constraint violation |r^2 - d^2| / d^2 into *err (float bits; atomicMax works on non-negatives).
 __global__ void constraintError(int nc, const Cluster* cl, const double3* x, unsigned* err) {
     int c = blockIdx.x * blockDim.x + threadIdx.x; if (c >= nc) return;
     Cluster C = cl[c]; float worst = 0;

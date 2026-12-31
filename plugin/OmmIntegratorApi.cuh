@@ -1,5 +1,5 @@
-// OmmLangevinMiddleIntegrator, the integrator scripts create, its checkpoints and serialization, and the factory.
-// (part of OmmIntegrator.cuh, included there inside namespace OmmPlugin after its includes: not a standalone header)
+// OmmLangevinMiddleIntegrator's methods, checkpointing, serialization proxy, and kernel factory.
+// Not a standalone header: included by OmmIntegrator.cuh inside namespace OmmPlugin.
 
 // ---- the integrator
 OmmLangevinMiddleIntegrator::OmmLangevinMiddleIntegrator(double T, double gamma, double dt, int k, bool tune)
@@ -19,8 +19,7 @@ void OmmLangevinMiddleIntegrator::initialize(ContextImpl& c) {
     if (nhChain > 0)
         throw OpenMMException(
             "openmm-opt's NoseHooverIntegrator: " + why + " - openmm.NoseHooverIntegrator steps such a context");
-    // OpenMM's LangevinMiddleIntegrator, the same scheme and settings, stepping this context in its stead (step below:
-    // OpenMM's own step loop), omm's forces evaluated as under any of OpenMM's integrators
+    // Fall back to OpenMM's LangevinMiddleIntegrator kernel with the same settings; step() then runs OpenMM's loop.
     fprintf(stderr, "openmm-opt: %s: OpenMM's LangevinMiddleIntegrator kernel steps this context\n", why.c_str());
     openmmInteg = std::make_unique<LangevinMiddleIntegrator>(temperature, friction, getStepSize());
     openmmInteg->setConstraintTolerance(getConstraintTolerance()); openmmInteg->setRandomNumberSeed(seed);
@@ -28,15 +27,15 @@ void OmmLangevinMiddleIntegrator::initialize(ContextImpl& c) {
     kernel = c.getPlatform().createKernel(IntegrateLangevinMiddleStepKernel::Name(), c);
     kernel.getAs<IntegrateLangevinMiddleStepKernel>().initialize(c.getSystem(), *openmmInteg);
 }
-// a checkpoint: the noise's count (all an older one holds - the integrator's part is the stream's last, so its end says
-// so), then for a Nose-Hoover chain a tag and the chain's 17 doubles
-static const unsigned long long OMM_NH_TAG = 0x31304E48544D4D4FULL;   // ("OMMTHN01")
+// Checkpoint layout: the noise counter, then for a Nose-Hoover chain a tag and the chain's 17 doubles. The integrator's
+// data is last in the stream, so a missing tag at the end means there is no chain state.
+static const unsigned long long OMM_NH_TAG = 0x31304E48544D4D4FULL;   // "OMMTHN01"
 void OmmLangevinMiddleIntegrator::createCheckpoint(std::ostream& s) const {
     s.write((const char*)&noiseUsed, sizeof noiseUsed);
     double nh[17];
     if (nhChain > 0 && context && !openmmInteg &&
         const_cast<Kernel&>(kernel).getAs<IntegrateOmmLangevinMiddleKernel>().nhGet(
-            nh)) {   // (bound, and not OpenMM's kernel: omm's)
+            nh)) {   // bound, and using the native kernel
         s.write((const char*)&OMM_NH_TAG, sizeof OMM_NH_TAG); s.write((const char*)nh, sizeof nh);
     }
 }
@@ -44,7 +43,7 @@ void OmmLangevinMiddleIntegrator::loadCheckpoint(std::istream& s) {
     noiseUsed = 0; s.read((char*)&noiseUsed, sizeof noiseUsed);
     unsigned long long tag = 0; double nh[17];
     s.read((char*)&tag, sizeof tag);
-    // (an older checkpoint, or no chain)
+    // No chain state saved.
     if (s.gcount() != (std::streamsize)sizeof tag || tag != OMM_NH_TAG) { s.clear(); return; }
     s.read((char*)nh, sizeof nh);
     if (s.gcount() != (std::streamsize)sizeof nh)
@@ -52,14 +51,14 @@ void OmmLangevinMiddleIntegrator::loadCheckpoint(std::istream& s) {
     if (nhChain > 0 && context && !openmmInteg) kernel.getAs<IntegrateOmmLangevinMiddleKernel>().nhSet(nh);
 }
 void OmmLangevinMiddleIntegrator::cleanup() { kernel = Kernel(); openmmInteg.reset(); }
-// (OpenMM's step kernel's name: every platform has it, so a context on any platform is made - CUDA's then gets omm's
-// own, initialize)
+// Report OpenMM's step kernel name so a context can be created on any platform; on CUDA initialize() swaps in the
+// native kernel.
 std::vector<std::string> OmmLangevinMiddleIntegrator::getKernelNames() {
     return {IntegrateLangevinMiddleStepKernel::Name()};
 }
 void OmmLangevinMiddleIntegrator::step(int steps) {
     if (context == nullptr) throw OpenMMException("openmm-opt: not bound to a context");
-    if (openmmInteg) {   // (OpenMM's LangevinMiddleIntegrator::step; its settings followed should they change)
+    if (openmmInteg) {   // mirrors LangevinMiddleIntegrator::step, re-syncing settings each call
         openmmInteg->setTemperature(temperature);
         openmmInteg->setFriction(friction);
         openmmInteg->setStepSize(getStepSize());
@@ -94,7 +93,7 @@ bool OmmLangevinMiddleIntegrator::barostatState(double* out) {
 double OmmLangevinMiddleIntegrator::computeKineticEnergy() {
     if (openmmInteg)
         return kernel.getAs<IntegrateLangevinMiddleStepKernel>().computeKineticEnergy(*context, *openmmInteg);
-    // (verletKinetic: OpenMM's VerletIntegrator's report - the forces are the positions' own, kineticEnergyRequiresForce)
+    // verletKinetic: forces are current (kineticEnergyRequiresForce), so advance velocities half a step.
     if (verletKinetic) return kernel.getAs<IntegrateOmmLangevinMiddleKernel>().kineticEnergyShifted(0.5 * getStepSize());
     return kernel.getAs<IntegrateOmmLangevinMiddleKernel>().kineticEnergy();
 }

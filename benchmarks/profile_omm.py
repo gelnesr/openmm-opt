@@ -1,6 +1,6 @@
-"""Profile openmm_opt.LangevinMiddleIntegrator alone: DHFR at the same settings as test_dropin.py, a warm-up, then a
-short window of steps inside an NVTX range named "profile", so nsys records only those steps (an NVTX range needs no
-CUDA context: cudaProfilerStart would make the runtime open one of its own, which an exclusive-process GPU refuses):
+"""Profile openmm_opt.LangevinMiddleIntegrator alone: DHFR at the settings of test_dropin.py, a warm-up, then a short
+window of steps inside an NVTX range named "profile", so nsys records only those steps. NVTX is used rather than
+cudaProfilerStart because the latter opens its own CUDA context, which an exclusive-process GPU refuses:
 
   NSYS_NVTX_PROFILER_REGISTER_ONLY=0 nsys profile --trace=cuda,nvtx --sample=none --cpuctxsw=none \\
        --cuda-graph-trace=node --capture-range=nvtx --nvtx-capture=profile --capture-range-end=stop \\
@@ -8,11 +8,11 @@ CUDA context: cudaProfilerStart would make the runtime open one of its own, whic
   nsys stats --report cuda_gpu_kern_sum omm_prof.nsys-rep
 
   python benchmarks/profile_omm.py [--steps=2500] [--nvt] [--system=dhfr] [--tol=5e-4]
-(--tol: the NonbondedForce's Ewald error tolerance, which picks omm's accuracy tier: 1e-4 gives its most accurate float one)
+(--tol is the Ewald error tolerance, which selects openmm-opt's accuracy tier; 1e-4 is the most accurate float tier.)
 """
 import argparse, ctypes, ctypes.util, os, sys, time
 import openmm as mm, openmm.app as app, openmm.unit as u
-here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, os.path.join(here, '..', 'tests'))   # (systems.py)
+here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, os.path.join(here, '..', 'tests'))   # for systems.py
 import openmm_opt, systems
 
 ap = argparse.ArgumentParser()
@@ -26,11 +26,11 @@ a = ap.parse_args()
 openmm_opt.load()
 
 def nvtx():
-    """libnvToolsExt (CUDA's NVTX v2), or None: then nsys records the whole run"""
+    """Load libnvToolsExt (NVTX v2), or return None, in which case nsys records the whole run."""
     import glob
     names = ['libnvToolsExt.so.1', 'libnvToolsExt.so', ctypes.util.find_library('nvToolsExt')]
     names += glob.glob(os.path.join(sys.prefix, 'lib', 'libnvToolsExt.so*'))
-    # (the CUDA toolkit nsys came from, where the environment has none: $NSYS is .../bin/nsys)
+    # Otherwise look in the CUDA toolkit that $NSYS (.../bin/nsys) belongs to.
     if os.environ.get('NSYS'):
         root = os.path.dirname(os.path.dirname(os.path.realpath(os.environ['NSYS'])))
         for r in (root, os.path.dirname(root)):
@@ -48,14 +48,14 @@ if a.mesh:
     _P, _c, _c1 = a.mesh.split(':'); _i, _nb = next((i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce))
     s.addForce(_oo.NonbondedForce(_nb, window_points=int(_P), split=float(_c), window_shape=float(_c1))); s.removeForce(_i)
 if not a.nvt: s.addForce(mm.MonteCarloBarostat(1 * u.bar, 300 * u.kelvin, 25))
-if not any(isinstance(f, mm.CMMotionRemover) for f in s.getForces()): s.addForce(mm.CMMotionRemover(1))   # (createSystem's own, every step, where it has one: not a second)
+if not any(isinstance(f, mm.CMMotionRemover) for f in s.getForces()): s.addForce(mm.CMMotionRemover(1))   # add one only if createSystem did not
 from openmm_opt import LangevinMiddleIntegrator
 integ = LangevinMiddleIntegrator(300 * u.kelvin, 1 / u.picosecond, 4 * u.femtoseconds)
 integ.setRandomNumberSeed(1)
 c = mm.Context(s, integ, mm.Platform.getPlatformByName('CUDA'), {'Precision': 'mixed', 'DeterministicForces': 'true'})
 c.setPositions(pos); c.setVelocitiesToTemperature(300 * u.kelvin, 1)
 integ.step(5000)                                   # warm-up: graphs captured
-while not openmm_opt.list_tuned(c): integ.step(500)   # (the pair list's timing done: the settings the benchmark runs)
+while not openmm_opt.list_tuned(c): integ.step(500)   # wait until pair-list tuning has chosen its settings
 c.getState(getEnergy=True)
 nv = nvtx()
 if nv: nv.nvtxRangePushA(b'profile')

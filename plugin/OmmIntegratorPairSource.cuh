@@ -1,6 +1,6 @@
-// The runtime-compiled pair kernel for a CustomNonbondedForce in omm-md's loop: appended to the expression's own
-// code (IntegrateOmmLangevinMiddleKernel's Native setup).
-// (part of OmmIntegrator.cuh, included there inside namespace OmmPlugin after its includes: not a standalone header)
+// Runtime-compiled pair kernel for a CustomNonbondedForce in the native loop, appended to the code generated for the
+// force's expression (IntegrateOmmLangevinMiddleKernel's native setup).
+// Part of OmmIntegrator.cuh, included inside namespace OmmPlugin; not a standalone header.
 
 static const char* const OMM_CUSTOM_PAIR_SRC = R"OMM(
 #if OMM_SWITCH
@@ -17,7 +17,7 @@ extern "C" __global__ void ommPair(int ngroups, int nslots, const int* __restric
     __shared__ unsigned long long ig[4][16];
 #endif
 #if OMM_GOVONLY
-    if (govf[ngroups] == 0) return;   // (the engine's own kernel takes this force: here only a group whose list overflowed its room - none now)
+    if (govf[ngroups] == 0) return;   // The engine's own kernel takes this force; only groups whose list overflowed are handled here.
 #endif
     const int g = (blockIdx.x*blockDim.x+threadIdx.x) >> 5, l = threadIdx.x & 31, wl = threadIdx.x >> 5;
     const bool live = g < ngroups;
@@ -172,7 +172,7 @@ extern "C" __global__ void ommPairDirect(int nslots, const real4* __restrict__ s
     for (int q = 0; q < OMM_NPER; q++) qj[q] = live ? sprm[(size_t) j*OMM_NPER+q] : (OMM_PT) 0;
     if (live) { j1 = sgrp[2*j]; j2 = sgrp[2*j+1]; }
     real gx = 0, gy = 0, gz = 0, e = 0;
-    for (int k = 0; k < OMM_NSP; k++) {   // (not split over a grid's y: each split repeats the warp's box, and beside the engine's pairs the threads were not short)
+    for (int k = 0; k < OMM_NSP; k++) {   // Not split over the grid's y: each split would repeat the warp's box test.
         const real4 pi = sp[k]; real dx = pi.x-pj.x, dy = pi.y-pj.y, dz = pi.z-pj.z;
         real t = rint(dz*iz); dz -= t*cz; dy -= t*cy; dx -= t*cx; t = rint(dy*iy); dy -= t*by; dx -= t*bx; dx -= ax*rint(dx*ix);
         const real r2 = dx*dx+dy*dy+dz*dz;

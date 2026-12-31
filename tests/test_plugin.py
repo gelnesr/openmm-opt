@@ -1,12 +1,13 @@
-"""The plugin against stock OpenMM: forces and energy at the starting positions (against PME at --ref-tolerance in double
-precision), then a short NVT run's speed.
+"""Compares openmm-opt's NonbondedForce with stock OpenMM PME (at --ref-tolerance, double precision): energy and force
+relative RMS at the starting positions and after a 1.002 box scaling, then a short NVT run's speed.
+Reports the numbers only; there is no pass/fail threshold.
   python tests/test_plugin.py --system=dhfr|apoa1|jac|cellulose|stmv [--amber-suite=<dir>] [--steps=2000]"""
 import argparse, os, sys, time
 import numpy as np
 import openmm as mm, openmm.unit as u
 here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, here)
 import openmm_opt as omm_openmm, systems
-omm_openmm.load(); omm_openmm.set_drop_in(False)   # (openmm-opt: OpenMM's own NonbondedForce stays stock here, the reference)
+omm_openmm.load(); omm_openmm.set_drop_in(False)   # keep OpenMM's own NonbondedForce stock as the reference
 ap = argparse.ArgumentParser()
 ap.add_argument('--system', default='dhfr'); ap.add_argument('--amber-suite', default=None); ap.add_argument('--steps', type=int, default=2000)
 ap.add_argument('--ref-tolerance', type=float, default=1e-6); ap.add_argument('--dt', type=float, default=2.0); ap.add_argument('--hmass', type=float, default=None)
@@ -22,7 +23,7 @@ ref, pos, _ = systems.make(a.system, 0.9, a.ref_tolerance, a.hmass, a.amber_suit
 Fr, Er, c0 = forces(ref, pos, 'double'); del c0
 s, pos, _ = systems.make(a.system, 0.9, 5e-4, a.hmass, a.amber_suite)
 i, nb = next((i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce))
-nb.setUseDispersionCorrection(False)   # (the reference's export has none; the plugin reproduces it when asked)
+nb.setUseDispersionCorrection(False)   # compare without the dispersion correction
 s.addForce(omm_openmm.NonbondedForce(nb)); s.removeForce(i)
 for f in ref.getForces():
     if isinstance(f, mm.NonbondedForce): f.setUseDispersionCorrection(False)
@@ -32,8 +33,8 @@ rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr)
 print(f'{a.system}: {s.getNumParticles()} atoms; omm plugin vs OpenMM PME {a.ref_tolerance:g} (double): energy {E:.2f} vs {Er:.2f} (diff {E-Er:+.2f}), force rel RMS {rel:.2e}', flush=True)
 integ = mm.LangevinMiddleIntegrator(300*u.kelvin, 1/u.picosecond, a.dt*1e-3*u.picoseconds)
 c = mm.Context(s, integ, CUDA, {'Precision': 'mixed'}); c.setPositions(pos); c.setVelocitiesToTemperature(300*u.kelvin)
-# a barostat's move kept the list: 50 steps, then box and positions scaled by 1.002 (molecules' centres, as
-# MonteCarloBarostat does; atoms here), forces against a fresh double-precision reference at the identical state
+# Mimic a barostat move: after 50 steps scale the box and atom positions by 1.002, then compare forces with a fresh
+# double-precision reference at the same state.
 integ.step(50)
 st0 = c.getState(getPositions=True); P0 = st0.getPositions(asNumpy=True).value_in_unit(u.nanometer); B0 = st0.getPeriodicBoxVectors()
 ours = []

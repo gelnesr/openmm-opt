@@ -1,27 +1,25 @@
-"""Correctness of OmmLangevinMiddleIntegrator inside OpenMM: what a user does between step() calls, and the forces OpenMM
-asks of the system beside the integrator's own.
+"""Correctness of openmm-opt's integrators inside OpenMM: what a user does between step() calls, and the forces OpenMM
+computes beside the integrator's own.
 
   python tests/test_integrator.py [--system=dhfr] [--only=name,...]
 
 Each check prints ok or FAIL with its numbers; the exit status is the number of failures. Deterministic comparisons run
-at zero friction (no noise) and measure how far two runs that should be the same dynamics drift apart in 100 steps,
-against the same distance for two runs that are the same by construction (the control: atomics' summation order alone).
-One CUDA context at a time throughout (a reference's energies are taken after the run's context is closed), so it runs
-the same on a GPU in exclusive-process mode, which holds one, as on one in the default mode.
+at zero friction and compare the RMS position difference after 100 steps with the control (two identical runs, which
+differ only by atomic summation order). Only one CUDA context exists at a time, so the test also runs on a GPU in
+exclusive-process mode.
 """
 import argparse, os, sys
 import numpy as np
 import openmm as mm, openmm.app as app, openmm.unit as u
 here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, here)
 import openmm_opt as omm_openmm, systems
-omm_openmm.load(); omm_openmm.set_drop_in(False)   # (openmm-opt: OpenMM's own NonbondedForce stays stock here, the reference)
+omm_openmm.load(); omm_openmm.set_drop_in(False)   # keep OpenMM's own NonbondedForce stock as the reference
 ap = argparse.ArgumentParser(); ap.add_argument('--system', default='dhfr'); ap.add_argument('--only', default='')
 a = ap.parse_args()
 CUDA = mm.Platform.getPlatformByName('CUDA')
 fails = []
 import time; _t = [time.time()]
 def report(name, ok, msg):
-    # (the seconds since the last result: where a run's time goes)
     now = time.time(); print(f'{name:<22} {"ok  " if ok else "FAIL"} {msg} [{now - _t[0]:.0f} s]', flush=True); _t[0] = now
     if not ok: fails.append(name)
 def want(name): return not a.only or name in a.only.split(',')
@@ -45,26 +43,26 @@ def build(barostat=False, cm=True, skin=None, overflow=None):
     return s, pos
 
 def ctx(s, friction=1.0, seed=1, prec='mixed', tune=False, barostat='device', dt=0.002, native=True):
-    # (tune off: the cases compare runs, and settings chosen by timing differ between them; 'tune' is the case with it on)
+    # Timing-based list tuning is off by default because it makes runs differ; the 'tune' case turns it on.
     integ = omm_openmm.LangevinMiddleIntegrator(300, friction, dt, seed=seed, tune_list=tune, barostat=barostat, native_loop=native)
     return mm.Context(s, integ, CUDA, {'Precision': prec}), integ
 
-def wmax(v):   # (the largest of a check's errors; inf when there are none, or one is not finite - max() with default=0.0
-               # passed a check that compared nothing, and max() of a NaN can come out as a smaller value)
+def wmax(v):   # largest error; inf if v is empty or any value is not finite, so such a check fails
     return float('inf') if len(v) == 0 or not all(np.isfinite(x) for x in v) else max(v)
 def arr(q, unit=u.nanometer): return np.array(q.value_in_unit(unit))
 def state(c): return c.getState(getPositions=True, getVelocities=True)
 
 S, POS = build()
-# an equilibrated starting state, shared
+# Shared equilibrated starting state.
 c0, i0 = ctx(S); c0.setPositions(POS); c0.setVelocitiesToTemperature(300 * u.kelvin, 1); i0.step(1000)
 ST0 = state(c0); del c0, i0
 
 def run_from(st, steps, box=None, pos=None, prime=0):
-    """zero friction from st (or its positions replaced / box changed after `prime` steps there); positions after `steps`"""
+    """Run `steps` at zero friction from st and return the positions. If box or pos is given, apply it after `prime`
+    steps (so graphs have been captured and replayed before the change)."""
     c, integ = ctx(S, friction=0)
     c.setPositions(st.getPositions()); c.setVelocities(st.getVelocities()); c.setPeriodicBoxVectors(*st.getPeriodicBoxVectors())
-    if prime: integ.step(prime)   # (a graph captured and replayed before the change)
+    if prime: integ.step(prime)
     if box is not None or pos is not None:
         if box is not None: c.setPeriodicBoxVectors(*box)
         c.setPositions(pos if pos is not None else st.getPositions()); c.setVelocities(st.getVelocities())
@@ -72,8 +70,8 @@ def run_from(st, steps, box=None, pos=None, prime=0):
     return arr(c.getState(getPositions=True).getPositions(asNumpy=True))
 
 def fresh_from(pos, vel, box, steps, setup=None):
-    """setup: a state (box and positions) the context is first evaluated at - its engine, and so its mesh, made there -
-    before the box and positions the run starts from: a fresh run on the mesh a running context keeps across a box change"""
+    """A fresh zero-friction run from (pos, vel, box). If setup is given, the Context is first evaluated at that state so
+    its mesh is sized there, as a running Context keeps its mesh across a box change."""
     c, integ = ctx(S, friction=0)
     if setup is not None:
         c.setPeriodicBoxVectors(*setup.getPeriodicBoxVectors()); c.setPositions(setup.getPositions()); c.getState(getEnergy=True)
@@ -81,12 +79,11 @@ def fresh_from(pos, vel, box, steps, setup=None):
     return arr(c.getState(getPositions=True).getPositions(asNumpy=True))
 
 def rms(x, y): return float(np.sqrt(np.mean(np.sum((x - y) ** 2, axis=1))))
-def vs_two(out):   # (the loop against the nearer of OpenMM's two runs, and their spread: a run of the three can cross a kink in a force
-    # (min(), abs(), a table's end) on another side by rounding and part from the others over the steps - OpenMM's as much as ours)
-    # (the bar is fixed - 6e-5 nm, 3x the 200-step spread - not the control's: a run off on the other side would loosen it)
+def vs_two(out):   # distance of the loop run from the nearer of two OpenMM-array runs, and those two runs' spread
+    # Any run can cross a kink in a force by rounding and diverge, so the nearer reference is used.
     return min(rms(out['loop'], out['arrays']), rms(out['loop'], out['arrays again'])), rms(out['arrays'], out['arrays again'])
 import tempfile
-def stderr_of(fn):   # (what the plugin writes to the process's stderr while fn runs: its own fd 2, not Python's sys.stderr)
+def stderr_of(fn):   # capture what the plugin writes to fd 2 while fn runs, and return (fn(), text)
     sys.stderr.flush(); saved = os.dup(2)
     with tempfile.TemporaryFile() as t:
         os.dup2(t.fileno(), 2)
@@ -95,17 +92,16 @@ def stderr_of(fn):   # (what the plugin writes to the process's stderr while fn 
         t.seek(0); return r, t.read().decode(errors='replace')
 
 if want('control'):
-    # the same run twice: the floor every deterministic comparison is read against
+    # The same run twice: the noise floor for every deterministic comparison.
     x1 = run_from(ST0, 100); x2 = run_from(ST0, 100)
     CTRL = max(rms(x1, x2), 1e-7)
     report('control', True, f'two identical 100-step runs differ by {CTRL:.2e} nm rms')
 else: CTRL = 1e-5
 
 if want('vacuum'):
-    # a protein in vacuum (OpenMM's own DHFR benchmark structure, amber14, its CMMotionRemover kept): every pair (NoCutoff)
-    # and a cutoff without images (CutoffNonPeriodic), 100 steps without friction - in 50-step graphs, a step at a time, and
-    # OpenMM's own. The all-pairs kernels add into OpenMM's force buffer as they go: inside a graph they once raced its
-    # clearing, and with the remover's kernels at each step's start the clear lost forces - the protein blew up
+    # A protein in vacuum with its CMMotionRemover, NoCutoff and CutoffNonPeriodic, 100 zero-friction steps. 50-step graphs
+    # must match one step at a time (3x control) and OpenMM's integrator (1e-3 nm). This guards against the all-pairs
+    # kernels racing OpenMM's force-buffer clear inside a graph.
     pdbv = app.PDBFile(systems.bench('5dfr_minimized.pdb'))
     def vac(method, arm):
         sv = app.ForceField('amber14-all.xml').createSystem(pdbv.topology, constraints=app.HBonds, nonbondedMethod=method, **({'nonbondedCutoff': 1.5 * u.nanometer} if method != app.NoCutoff else {}))
@@ -121,7 +117,7 @@ if want('vacuum'):
         report(nm, rms(x50, x1) < 3 * max(CTRL, 1e-5) and rms(x50, xs) < 1e-3, f'a protein in vacuum with its CMMotionRemover, 100 steps in graphs against a step at a time: {rms(x50, x1):.2e} nm, against OpenMM\'s own {rms(x50, xs):.2e} (a step at a time {rms(x1, xs):.2e})')
 
 def start_of(st):
-    """a State's (positions, box as 6 numbers): a run's start, at_states' prime"""
+    """A State as (positions, box as 6 numbers: ax, by, cz, bx, cx, cy)."""
     a_, b_, c_ = (np.array(v.value_in_unit(u.nanometer)) for v in st.getPeriodicBoxVectors())
     return arr(st.getPositions(asNumpy=True)), np.array([a_[0], b_[1], c_[2], b_[0], c_[0], c_[1]])
 def b6vec(b6): return mm.Vec3(b6[0], 0, 0), mm.Vec3(b6[3], b6[1], 0), mm.Vec3(b6[4], b6[5], b6[2])
@@ -129,13 +125,11 @@ def scaled_(x, mols, f):
     y = x.copy()
     for m in mols: y[m] += x[m].mean(axis=0) * (np.asarray(f) - 1)
     return y
-# (one context at a time: a GPU in exclusive-process mode holds one, so a run's context is closed before its reference's
-# opens - the run's states recorded, the reference's energies and forces at them taken after)
+# A run records its states and closes its Context; references are evaluated afterwards in their own Context.
 def at_states(sys_, pts, forces=False, prec='mixed', prime=None):
-    """sys_'s potential energies (forces=True: its forces) at each (positions, box as 6 numbers) in pts, in a context made
-    and closed here. prime: a state evaluated first and left out - the run's own start, so the reference's engine is set
-    up, its mesh sized, at the box the run's was (openmm-opt sizes the mesh at the first evaluation's box, 1.2 times as
-    fine for a triclinic one: a reference first evaluated at a sheared trial box compared another mesh)"""
+    """sys_'s potential energies (or forces) at each (positions, box6) in pts, in a Context created and deleted here.
+    prime: a state evaluated first and discarded, so the mesh is sized at the run's starting box (openmm-opt sizes the
+    mesh at the first evaluation's box)."""
     c2, i2 = ctx(sys_, friction=0, prec=prec); out = []
     if prime is not None: c2.setPeriodicBoxVectors(*b6vec(prime[1])); c2.setPositions(prime[0]); c2.getState(getEnergy=True)
     for x, b6 in pts:
@@ -143,9 +137,9 @@ def at_states(sys_, pts, forces=False, prec='mixed', prime=None):
         out.append(arr(st.getForces(asNumpy=True), u.kilojoule_per_mole / u.nanometer) if forces else st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole))
     del c2, i2; return out
 def trials(sys_run, sys_ref, rounds, prec='mixed'):
-    """the device barostat's last move after each of `rounds` runs of steps (dt 1e-9: nothing else moves): its trial's
-    energy change against sys_ref's at the two states. Returns the worst difference (moves not taken left out: their
-    trial was past what the list covers), the largest reference change, native_loop, the last barostat_state, the molecules"""
+    """Check the device barostat's last trial after each of `rounds` step blocks (dt 1e-9, so only the barostat moves):
+    its energy change against sys_ref's at the old and trial states. Moves skipped as too large for the pair list are
+    left out. Returns (worst difference, largest reference change, native_loop, last barostat_state, molecules)."""
     integ = omm_openmm.LangevinMiddleIntegrator(300, 0.0, 1e-9, seed=1, tune_list=False)
     c = mm.Context(sys_run, integ, CUDA, {'Precision': prec}); c.setPositions(ST0.getPositions()); mols = [np.array(m) for m in c.getMolecules()]; rec = []
     for rnd in range(rounds):
@@ -156,15 +150,14 @@ def trials(sys_run, sys_ref, rounds, prec='mixed'):
         if not st['last_tight']: rec.append((st['last_e_new'] - st['last_e_old'] + st['e_volume'] * (1 / Vn - 1 / V), xn, trial, xo, old))
     nl = omm_openmm.native_loop(c); del c, integ
     E = at_states(sys_ref, [p for r in rec for p in ((r[1], r[2]), (r[3], r[4]))], prec=prec, prime=start_of(ST0))
-    worst = wmax([abs(r[0] - (E[2 * k] - E[2 * k + 1])) for k, r in enumerate(rec)])   # (none recorded - every move tight - checks nothing: inf)
+    worst = wmax([abs(r[0] - (E[2 * k] - E[2 * k + 1])) for k, r in enumerate(rec)])   # inf if no move was recorded
     big = max([abs(E[2 * k] - E[2 * k + 1]) for k in range(len(rec))], default=0.0)
     return worst, big, nl, st, mols
 
 if want('gb'):
-    # implicit solvent (OpenMM's app: amber14 with a GB model, a CustomGBForce): with omm's force in the System the
-    # CustomGBForce is omm's kernels' (OmmGB.cuh), without it OpenMM's own - the same protein both ways. The energy, the
-    # forces, a parameter changed in the context, 100 steps without friction in omm's graphs against OpenMM's own; and a
-    # shape omm's kernels do not take (exclusions on a pair term) left to OpenMM's, said so
+    # Implicit solvent (GBn2, OBC2, GBSAOBCForce) computed by openmm-opt's GB kernels against OpenMM's: energy within
+    # 0.05 kJ/mol, forces 2e-6 relative, 100 steps within 1e-3 nm. Also updateParametersInContext, and a CustomGBForce
+    # shape the kernels do not support (exclusions on a pair term), which must fall back to OpenMM with a message.
     pdbg = app.PDBFile(systems.bench('5dfr_minimized.pdb'))
     def gbsys(model, method, omm):
         kw = {'nonbondedCutoff': 2.0 * u.nanometer} if method != app.NoCutoff else {}
@@ -180,8 +173,8 @@ if want('gb'):
     def ef(c):
         st = c.getState(getEnergy=True, getForces=True)
         return st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole), arr(st.getForces(asNumpy=True), u.kilojoule_per_mole / u.nanometer)
-    # (amber99_obc.xml: OpenMM's GBSAOBCForce, which omm's kernels take as the CustomGBForce OpenMM documents for it)
-    def gbrun(sg, omm, calls):   # (the energy, forces, positions after the calls' steps and native_loop: the context closed)
+    # amber99_obc.xml gives a GBSAOBCForce, which the kernels treat as its documented CustomGBForce equivalent.
+    def gbrun(sg, omm, calls):   # energy, forces, positions after the steps, and native_loop
         c, integ = gbctx(sg, omm); e, f = ef(c)
         for k in calls: integ.step(k)
         x = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); nl = omm_openmm.native_loop(c) if omm else None; del c, integ
@@ -195,7 +188,7 @@ if want('gb'):
             d = rms(xo, xs)
             report(f'gb {mname}{tag}', ours and abs(eo - es) < 0.05 and frel < 2e-6 and d < 1e-3 and nlo is not None,
                    f'a CustomGBForce ({mname}) in omm\'s kernels against OpenMM\'s own: energy {eo - es:+.4f} kJ/mol of {es:.1f}, forces {frel:.2e} rel, 100 steps {d:.2e} nm' + ('' if ours else ' - not omm\'s kernels'))
-    # a parameter changed in the context (each atom's charge scaled): updateParametersInContext, both ways
+    # Every charge scaled by 0.8 through updateParametersInContext.
     so, ss = gbsys('implicit/obc2.xml', app.NoCutoff, True), gbsys('implicit/obc2.xml', app.NoCutoff, False)
     efs = []
     for sg, omm in ((so, True), (ss, False)):
@@ -204,10 +197,10 @@ if want('gb'):
         g.updateParametersInContext(c); efs.append(ef(c)); del c, _i
     (eo, fo), (es, fs) = efs
     report('gb parameters', abs(eo - es) < 0.05 and float(np.sqrt(((fo - fs) ** 2).sum() / (fs ** 2).sum())) < 2e-6, f'charges scaled in the context: energy {eo - es:+.4f} kJ/mol of {es:.1f}')
-    # a shape omm's kernels leave to OpenMM's: exclusions on a pair term
+    # Exclusions on a pair term fall back to OpenMM's kernel.
     so, ss = gbsys('implicit/obc2.xml', app.NoCutoff, True), gbsys('implicit/obc2.xml', app.NoCutoff, False)
     nbx = next(f for f in ss.getForces() if isinstance(f, mm.NonbondedForce))
-    pairsx = [tuple(nbx.getExceptionParameters(k)[:2]) for k in range(nbx.getNumExceptions())]   # (OpenMM's rule: a CustomGBForce's exclusions are its NonbondedForce's exceptions)
+    pairsx = [tuple(nbx.getExceptionParameters(k)[:2]) for k in range(nbx.getNumExceptions())]   # OpenMM requires the NonbondedForce's exceptions as exclusions
     for sg in (so, ss):
         g = next(f for f in sg.getForces() if isinstance(f, mm.CustomGBForce))
         for p1, p2 in pairsx: g.addExclusion(p1, p2)
@@ -216,10 +209,10 @@ if want('gb'):
     report('gb fallback', 'OpenMM\'s own kernel\'s (exclusions)' in said and abs(eo - es) < 0.05, f'exclusions on a pair term: OpenMM\'s own kernel, said so; energy {eo - es:+.4f} kJ/mol')
 
 if want('native'):
-    # omm-md's loop in the graphs (native_loop, the default: every case here with this System runs it) against the step
-    # on OpenMM's arrays: the same scheme and the same noise, so the same run to the forces' rounding
+    # The native loop (native_loop=True, the default) against the step on OpenMM's arrays: the same scheme and noise, so
+    # positions must agree within 5x the loop's own run-to-run spread, and kinetic energy within 1e-3 relative.
     def go(native, friction, calls, mid=None):
-        # (mid(c): run before the second call - a change made to the live Context between calls)
+        # mid(c) runs before the second call, to change the live Context between calls.
         c, integ = ctx(S, friction=friction, seed=5, native=native)
         c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); c.setPeriodicBoxVectors(*ST0.getPeriodicBoxVectors())
         for k, m in enumerate(calls):
@@ -232,12 +225,11 @@ if want('native'):
            f"omm-md's loop against the step on OpenMM's arrays, 100 steps without noise: {rms(xa, xb):.2e} nm (the loop twice {rms(xa, xc):.2e}), velocities {rms(va, vb):.2e} nm/ps; off: {nb_[1]}")
     xa, _, _, _ = go(True, 1, [30]); xb, _, _, _ = go(False, 1, [30]); xc, _, _, _ = go(True, 1, [30])
     report('native noise', rms(xa, xb) < 5 * max(rms(xa, xc), 5e-7), f'30 steps with the thermostat, one seed: {rms(xa, xb):.2e} nm (the loop twice {rms(xa, xc):.2e})')
-    # calls of every length - graphs of the loop, the last steps of a call on OpenMM's arrays - against one call
+    # 100 steps split into calls of various lengths against one call.
     xa, _, _, _ = go(True, 0, [100]); xb, _, _, _ = go(True, 0, [50, 7, 3, 1, 1, 2, 36])
     report('native calls', rms(xa, xb) < 5 * max(rms(xa, xc if False else go(True, 0, [100])[0]), 5e-7), f'100 steps in calls of 50, 7, 3, 1, 1, 2, 36 against one call: {rms(xa, xb):.2e} nm')
-    # a bonded force's parameters changed between calls (updateParametersInContext): the loop's terms follow. The Context
-    # is made with the old parameters and the new ones go in after 50 steps (set on the force, then into the live
-    # Context), so the runs differ from the run without the change only by what the change did from step 50
+    # Bonded parameters changed after 50 of 100 steps via updateParametersInContext: the loop must follow (5x its own
+    # spread from the arrays run) and the change must matter (over 100x that distance from the unchanged run).
     for F in [mm.HarmonicBondForce, mm.HarmonicAngleForce, mm.PeriodicTorsionForce]:
         f = next(f for f in S.getForces() if isinstance(f, F))
         getp, setp, num = ((f.getBondParameters, f.setBondParameters, f.getNumBonds) if F is mm.HarmonicBondForce else
@@ -254,16 +246,15 @@ if want('native'):
         def restore():
             for k, p in old: setp(k, *p)
         runs = []
-        for native in (True, False, True):   # (the loop, the step on OpenMM's arrays, the loop again: its own spread)
+        for native in (True, False, True):   # loop, arrays, loop again (for the loop's own spread)
             try: runs.append(go(native, 0, [50, 50], mid=mid)[0])
             finally: restore()
         (xa, xb, xa2), (x0, _, _, _) = runs, go(True, 0, [50, 50])
         report(f'native {F.__name__}', rms(xa, xb) < 5 * max(rms(xa, xa2), 5e-7) and rms(xa, x0) > 100 * rms(xa, xb),
                f'changed after 50 steps of 100: {rms(xa, xb):.2e} nm from the step on OpenMM\'s arrays (the loop twice {rms(xa, xa2):.2e}; {rms(xa, x0):.2e} from the run without the change)')
 
-    # without a CMMotionRemover (no removal in the loop); a System the loop does not take, said; and a bond without
-    # periodic boundary conditions across half the box - which the loop's bonded kernel would take by the nearest image:
-    # the loop is left, said, and the run is the step on OpenMM's arrays'
+    # Without a CMMotionRemover; with a force the loop does not support (it must fall back and say why); and with a bond
+    # spanning over half the box, which the loop would wrongly take at the nearest image, so it must fall back too.
     def other(sys_, native, steps=100):
         c, integ = ctx(sys_, friction=0, seed=5, native=native)
         c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); c.setPeriodicBoxVectors(*ST0.getPeriodicBoxVectors())
@@ -275,8 +266,7 @@ if want('native'):
     Sc, _ = build(); Sc.addForce(mm.CustomHbondForce('0*distance(d1,a1)'))
     _, nc_ = other(Sc, True, 60)
     report('native other-force', not nc_[0] and 'CustomHbondForce' in nc_[1], f'a CustomHbondForce in the System: {nc_[1]}')
-    # a CMAPTorsionForce (two maps, 400 terms on the System's own torsions' atoms, energies of ~10 kJ/mol): the loop's
-    # kernel against OpenMM's
+    # CMAPTorsionForce (two maps, 400 terms) and RBTorsionForce in the loop against OpenMM's arrays.
     Sm, _ = build(); cmap = mm.CMAPTorsionForce(); rng = np.random.default_rng(3)
     for size in (24, 12):
         g = np.arange(size) * 2 * np.pi / size
@@ -302,13 +292,11 @@ if want('native'):
            f'a bond {span:.2f} of the box wide: {nf[1]}; 100 steps {rms(xa, xb):.2e} nm from the step on OpenMM\'s arrays (that twice {rms(xb, xc):.2e})')
 
 if want('box'):
-    # the box changed between step() calls (graphs already replayed): the run must be the one a fresh context gives
+    # Box scaled 1% between step() calls after graphs replayed: within 20x control of a fresh Context on the same mesh.
     b = [v * 1.01 for v in ST0.getPeriodicBoxVectors()]
     p = arr(ST0.getPositions(asNumpy=True)) * 1.01
-    # (the mesh is fixed when the engine is made, as stock OpenMM's grid: a running context keeps it across the change,
-    # while one made at the new box sizes its own - with the split cutoff DHFR's 30 points against 32, a different
-    # discretisation ~2.5e-4 nm apart in 100 steps. The test is the box change's, so its reference is a fresh context on
-    # the kept mesh; the distance to the freshly sized one is printed, not tested)
+    # A running Context keeps its mesh across a box change, as stock OpenMM does, so the reference is a fresh Context on
+    # the same mesh. The distance to one with a freshly sized mesh is printed only.
     x1 = run_from(ST0, 100, box=b, pos=p, prime=100)
     x2 = fresh_from(p, ST0.getVelocities(), b, 100, setup=ST0)
     x3 = fresh_from(p, ST0.getVelocities(), b, 100)
@@ -316,7 +304,7 @@ if want('box'):
                                                    f'(control {CTRL:.2e}; {rms(x1, x3):.2e} from one whose mesh is sized at the new box)')
 
 if want('positions'):
-    # positions set far from the ones the list was built for (another 20 ps on), after graphs replayed
+    # Positions 20 ps away set between step() calls: within 20x control of a fresh Context.
     c, integ = ctx(S); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(10000)
     far = c.getState(getPositions=True).getPositions(asNumpy=True); del c, integ
     x1 = run_from(ST0, 100, pos=far, prime=100)
@@ -324,10 +312,10 @@ if want('positions'):
     d = rms(x1, x2); report('positions', d < 20 * CTRL, f'positions set 20 ps away between step() calls: {d:.2e} nm from a fresh context (control {CTRL:.2e})')
 
 if want('forces'):
-    # forces OpenMM reports after omm's integrator has run against a fresh context's at the same positions (OpenMM's own
-    # integrator: omm's force alone, none of what omm's integrator leaves out or forks)
+    # Forces and energy reported after 500 integrator steps against a fresh VerletIntegrator Context at the same
+    # positions: forces 1e-5 relative RMS, energy 0.05 kJ/mol.
     c, integ = ctx(S); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(500)
-    st = c.getState(getPositions=True, getForces=True, getEnergy=True); del c, integ   # (omm: one context a process)
+    st = c.getState(getPositions=True, getForces=True, getEnergy=True); del c, integ
     c2 = mm.Context(S, mm.VerletIntegrator(0.001), CUDA, {'Precision': 'mixed'}); c2.setPositions(st.getPositions())
     st2 = c2.getState(getForces=True, getEnergy=True)
     f1, f2 = arr(st.getForces(asNumpy=True), u.kilojoule_per_mole / u.nanometer), arr(st2.getForces(asNumpy=True), u.kilojoule_per_mole / u.nanometer)
@@ -336,22 +324,20 @@ if want('forces'):
     report('forces', r < 1e-5 and abs(de) < 0.05, f'after 500 steps: forces {r:.2e} rel RMS, energy {de:+.4f} kJ/mol from a fresh context')
 
 if want('verlet'):
-    # omm_openmm.VerletIntegrator against OpenMM's VerletIntegrator (omm's force under both) from one state, 100 steps;
-    # the control: OpenMM's VerletIntegrator twice
+    # openmm-opt's VerletIntegrator against OpenMM's over 100 steps: within 20x OpenMM's own run-to-run spread, and
+    # kinetic energy within 1e-3 relative.
     def run(mk, steps):
         integ = mk(); c = mm.Context(S, integ, CUDA, {'Precision': 'mixed'}); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities())
         integ.step(steps); x = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); ke = c.getState(getEnergy=True).getKineticEnergy().value_in_unit(u.kilojoule_per_mole); del c, integ; return x, ke
     xo, keo = run(lambda: omm_openmm.VerletIntegrator(0.002, tune_list=False), 100)
     x1, ke1 = run(lambda: mm.VerletIntegrator(0.002), 100); x2, _ = run(lambda: mm.VerletIntegrator(0.002), 100)
     d, ctl = rms(xo, x1), rms(x1, x2)
-    # (the kinetic energy reported as OpenMM's Verlet reports it - the half-step velocities moved half a step on by the
-    # forces - so the same number to the trajectories' rounding; the half-step one was ~1% off, past 1e-3)
+    # Kinetic energy is reported as OpenMM's Verlet does, from velocities advanced half a step by the forces.
     report('verlet', d < 20 * max(ctl, 1e-7) and abs(keo - ke1) < 1e-3 * abs(ke1), f"omm's VerletIntegrator against OpenMM's, 100 steps: {d:.2e} nm (OpenMM's twice {ctl:.2e}), kinetic {keo:.1f} against {ke1:.1f} ({(keo - ke1) / ke1:+.1e})")
 
 if want('nosehoover'):
-    # omm_openmm.NoseHooverIntegrator against OpenMM's NoseHooverIntegrator (omm's force under both) from one state: the
-    # scheme is deterministic, so the positions after 100 steps are the same to the forces' rounding (the control:
-    # OpenMM's twice); then 20 ps, the temperature held
+    # openmm-opt's NoseHooverIntegrator against OpenMM's: deterministic, so 100 steps must agree within 20x OpenMM's own
+    # spread; after 20 ps the temperature must be 295-305 K. Checked with and without the native loop.
     def run(mk, steps):
         integ = mk(); c = mm.Context(S, integ, CUDA, {'Precision': 'mixed'}); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities())
         integ.step(steps); x = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); ke = c.getState(getEnergy=True).getKineticEnergy().value_in_unit(u.kilojoule_per_mole)
@@ -365,8 +351,8 @@ if want('nosehoover'):
     report('nosehoover arrays', NAT[0] is False and da < 20 * max(ctl, 1e-7), f"the same on OpenMM's arrays (native_loop=False): {da:.2e} nm")
 
 if want('blown'):
-    # an unstable run stops with a message, as stock OpenMM's does (NaN), never on a CUDA error that ends the process:
-    # a water thrown at 200 nm/ps (0.4 nm a step), under omm's integrator and under OpenMM's
+    # An unstable run (a water thrown at 200 nm/ps) must raise OpenMM's "unstable" exception, as stock does, rather than
+    # a fatal CUDA error.
     msgs = []
     for own in (True, False):
         integ = omm_openmm.LangevinMiddleIntegrator(300, 0.0, 0.002, tune_list=False) if own else mm.LangevinMiddleIntegrator(300, 0.0, 0.002)
@@ -378,8 +364,8 @@ if want('blown'):
     report('blown', msgs == ['raised', 'raised'], f"a water at 200 nm/ps: omm's integrator {msgs[0]}, OpenMM's {msgs[1]}")
 
 if want('tune'):
-    # the list's settings chosen by timing: the same comparison part of the way through the candidates (each a new
-    # list) and after the choice
+    # Pair-list settings chosen by timing: forces (1e-5) and energy (0.05 kJ/mol) against a fresh Context while
+    # candidates are being tried and after the choice, and T within 285-315 K.
     c, integ = ctx(S, tune=True); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); res = []
     for steps in (1500, 20000):
         integ.step(steps); res.append(c.getState(getPositions=True, getForces=True, getEnergy=True))
@@ -394,8 +380,8 @@ if want('tune'):
     report('tune', worst < 1e-5 and wde < 0.05 and 285 < T < 315, f'list by timing, after 1500 and 21500 steps: forces {worst:.2e} rel RMS, energy {wde:.4f} kJ/mol from a fresh context, {T:.1f} K')
 
 if want('cmmotion'):
-    # the System's CMMotionRemover (frequency 1): removed at each step's start, the centre of mass keeps only the one
-    # step's noise, sqrt(3 kT (1 - exp(-2 gamma dt)) / M); without it it is thermal, sqrt(3 kT / M) - 30x more
+    # CMMotionRemover every step: the centre-of-mass speed must stay under 3x one step's noise,
+    # sqrt(3 kT (1 - exp(-2 gamma dt)) / M), and exceed it without the remover (thermal, sqrt(3 kT / M)).
     m = np.array([S.getParticleMass(i).value_in_unit(u.dalton) for i in range(S.getNumParticles())])
     kT = 0.00831446261815324 * 300; step_noise = np.sqrt(3 * kT * (1 - np.exp(-2 * 1.0 * 0.002)) / m.sum())
     vc = []
@@ -408,8 +394,8 @@ if want('cmmotion'):
            f'centre-of-mass speed after 5000 steps {vc[0]:.2e} nm/ps (one step\'s noise {step_noise:.2e}; without the remover {vc[1]:.2e})')
 
 if want('cmmotion'):
-    # a CMMotionRemover every 10 steps in omm-md's loop: the centre of mass's velocity 6 steps after a removal is those
-    # steps' noise - the same noise in the loop and on OpenMM's arrays, so the two agree far inside it
+    # CMMotionRemover every 10 steps: 6 steps after a removal, the centre-of-mass velocity in the native loop must match
+    # the arrays run (same noise) far within that noise.
     s10, _ = build()
     for f_ in s10.getForces():
         if isinstance(f_, mm.CMMotionRemover): f_.setFrequency(10)
@@ -425,7 +411,7 @@ if want('cmmotion'):
 for kind, mode in [(k, m) for k in ('iso', 'aniso', 'membrane', 'flexible') for m in ('device', 'openmm')] if want('barostat') else ():
     sb, _ = build(barostat=kind)
     c, integ = ctx(sb, barostat=mode); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities())
-    # (the flexible barostat begins with changes of 0.06 nm an element - none accepted until it has cut them: a longer run)
+    # The flexible barostat starts with large trial moves that are rejected until it shrinks them, so it runs longer.
     nst = 10000 if kind == 'flexible' else 2500; nm_ = nst // 25
     v0 = c.getState().getPeriodicBoxVolume().value_in_unit(u.nanometer ** 3); integ.step(nst)
     v1 = c.getState().getPeriodicBoxVolume().value_in_unit(u.nanometer ** 3)
@@ -433,12 +419,12 @@ for kind, mode in [(k, m) for k in ('iso', 'aniso', 'membrane', 'flexible') for 
     report(f'barostat {kind} {mode}', abs(v1 - v0) > 1e-3 and ((bs is not None and nm_ - 3 <= bs['tried'] + bs['tight'] <= nm_ and (bs['tight'] < 10 or kind == 'flexible') and 4 < bs['accepted'] < 0.9 * nm_) if mode == 'device' else bs is None),
            f'{type(BAROSTATS[kind]()).__name__} every 25 steps, its moves {"on the device" if mode == "device" else "by OpenMM"}: volume {v0:.3f} -> {v1:.3f} nm^3 over {nst} steps' +
            (f", {bs['accepted']} of {bs['tried']} accepted" if bs else ''))
-    del c, integ   # (closed before the next opens: one context at a time)
+    del c, integ   # one Context at a time
 
 for mode in ('device', 'openmm') if want('npt-forces') else ():
-    # under the barostat (its moves on the device inside the graphs, or OpenMM's own): at points along an NPT run, the
-    # running list's forces and energy against a list built at that box from the same positions (the same positions set
-    # again: a rebuild - one omm context a process); the control is that against a second rebuild
+    # At 12 points along an NPT run (device or OpenMM barostat), forces and energy from the running pair list against a
+    # list rebuilt by setting the same positions again. Forces within 3x the rebuild-to-rebuild spread (+1e-6), energy
+    # within 0.5 kJ/mol, and the volume must change.
     sb, _ = build(barostat=True)
     c, integ = ctx(sb, barostat=mode); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities())
     worst, wctl, edif = 0.0, 0.0, 0.0
@@ -460,11 +446,9 @@ for mode in ('device', 'openmm') if want('npt-forces') else ():
     del c, integ
 
 if want('npt-tuning'):
-    # the list's settings changed by its timing in the middle of an NPT run whose moves are on the device: the forces
-    # every 20 steps against a fresh context's at the same box and positions. A change of skins uploaded the host's copy
-    # of the pair constants - the box in it as the host last read it, older than the moves' - and the pairs ran on that
-    # box until the next accepted move (JAC from rest went to NaN in 2 runs of 100: Nonbonded::mirrorDeviceBox). The
-    # control is the same run with the timing off: what a fresh context's own list and order give.
+    # List tuning during an NPT run with device barostat moves: forces every 20 steps against a fresh Context at the same
+    # box and positions, each within 3x the worst of the same run with tuning off (+1e-6). This checks that uploading new
+    # pair constants after a skin change uses the device's current box (Nonbonded::mirrorDeviceBox).
     sb, _ = build(barostat=True)
     fu = u.kilojoule_per_mole / u.nanometer
     rel = lambda x, y: np.sqrt(((x - y) ** 2).sum() / (y ** 2).sum())
@@ -479,7 +463,7 @@ if want('npt-tuning'):
         del c, integ
         return rec, tuned
     runs = {t: records(t) for t in (True, False)}
-    c, integ = ctx(S)   # (no barostat, no timing: each record's box and positions set, its list built there)
+    c, integ = ctx(S)   # reference Context without barostat or tuning
     def errs(rec):
         out = []
         for box, pos, f in rec:
@@ -496,26 +480,25 @@ if want('npt-tuning'):
            f'steps against a fresh context at that box, worst rel RMS {wmax(et):.1e} (timing off {wmax(ec):.1e}), {bad} of 400 past 3x')
 
 if want('barostat-move'):
-    # the device's move (OmmBarostat.cuh) against the same move made from the host.
+    # The device barostat's moves (OmmBarostat.cuh) against the same moves computed on the host.
     def scaled(x, mols, f):
         y = x.copy(); f = np.broadcast_to(np.asarray(f, dtype=float), (3,))
         for m in mols: y[m] += x[m].mean(axis=0) * (f - 1)
         return y
     def box6(b6, f): return np.array([b6[0] * f[0], b6[1] * f[1], b6[2] * f[2], b6[3] * f[0], b6[4] * f[0], b6[5] * f[1]])
-    # its energies: a step so small nothing moves, and after each run of steps the last move's dE as the device had it
-    # against a second context's energies at the old and the trial states (the molecules' centres scaled, the box with
-    # them); and its choice against OpenMM's w = dE + P dV - tension dA - N kT ln(V'/V): no move of w <= 0 rejected,
-    # none of w > 30 kT accepted
+    # With dt so small that only the barostat moves, each round's last trial energy change must match a second Context's
+    # energies at the old and trial states within 0.25 kJ/mol. The scales, dA and the accept/reject choice must follow
+    # OpenMM's rule w = dE + P dV - tension dA - N kT ln(V'/V): no move with w <= -0.2 rejected, none with w > 30 kT accepted.
     BAR, KT = 6.02214076e23 * 1e-25, 0.00831446261815324 * 300
     for kind in ('iso', 'aniso', 'aniso-xy', 'membrane', 'membrane-tension', 'membrane-zfixed', 'flexible'):
         sb, _ = build(barostat=kind); B = BAROSTATS[kind]()
         c, integ = ctx(sb, friction=0, dt=1e-9); c.setPositions(ST0.getPositions()); mols = [np.array(m) for m in c.getMolecules()]
         sref = S
-        if kind == 'flexible':   # (OpenMM takes a triclinic box only in a context made for one - as a System with this barostat is: the same System, its barostat never moving, for the reference)
+        if kind == 'flexible':   # OpenMM accepts a triclinic box only in a Context built for one, so the reference keeps a frozen barostat
             sref, _ = build(barostat=kind)
             for f_ in sref.getForces():
                 if isinstance(f_, mm.MonteCarloFlexibleBarostat): f_.setFrequency(0)
-        pend = []   # (each checked move's device dE and its two states: the reference's energies there once the run's context is closed)
+        pend = []   # each checked move's device dE and its two states, evaluated after the run's Context is closed
         worst, boxok, wok, axes, rounds, checked = 0.0, True, True, set(), 10, 0
         for rnd in range(rounds):
             integ.step(77 if rnd == 0 else 75)
@@ -526,19 +509,19 @@ if want('barostat-move'):
             xo, xn = (scaled(x, mols, 1 / f), x) if st['last_accepted'] else (x, scaled(x, mols, f))
             trial = np.array(st['last_box_trial']); Vn = trial[0] * trial[1] * trial[2]
             dev = st['last_e_new'] - st['last_e_old'] + st['e_volume'] * (1 / Vn - 1 / V)
-            # (a move not taken has no energy to hold to: its trial was past what the list covers)
+            # A move skipped as too large for the pair list has no energy to check.
             if not st['last_tight']: pend.append((dev, xn, trial, xo, old)); checked += 1
-            if kind == 'flexible':   # (the box's elements each moved, the centres by the diagonal's ratios; its own w)
+            if kind == 'flexible':   # every box element moves; centres scale by the diagonal ratios; its own w
                 wok &= np.abs(f - trial[:3] / old[:3]).max() < 1e-12 and abs(st['last_dV'] - (Vn - V)) < 1e-9
                 w = dev + BAR * (Vn - V) - (len(mols) - 2) * KT * np.log(Vn / V) - KT * np.log(trial[0] ** 2 * trial[1] / (old[0] ** 2 * old[1]))
                 wok &= (st['last_tight'] or not (w <= -0.2 and not st['last_accepted'])) and not (w > 30 * KT and st['last_accepted'])
                 continue
             wok &= np.abs(trial - box6(old, f)).max() < 1e-12
-            # (the scales the barostat's own rule gives for this axis and volume change, and its w)
+            # The scales the barostat's rule gives for this axis and volume change.
             r = (V + st['last_dV']) / V if not (kind == 'membrane-tension') else None
             if kind == 'iso': want_f = np.full(3, r ** (1 / 3))
             elif kind.startswith('aniso'): want_f = np.ones(3); want_f[ax] = r
-            elif kind == 'membrane-tension': want_f = f   # (the volume kept: dV is reported as zero, the scales checked by their product)
+            elif kind == 'membrane-tension': want_f = f   # constant volume: dV is zero, so only the product of the scales is checked
             else: want_f = np.array([r ** 0.5, r ** 0.5, 1.0]) if ax < 2 else np.array([1.0, 1.0, r])
             wok &= np.abs(f - want_f).max() < 1e-12 and (kind != 'membrane-tension' or (abs(f.prod() - 1) < 1e-12 and st['last_dV'] == 0))
             wok &= {'aniso-xy': ax in (0, 1), 'membrane-zfixed': ax == 0, 'membrane': ax in (0, 2), 'iso': ax == 0}.get(kind, True)
@@ -550,12 +533,11 @@ if want('barostat-move'):
         del c, integ
         E = at_states(sref, [q for r in pend for q in ((r[1], r[2]), (r[3], r[4]))], prime=start_of(ST0))
         worst = wmax([abs(r[0] - (E[2 * k] - E[2 * k + 1])) for k, r in enumerate(pend)])
-        # (a one-axis move's first tries - 1% of the volume in one length - can be past the list's skins for the protein: not
-        # taken, the largest cut; an isotropic move's never here)
+        # A one-axis move's first trials can exceed the pair list's skin and be skipped; an isotropic move's must not.
         report(f'barostat-move {kind}', worst < 0.25 and checked >= rounds // 2 and boxok and wok and st['tried'] + st['tight'] == 3 * rounds and (st['tight'] == 0 or kind != 'iso') and st['tried'] >= (1 if kind == 'flexible' else 2) * rounds,
                f"{type(B).__name__}: the last move's dE of {checked} of {rounds} runs against a second context's energies at the two states: within {worst:.4f} kJ/mol; "
                f"the scales, dA and the choice as OpenMM's rule has them: {'yes' if wok else 'NO'} (axes moved {sorted(axes)}, {st['accepted']} of {st['tried']} accepted, {st['tight']} not taken)")
-    # ...and with virtual sites (a TIP4P-Ew box: each M site moves with its water)
+    # The same with virtual sites (TIP4P-Ew water box), within 0.25 kJ/mol.
     import openmm.app as app
     ff = app.ForceField('tip4pew.xml'); mod = app.Modeller(app.Topology(), [])
     mod.addSolvent(ff, model='tip4pew', boxSize=mm.Vec3(4, 4, 4) * u.nanometer)
@@ -585,8 +567,9 @@ if want('barostat-move'):
            + (f" ({st['accepted']} of {st['tried']} accepted)" if st else ' (no device barostat)'))
     sb, _ = build(barostat=True)
     c, integ = ctx(sb, friction=0); mols = [np.array(m) for m in c.getMolecules()]; del c, integ
-    # its dynamics: zero friction, one move in 42 steps (at the 30th), accepted or rejected as its seed has it; and a run
-    # with no barostat stepped to the move, its centres and box scaled by hand if the move was accepted, and stepped on
+    # Dynamics across a move: one barostat move inside a graph (at step 30 of 42, zero friction) against a run without a
+    # barostat whose box and centres are scaled by hand at the same step. Accepted and rejected moves must both match
+    # within 3x control (+1e-6 nm), and an accepted move must differ from no move by over 30x control.
     def nvt(steps_list, st0, box=None, pos=None):
         c, integ = ctx(S, friction=0); c.setPeriodicBoxVectors(*(box or st0.getPeriodicBoxVectors())); c.setPositions(pos if pos is not None else st0.getPositions()); c.setVelocities(st0.getVelocities())
         for k in steps_list: integ.step(k)
@@ -605,12 +588,12 @@ if want('barostat-move'):
         end = nvt([13], at29, box=[v * f for v in at29.getPeriodicBoxVectors()], pos=scaled(x29, mols, f) if acc else None)
         got[acc] = (np.abs(xb - arr(end.getPositions(asNumpy=True))).max(), np.abs(xb - ctl).max(), f)
         if len(got) == 2: break
-    c_ = np.abs(arr(nvt([13], at29).getPositions(asNumpy=True)) - ctl).max()   # (the control: the unmoved run broken at step 29 against unbroken)
+    c_ = np.abs(arr(nvt([13], at29).getPositions(asNumpy=True)) - ctl).max()   # control: the run split at step 29 against unsplit
     ok = len(got) == 2 and all(v[0] < 3 * max(c_, 1e-6) + 1e-6 for v in got.values()) and got.get(True, (0, 0))[1] > 30 * c_
     report('barostat-move steps', ok, 'a move inside a graph against the same move made from the host, positions after 42 steps: ' +
            ', '.join(f"{'accepted (scale %.6f)' % v[2] if k else 'rejected'} {v[0]:.2e} nm" for k, v in sorted(got.items())) +
            f" (control {c_:.2e}; an accepted move against no move {got.get(True, (0, 0))[1]:.1e})")
-    # a run stepped a step a call: its moves are made all the same
+    # Barostat moves still happen when step() is called one step at a time (at least 4 in 130 calls).
     c, integ = ctx(sb); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities())
     for k in range(130): integ.step(1)
     st = omm_openmm.barostat_state(c)
@@ -618,10 +601,9 @@ if want('barostat-move'):
     del c, integ
 
 if want('external'):
-    # CustomExternalForces (restraints to a place) in omm-md's loop: each one's expression compiled into a kernel of the
-    # loop's own (OmmIntegrator.cuh's ExtForce) - a periodic one and one of absolute coordinates, global and per-particle
-    # parameters. The loop against the step on OpenMM's arrays (OpenMM's kernel for them), zero friction; then under a
-    # barostat, the device's energy change at a trial against the context's own, and an accepted move's forces.
+    # CustomExternalForce restraints compiled into the native loop (periodic and absolute, global and per-particle
+    # parameters) against OpenMM's kernel, zero friction: within 6e-5 nm (vs_two), and the restraints must matter (>10x).
+    # Under a barostat: trial energy changes within 0.25 kJ/mol, and an accepted move integrates from the trial's forces.
     PX = arr(POS); HEAVY = [i for i in range(S.getNumParticles()) if S.getParticleMass(i).value_in_unit(u.dalton) > 2]
     def restrained(barostat=False, cm=True, k=2000.0, absolute=True, spread=False):
         s, _ = build(barostat=barostat, cm=cm)
@@ -647,7 +629,7 @@ if want('external'):
         for m in mols: y[m] += x[m].mean(axis=0) * (np.asarray(f) - 1)
         return y
     def b6vec(b6): return mm.Vec3(b6[0], 0, 0), mm.Vec3(b6[3], b6[1], 0), mm.Vec3(b6[4], b6[5], b6[2])
-    def still(cm=True):   # (the same System, its barostat never moving: the reference's energies and forces)
+    def still(cm=True):   # the same System with a frozen barostat, for reference energies and forces
         sr = restrained(barostat='iso', cm=cm, k=2e4, absolute=False, spread=True)
         for f_ in sr.getForces():
             if isinstance(f_, mm.MonteCarloBarostat): f_.setFrequency(0)
@@ -655,7 +637,7 @@ if want('external'):
     worst, big, nlx, _, mols = trials(restrained(barostat='iso', k=2e4, absolute=False, spread=True), still(), 8)
     ok = nlx[0] and worst < 0.25 and big > 100
     report('external barostat', ok, f"the device's moves with restraints across the box: a trial's energy change against the context's own, worst {worst:.3f} kJ/mol of changes up to {big:.0f}")
-    # an accepted move's forces: from rest over 27 tiny steps an atom outside the constraints has m v / dt = a F(before) + (27 - a) F(at the trial)
+    # From rest over 27 tiny steps, an unconstrained atom has m v / dt = a F(before) + (27 - a) F(at the trial).
     sr = still(cm=False)
     ext = next(f_ for f_ in sr.getForces() if isinstance(f_, mm.CustomExternalForce)); cons = set()
     for k in range(sr.getNumConstraints()): cons.update(sr.getConstraintParameters(k)[:2])
@@ -679,9 +661,8 @@ if want('external'):
            'an accepted move: the restrained atoms outside constraints integrate from the trial\'s forces - ' + (f'summed forces off by {best[0]:.1f} (every such atom: {best[1]:.1f}) where the move changed the restraints\' by {best[2]:.0f}' if best else 'no accepted first move in 39 seeds'))
 
 if want('custom'):
-    # CustomBondForce, CustomAngleForce, CustomTorsionForce and CustomCompoundBondForce in omm-md's loop (each expression a kernel of the loop's
-    # own, OpenMM's geometry): on the System's own bonds, angles and torsions with strengths that matter, global and
-    # per-term parameters, one force periodic - the loop against the step on OpenMM's arrays, zero friction
+    # Custom bond, angle, torsion and compound-bond forces (with tabulated functions) compiled into the native loop,
+    # against OpenMM's kernels at zero friction: within 6e-5 nm (vs_two), and the forces must matter (>10x).
     def customised():
         s, _ = build()
         hb = next(f for f in s.getForces() if isinstance(f, mm.HarmonicBondForce)); ha = next(f for f in s.getForces() if isinstance(f, mm.HarmonicAngleForce)); pt = next(f for f in s.getForces() if isinstance(f, mm.PeriodicTorsionForce))
@@ -706,8 +687,8 @@ if want('custom'):
            f"custom bonds, angles, torsions and compound bonds (tabulated functions in them) in omm-md's loop against OpenMM's kernels for them, 100 steps: {d:.2e} nm (control {ctl:.2e}; without them {eff:.2e})")
 
 if want('centroid'):
-    # CustomCentroidBondForce in omm-md's loop (the groups' centres, the bonds over them, the forces back by weight)
-    # against OpenMM's own kernel (the steps one at a time there), zero friction; a periodic one beside the device's barostat
+    # CustomCentroidBondForce in the native loop against OpenMM's kernel, zero friction, 200 steps: within 6e-5 nm
+    # (vs_two) and mattering (>10x). It must also keep the native loop and device barostat when a barostat is present.
     HV = [i for i in range(S.getNumParticles()) if S.getParticleMass(i).value_in_unit(u.dalton) > 2]
     def centroided(barostat=False):
         s, _ = build(barostat=barostat)
@@ -723,7 +704,8 @@ if want('centroid'):
            f"centroid bonds in omm-md's loop against OpenMM's kernel, 200 steps: {d:.2e} nm (control {ctl:.2e}; without them {eff:.2e})")
     c, integ = ctx(centroided(barostat='iso')); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(600); st = omm_openmm.barostat_state(c)
     report('centroid barostat', omm_openmm.native_loop(c)[0] and st is not None and st['tried'] > 10, f"beside a barostat: omm-md's loop, the device's moves ({st['tried'] if st else 0} tried in 600 steps)"); del c, integ
-    # a compound bond between two molecules: its energy changes with a move the device would not see - OpenMM's barostat's
+    # A compound bond spanning two molecules changes energy under a barostat move in a way the device move cannot see,
+    # so the loop must fall back and OpenMM's barostat must move the box.
     sm, _ = build(barostat='iso'); water_o = next(i for i in reversed(HV))
     cb = mm.CustomCompoundBondForce(2, '50*(distance(p1,p2)-1.0)^2'); cb.addBond([HV[0], water_o], []); sm.addForce(cb)
     c, integ = ctx(sm); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(300); nl = omm_openmm.native_loop(c)
@@ -731,9 +713,9 @@ if want('centroid'):
     report('barostat span', not nl[0] and omm_openmm.barostat_state(c) is None and v0 != v1, f"a compound bond across two molecules beside a barostat: {nl[1]}; the box moved by OpenMM's barostat"); del c, integ
 
 if want('cv'):
-    # a CustomCVForce in omm-md's loop: three collective variables (a distance, a distance between two groups' centres, a
-    # torsion), an expression with a tabulated bias over two of them and a global parameter - against OpenMM's own (its
-    # expression on the host, a step at a time); the bias changed after 100 steps of 200 (metadynamics' way); a parameter set
+    # CustomCVForce in the native loop (distance, centroid distance, torsion and bonded-force variables, a tabulated 2D
+    # bias, a global parameter) against OpenMM's, 200 zero-friction steps: within 3x max(control, 3e-4) nm and mattering
+    # (>10x). Also with the bias table changed, or the global parameter set, after 100 steps.
     HV = [i for i in range(S.getNumParticles()) if S.getParticleMass(i).value_in_unit(u.dalton) > 2]
     pt_ = next(f for f in S.getForces() if isinstance(f, mm.PeriodicTorsionForce))
     def with_cv():
@@ -762,8 +744,8 @@ if want('cv'):
         report(f'cv {ch}', rms(ya, yb) < 3 * max(ctl, 3e-4) and rms(ya, xa) > 10 * rms(ya, yb), f"{'the tabulated bias' if ch == 'bias' else 'a global parameter'} changed after 100 steps of 200: {rms(ya, yb):.2e} nm from OpenMM's own ({rms(ya, xa):.2e} from the run without the change)")
 
 if want('cv'):
-    # ...and beside the device's barostat: a trial's energy change against the context's own (the variables at the
-    # trial's positions), and an accepted move's forces - the atoms outside constraints, from rest over 27 tiny steps
+    # CustomCVForce with the device barostat: trial energy changes within 0.25 kJ/mol, and an accepted move integrates
+    # from the trial's forces (unconstrained atoms from rest over 27 tiny steps).
     def with_cv_b(freq=None, cm=True):
         s, cv = with_cv()
         s.addForce(BAROSTATS['iso']())
@@ -800,8 +782,8 @@ if want('cv'):
     report('cv move', best is not None and best[0] <= 1.5 * best[1] + 1.0, "an accepted move: the variables' atoms outside constraints integrate from the forces at the trial - " + (f'summed forces off by {best[0]:.1f} (every such atom: {best[1]:.1f})' if best else 'no accepted first move in 39 seeds'))
 
 if want('rmsd'):
-    # RMSDForce in omm-md's loop (the superposition solved on the device; OpenMM's on the host): as a CustomCVForce's
-    # variable in a stiff restraint to the starting structure, and as a force of the System's own
+    # RMSDForce in the native loop (superposition solved on the device) against OpenMM's, as a CustomCVForce variable in
+    # a stiff restraint and as a standalone force: within 3x max(control, 3e-4) nm over 200 steps.
     HV = [i for i in range(S.getNumParticles()) if S.getParticleMass(i).value_in_unit(u.dalton) > 2]
     def rmsd_sys(kind):
         s, _ = build(); r = mm.RMSDForce(POS, HV[0:900:3])
@@ -814,18 +796,17 @@ if want('rmsd'):
             c, integ = ctx(sys_, friction=0, native=native); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(200)
             out[name] = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); nat[name] = omm_openmm.native_loop(c); del c, integ
         d, ctl, eff = rms(out['loop'], out['arrays']), rms(out['arrays'], out['arrays again']), rms(out['loop'], out['free'])
-        report(f'rmsd {kind}', nat['loop'][0] and not nat['arrays'][0] and d < 3 * max(ctl, 3e-4) and (eff > 10 * d or kind == 'own'),   # (the System's own: a unit force over 300 atoms - its effect is under the forces' rounding; the kernels are the variable's)
+        report(f'rmsd {kind}', nat['loop'][0] and not nat['arrays'][0] and d < 3 * max(ctl, 3e-4) and (eff > 10 * d or kind == 'own'),   # a standalone RMSDForce is too weak to have a measurable effect
                f"an RMSDForce ({'a CustomCVForce variable' if kind == 'cv' else 'the System own'}) in omm-md's loop against OpenMM's, 200 steps: {d:.2e} nm (control {ctl:.2e}; without it {eff:.2e})" + ('' if nat['loop'][0] else f' - not the loop: {nat["loop"][1]}'))
 
 if want('pair'):
-    # CustomNonbondedForce in omm-md's loop (a pair kernel compiled from its expression over the engine's list) against
-    # OpenMM's own (its utilities' list, a step at a time): a Lennard-Jones form with per-particle parameters, a switching
-    # function and a shorter cutoff; a table by type (NBFIX's shape); interaction groups, two of them overlapping, and a
-    # sparse one (an alchemical term's shape)
+    # CustomNonbondedForce in the native loop against OpenMM's, 100 zero-friction steps: within 3x max(control, 1e-5) nm
+    # and mattering (>10x). Kinds: LJ with switching, type tables (NBFIX-like), interaction groups (overlapping, sparse,
+    # direct), computed values, and small-skin overflow. Each must also take the expected engine path (engine_paths).
     def paired(kind, barostat=False, cm=True):
         s, _ = build(barostat=barostat, cm=cm, **({'skin': 0.02, 'overflow': 1024} if kind in ('direct overflow', 'fold overflow') else {})); om = next(f for f in s.getForces() if not isinstance(f, (mm.HarmonicBondForce, mm.HarmonicAngleForce, mm.PeriodicTorsionForce, mm.CMMotionRemover, mm.MonteCarloBarostat)))
         nbx = systems.make(a.system, 0.9, 5e-4, None, None)[0]; nbf = next(f for f in nbx.getForces() if isinstance(f, mm.NonbondedForce)); n_ = s.getNumParticles()
-        if kind in ('table', 'table wide'):   # ('table wide': 250 types - past the 200 classes the engine's table takes, the separate kernel's tabulated functions)
+        if kind in ('table', 'table wide'):   # 'table wide' has 250 types, more than the engine table's 200 classes
             nt = 250 if kind == 'table wide' else 3
             cn = mm.CustomNonbondedForce('acoef(t1, t2)/r^12 - bcoef(t1, t2)/r^6'); cn.addPerParticleParameter('t')
             A = [[1e-9 * (1 + (i + j) % 5) for j in range(nt)] for i in range(nt)]; B = [[2e-5 * (1 + 0.5 * (abs(i - j) % 3)) for j in range(nt)] for i in range(nt)]
@@ -836,17 +817,16 @@ if want('pair'):
             if kind == 'computed': cn.addComputedValue('w', 'sqrt(e)*(1+0.2*k)')
             for i in range(n_): cn.addParticle([0.14 + 0.01 * (i % 4), 1.0 + 0.5 * (i % 3)])
             if kind not in ('fold', 'fold overflow'): cn.setUseSwitchingFunction(True); cn.setSwitchingDistance(0.65)
-        cn.setNonbondedMethod(mm.CustomNonbondedForce.CutoffPeriodic); cn.setCutoffDistance(0.8 if kind not in ('table', 'table wide', 'fold', 'fold overflow') else 0.9); cn.setUseLongRangeCorrection(barostat is not False and kind != 'direct')   # (the correction over interaction groups is the host's under a barostat: 'direct' beside one without it) ('table' and 'fold': of Lennard-Jones form with the omm force's cutoff and no switch - the engine's own pair kernel's, where the classes are few)
+        cn.setNonbondedMethod(mm.CustomNonbondedForce.CutoffPeriodic); cn.setCutoffDistance(0.8 if kind not in ('table', 'table wide', 'fold', 'fold overflow') else 0.9); cn.setUseLongRangeCorrection(barostat is not False and kind != 'direct')   # 'direct' runs without the long-range correction, which the host computes for interaction groups under a barostat
         for k in range(nbf.getNumExceptions()): p1, p2 = nbf.getExceptionParameters(k)[:2]; cn.addExclusion(p1, p2)
         if kind == 'groups': cn.addInteractionGroup(range(0, 1500), range(1000, 9000)); cn.addInteractionGroup(range(500, 2500), range(2000, n_))
-        if kind == 'sparse': cn.addInteractionGroup(range(100, 400), range(0, n_))   # (a few atoms against every atom - themselves too: the kernel's scan that loads an entry only where a group holds it)
-        if kind in ('direct', 'direct overflow'): cn.addInteractionGroup(range(100, 160), range(0, n_)); cn.addInteractionGroup(range(140, 180), range(150, 4000))   # (fewer still, two groups overlapping: each of them against every slot, no list - pairs of two of them, a pair two groups hold, the exclusions)
-        if kind == 'computed':   # (a computed value in the expression's place of a parameter, and 40 interaction groups)
+        if kind == 'sparse': cn.addInteractionGroup(range(100, 400), range(0, n_))   # a few atoms against every atom
+        if kind in ('direct', 'direct overflow'): cn.addInteractionGroup(range(100, 160), range(0, n_)); cn.addInteractionGroup(range(140, 180), range(150, 4000))   # two small overlapping groups, evaluated directly without a list
+        if kind == 'computed':   # a computed value instead of a parameter, and 40 interaction groups
             for g_ in range(40): cn.addInteractionGroup(range(50 * g_, 50 * g_ + 400), range(4000 + 100 * g_, n_))
         s.addForce(cn); return s
-    # which engine path each kind must take, from the system: the table where its classes (the force's parameters with the
-    # atom's own sigma and epsilon) are at most 200 (pairLJTable); the expression in the engine's pair kernel
-    # (ommPairFused) where it is not a table, not sparse (some group's smaller set a twentieth of the atoms or more) and not direct
+    # Expected engine path: the LJ table (pairLJTable) when there are at most 200 parameter classes; otherwise the engine's
+    # pair kernel (ommPairFused) unless every interaction group is sparse (smaller set under 1/20 of the atoms).
     def engine_paths(kind):
         sys_ = paired(kind); cn = next(f for f in sys_.getForces() if isinstance(f, mm.CustomNonbondedForce))
         nbf = next(f for f in systems.make(a.system, 0.9, 5e-4, None, None)[0].getForces() if isinstance(f, mm.NonbondedForce)); n_ = sys_.getNumParticles()
@@ -856,7 +836,7 @@ if want('pair'):
         groups = [cn.getInteractionGroupParameters(q) for q in range(cn.getNumInteractionGroups())]
         sparse = bool(groups) and all(20 * min(len(g1), len(g2)) < n_ for g1, g2 in groups)
         return fold, not fold and not sparse
-    for kind in ('lj', 'table', 'table wide', 'fold', 'fold overflow', 'groups', 'sparse', 'direct', 'direct overflow', 'computed'):   # ('direct overflow', 'fold overflow': 0.02 nm skins and overflow atoms - the engine's, beside a direct pass and through the table)
+    for kind in ('lj', 'table', 'table wide', 'fold', 'fold overflow', 'groups', 'sparse', 'direct', 'direct overflow', 'computed'):   # the overflow kinds use 0.02 nm skins and an overflow buffer
         out = {}; nat = {}; said = ''
         for name, sys_, native in (('loop', paired(kind), True), ('arrays', paired(kind), False), ('arrays again', paired(kind), False), ('free', S, True)):
             def go():
@@ -868,7 +848,8 @@ if want('pair'):
         folded, fused = 'Lennard-Jones table' in said, 'evaluated in openmm-opt\'s own pair kernel' in said
         report(f'pair {kind}', nat['loop'][0] and not nat['arrays'][0] and d < 3 * max(ctl, 1e-5) and eff > 10 * d and (folded, fused) == engine_paths(kind),
                f"a CustomNonbondedForce ({kind}) in omm-md's loop against OpenMM's own, 100 steps: {d:.2e} nm (control {ctl:.2e}; without it {eff:.2e}){'; the engine table' if folded else ''}{'; in the engine kernel' if fused else ''}" + ('' if nat['loop'][0] else f' - not the loop: {nat["loop"][1]}'))
-    # beside the device's barostat: a trial's energy change (the pairs' and the long-range correction's) against the context's own
+    # With the device barostat: trial energy changes (pairs and long-range correction) within 0.25 kJ/mol, and the
+    # long-range correction coefficient within 2e-3 relative (+0.5) of OpenMM's.
     def scaled_(x, mols, f):
         y = x.copy()
         for m in mols: y[m] += x[m].mean(axis=0) * (np.asarray(f) - 1)
@@ -881,8 +862,8 @@ if want('pair'):
         worst, _, nlb, stl, _ = trials(paired(bk, barostat='iso'), sr, 8); ev_with = stl['e_volume']
         report(f'pair barostat {bk}', nlb[0] and worst < 0.25, f"a CustomNonbondedForce beside the device's barostat: a trial's energy change against the context's own, worst {worst:.3f} kJ/mol" + ('' if nlb[0] else f' - not the loop: {nlb[1]}'))
         if bk == 'direct': continue
-        # (the long-range correction's coefficient as the device has it - the move's volume term with the force, less without -
-        # against OpenMM's: the energy with the correction less without it, times the volume)
+        # Device coefficient: the barostat's volume term with the force minus without it. OpenMM's: (E with correction -
+        # E without) times the volume.
         c, integ = ctx(build(barostat='iso')[0], friction=0, dt=1e-9); c.setPositions(ST0.getPositions()); integ.step(77); ev_none = omm_openmm.barostat_state(c)['e_volume']; del c, integ
         es = []
         for lrc in (True, False):
@@ -895,9 +876,8 @@ if want('pair'):
         report(f'pair correction {bk}', abs(coef_dev - coef_ref) < 2e-3 * abs(coef_ref) + 0.5, f"the long-range correction's coefficient: {coef_dev:.2f} kJ nm^3/mol on the device, OpenMM's {coef_ref:.2f}")
 
 if want('tight'):
-    # an Ewald tolerance float cannot reach (2e-5): the omm force's engine in double inside a mixed-precision context - the
-    # loop takes its forces and gives it its positions in double. Against the step on OpenMM's arrays; the device's
-    # barostat's trial energies; a CustomNonbondedForce's kernel into the engine's double forces
+    # Ewald tolerance 2e-5, which runs the engine in double inside a mixed Context: native loop against OpenMM's arrays
+    # within 2e-6 nm over 100 steps (with and without a CustomNonbondedForce), and barostat trial energies within 0.05 kJ/mol.
     def tight(barostat=False, pair=False):
         s = systems.make(a.system, 0.9, 2e-5, None, None)[0]
         i, nb = next((i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce))
@@ -916,7 +896,7 @@ if want('tight'):
             c, integ = ctx(tight(pair=kind == 'pair'), friction=0, native=native); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(100)
             out[name] = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); nat[name] = omm_openmm.native_loop(c); del c, integ
         d, ctl = rms(out['loop'], out['arrays']), rms(out['arrays'], out['arrays again'])
-        report(f'tight {kind}', nat['loop'][0] and not nat['arrays'][0] and d < 2e-6,   # (the bonded terms are single precision in both, each its own kernels: their rounding, as the native case's)
+        report(f'tight {kind}', nat['loop'][0] and not nat['arrays'][0] and d < 2e-6,   # bonded terms are single precision in both
                f"the engine in double{' with a CustomNonbondedForce' if kind == 'pair' else ''}: omm-md's loop against the step on OpenMM's arrays, 100 steps: {d:.2e} nm (control {ctl:.2e})" + ('' if nat['loop'][0] else f' - not the loop: {nat["loop"][1]}'))
     def scaled_(x, mols, f):
         y = x.copy()
@@ -930,15 +910,10 @@ if want('tight'):
     report('tight barostat', nlb[0] and worst < 0.05, f"the engine in double beside the device's barostat: a trial's energy change against the context's own, worst {worst:.4f} kJ/mol" + ('' if nlb[0] else f' - not the loop: {nlb[1]}'))
 
 if want('box-keep'):
-    # a new box: the first forces after (forces alone - the list as the force left it after the change: rebuilt today;
-    # kept, when a kept list is tried again: dev/omm.md, 'NPT: the barostat inside the graphs') against a list rebuilt
-    # there (the same positions
-    # set twice: one set reads as a step). The positions scaled with the box, as a barostat moves them - and left where
-    # they are, the box growing or shrinking by 1% at most (pairs across the box's faces move by the change with no atom
-    # moving in the slots' frame; shrinking further pushes them into each other: forces of 1e6, whose float rounding is
-    # the whole difference). A 0.02 nm
-    # skin, so what the references or the slack missed would be pairs missed. Measured per atom against the control,
-    # one rebuild against another; |f| over 1e4 left out (their rounding is the difference)
+    # The first forces after a box change against a list rebuilt there (setting the same positions twice forces a
+    # rebuild; one set reads as a step). Positions are scaled with the box, as a barostat does, or kept with the box
+    # changed by at most 1% (more would create overlaps). A 0.02 nm skin makes any missed pair visible. The largest
+    # per-atom difference must be under 4x rebuild-to-rebuild + 0.01 kJ/mol/nm, ignoring atoms with |f| > 1e4.
     sk, _ = build(skin=0.02)
     c, integ = ctx(sk); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(100)
     st = c.getState(getPositions=True); B = st.getPeriodicBoxVectors(); X = st.getPositions(asNumpy=True)
@@ -946,9 +921,9 @@ if want('box-keep'):
     def rebuilt(x): c.setPositions(x); c.setPositions(x); return F()
     worst, wctl, msg = 0.0, 0.0, []
     for sc, affine in ((1.005, 1), (0.995, 1), (1.019, 1), (0.981, 1), (1.003, 1), (0.997, 1), (1.005, 0), (1.019, 0), (0.995, 0), (0.99, 0)):
-        c.setPeriodicBoxVectors(*B); rebuilt(X)   # (the list built at the original box)
+        c.setPeriodicBoxVectors(*B); rebuilt(X)   # build the list at the original box
         x = X * sc if affine else X
-        if affine: c.setPositions(x)   # (one set: read as a step - the list kept)
+        if affine: c.setPositions(x)   # a single set reads as a step, so the list is kept
         c.setPeriodicBoxVectors(*[v * sc for v in B]); fk = F()
         f1 = rebuilt(x); f2 = rebuilt(x)
         ok = np.linalg.norm(f1, axis=1) < 1e4
@@ -958,9 +933,8 @@ if want('box-keep'):
     del c, integ
 
 if want('checkpoint'):
-    # a run loaded from a checkpoint replays: three runs of 200 steps from one, pairwise (the noise's counter is the
-    # context's step count, which the checkpoint holds; before, the integrator's own counter drew another stream, 0.11 nm
-    # apart) - against stock's integrator and force replaying the same way
+    # Three 200-step runs from one checkpoint must replay (within 10x stock's own replay spread): the noise counter is the
+    # Context's step count, which the checkpoint stores.
     def replays(omm):
         s, POS1 = (build() if omm else systems.make(a.system, 0.9, 5e-4, None, None)[:2])
         integ = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002, seed=3) if omm else mm.LangevinMiddleIntegrator(300, 1, 0.002)
@@ -974,7 +948,7 @@ if want('checkpoint'):
     report('checkpoint', d < 10 * max(ds, 1e-6), f'three runs of 200 steps from one checkpoint, furthest apart {d:.2e} nm (stock\'s integrator and force: {ds:.2e})')
 
 if want('seed'):
-    # seed 0 is OpenMM's "a fresh seed each context": two contexts must not take the same trajectory
+    # Seed 0 means a fresh seed per Context, so two runs must differ by over 100x two runs with seed 7.
     xs = []
     for _ in range(2):
         c, integ = ctx(S, seed=0); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(50)
@@ -988,6 +962,7 @@ if want('seed'):
     report('seed', d0 > 100 * max(d7, 1e-7), f'seed 0 twice {d0:.2e} nm apart after 50 steps, seed 7 twice {d7:.2e}')
 
 if want('double'):
+    # Double-precision Context: 500 steps stay finite with 270 < T < 330 K.
     c, integ = ctx(S, prec='double'); c.setPositions(ST0.getPositions()); c.setVelocities(ST0.getVelocities()); integ.step(500)
     st = c.getState(getEnergy=True)
     T = 2 * st.getKineticEnergy().value_in_unit(u.kilojoule_per_mole) / ((3 * S.getNumParticles() - S.getNumConstraints() - 3) * 0.00831446261815324)
@@ -996,14 +971,12 @@ if want('double'):
     del c, integ
 
 if want('double'):
-    # a double-precision context in omm-md's loop: the force sums, the bonded terms (compiled kernels in double; OpenMM's
-    # own keep their parameters in single precision, and so do these), the custom kernels and the sites in double. The loop
-    # against the step on OpenMM's arrays, 12 steps, each kind: to rounding where the arithmetic is the same (1e-12 nm),
-    # to 1e-10 where OpenMM's kernel orders its sums its own way (centroid, CV, pair) and 1e-9 with the big constraint
-    # components (their corrections are single precision by design); and the device's barostat's trial energies
+    # Double precision in the native loop against OpenMM's arrays, 12 steps per kind: 1e-12 nm where the arithmetic is
+    # the same, 1e-10 where OpenMM sums in a different order (centroid, CV, pair), 1e-9 with large constraint components
+    # (whose corrections are single precision). Barostat trial energies within 1e-4 kJ/mol.
     import openmm.app as app
     PX = arr(POS); n_ = S.getNumParticles(); HV = [i for i in range(n_) if S.getParticleMass(i).value_in_unit(u.dalton) > 2]
-    nbx_ = systems.make(a.system, 0.9, 5e-4, None, None)[0]; nbf_ = next(f for f in nbx_.getForces() if isinstance(f, mm.NonbondedForce))   # (the System kept: the force is its)
+    nbx_ = systems.make(a.system, 0.9, 5e-4, None, None)[0]; nbf_ = next(f for f in nbx_.getForces() if isinstance(f, mm.NonbondedForce))   # keep the System alive: the force belongs to it
     hb_ = next(f for f in S.getForces() if isinstance(f, mm.HarmonicBondForce)); ha_ = next(f for f in S.getForces() if isinstance(f, mm.HarmonicAngleForce)); pt_ = next(f for f in S.getForces() if isinstance(f, mm.PeriodicTorsionForce))
     def dsys(kind, barostat=False):
         s, _ = build(barostat=barostat)
@@ -1035,7 +1008,7 @@ if want('double'):
             for i in range(n_): cn.addParticle([0.14 + 0.01 * (i % 4), 1.0 + 0.5 * (i % 3)])
             cn.setNonbondedMethod(mm.CustomNonbondedForce.CutoffPeriodic); cn.setCutoffDistance(0.8); cn.setUseSwitchingFunction(True); cn.setSwitchingDistance(0.65)
             for k in range(nbf_.getNumExceptions()): p1, p2 = nbf_.getExceptionParameters(k)[:2]; cn.addExclusion(p1, p2)
-            if kind == 'pairdirect': cn.addInteractionGroup(range(100, 160), range(0, n_)); cn.addInteractionGroup(range(140, 180), range(150, 4000))   # (a sparse group's direct pass, in double)
+            if kind == 'pairdirect': cn.addInteractionGroup(range(100, 160), range(0, n_)); cn.addInteractionGroup(range(140, 180), range(150, 4000))   # sparse groups take the direct pass
             s.addForce(cn)
         return s
     def drun(sys_, native, nh=False, steps=12, state0=None):
@@ -1070,7 +1043,7 @@ if want('double'):
         report(f'double barostat {kind}', nlb[0] and worst < 1e-4, f"double precision, {kind}, beside the device's barostat: a trial's energy change against the context's own, worst {worst:.2e} kJ/mol" + ('' if nlb[0] else f' - not the loop: {nlb[1]}'))
 
 if want('nograph'):
-    # graph_steps longer than the run: every step taken directly - the same dynamics as the graph
+    # graph_steps longer than the run, so every step runs directly: within 20x control of the graphed run.
     xs = []
     for k in (50, 100000):
         ig = omm_openmm.LangevinMiddleIntegrator(300, 0, 0.002, graph_steps=k, seed=1)
@@ -1080,7 +1053,7 @@ if want('nograph'):
     report('nograph', d < 20 * CTRL, f'graphs against direct steps, 100 steps: {d:.2e} nm (control {CTRL:.2e})')
 
 if want('vsites'):
-    # a TIP4P-Ew box: each M site is a massless virtual site the integrator must place after every step from its water
+    # TIP4P-Ew water: after 6000 steps every M site is within 1e-5 nm of where its water puts it, and T is 285-315 K.
     import openmm.app as app
     ff = app.ForceField('tip4pew.xml'); mod = app.Modeller(app.Topology(), [])
     mod.addSolvent(ff, model='tip4pew', boxSize=mm.Vec3(4, 4, 4) * u.nanometer)
@@ -1089,7 +1062,7 @@ if want('vsites'):
     sv.addForce(omm_openmm.NonbondedForce(nb)); sv.removeForce(i)
     integ = omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002, seed=1)
     c = mm.Context(sv, integ, CUDA, {'Precision': 'mixed'}); c.setPositions(mod.positions); mm.LocalEnergyMinimizer.minimize(c, 10, 200)
-    c.setVelocitiesToTemperature(300 * u.kelvin, 1); integ.step(5000)   # (the clashing box's minimum heats it a while)
+    c.setVelocitiesToTemperature(300 * u.kelvin, 1); integ.step(5000)   # equilibrate: the freshly built box heats up at first
     ke = []
     for _ in range(10): integ.step(100); ke.append(c.getState(getEnergy=True).getKineticEnergy().value_in_unit(u.kilojoule_per_mole))
     st = c.getState(getPositions=True); x = arr(st.getPositions(asNumpy=True)); del c, integ
@@ -1103,33 +1076,32 @@ if want('vsites'):
     report('vsites', nv > 0 and worst < 1e-5 and 285 < T < 315, f'{nv} TIP4P-Ew M sites after 6000 steps: furthest {worst:.1e} nm from where their water puts them, temperature {T:.1f} K')
 
 if want('vsites'):
-    # the sites in omm-md's loop (their forces moved to their atoms, the sites placed from them: ommSiteForces,
-    # ommSitePlace) against the step on OpenMM's arrays (OpenMM's own), zero friction: TIP4P-Ew's average of three atoms,
-    # TIP5P's two sites out of the water's plane, a LocalCoordinatesSite
+    # Virtual sites in the native loop (ommSiteForces, ommSitePlace) against OpenMM's arrays at zero friction: TIP4P-Ew,
+    # TIP5P out-of-plane sites, LocalCoordinatesSite and SymmetrySite. Within 3x max(control, 3e-4) nm, and every site
+    # within 1e-5 nm of its defined position.
     import openmm.app as app
     def water_box(model, xml):
         ff = app.ForceField(xml); mod = app.Modeller(app.Topology(), []); mod.addSolvent(ff, model=model, boxSize=mm.Vec3(3.2, 3.2, 3.2) * u.nanometer)
         sv = ff.createSystem(mod.topology, nonbondedMethod=app.PME, nonbondedCutoff=0.9 * u.nanometer, constraints=app.HBonds, rigidWater=True, ewaldErrorTolerance=5e-4)
         return sv, mod.positions
     for name, (model, xml) in (('tip4pew', ('tip4pew', 'tip4pew.xml')), ('tip5p', ('tip5p', 'tip5p.xml')), ('local', ('tip4pew', 'tip4pew.xml')), ('sym', ('tip4pew', 'tip4pew.xml')), ('symbox', ('tip4pew', 'tip4pew.xml'))):
-        if name.startswith('sym') and not hasattr(mm, 'SymmetrySite'):   # (OpenMM 8.3's: before it no such site, and the plugin is built without it)
+        if name.startswith('sym') and not hasattr(mm, 'SymmetrySite'):   # SymmetrySite exists from OpenMM 8.3
             print(f'{"vsites loop " + name:<22} skip this OpenMM ({mm.__version__}) has no SymmetrySite', flush=True); continue
         sv, p0 = water_box(model, xml)
-        if name.startswith('sym'):   # (each M site a SymmetrySite of its oxygen: a shift; or the box's twofold axis - in fractional coordinates; the site a small charge with a Lennard-Jones core: it lands among other waters)
+        if name.startswith('sym'):   # M sites as SymmetrySites of the oxygen: a shift, or the box's twofold axis in fractional coordinates
             nbf_ = next(f for f in sv.getForces() if isinstance(f, mm.NonbondedForce))
-            if name == 'symbox': nbf_.setExceptionsUsePeriodicBoundaryConditions(True)   # (a site's exclusions with its water reach across the box: by the nearest image in both)
+            if name == 'symbox': nbf_.setExceptionsUsePeriodicBoundaryConditions(True)   # the site's exclusions with its water span the box
             for k in range(sv.getNumParticles()):
                 if not sv.isVirtualSite(k): continue
                 o_ = sv.getVirtualSite(k).getParticle(0)
                 if name == 'sym': sv.setVirtualSite(k, mm.SymmetrySite(o_, mm.Vec3(1, 0, 0), mm.Vec3(0, 1, 0), mm.Vec3(0, 0, 1), mm.Vec3(0.01, 0.005, 0), False))
                 else: sv.setVirtualSite(k, mm.SymmetrySite(o_, mm.Vec3(-1, 0, 0), mm.Vec3(0, -1, 0), mm.Vec3(0, 0, 1), mm.Vec3(1, 1, 0), True)); nbf_.setParticleParameters(k, 0.03 * (1 if k % 8 < 4 else -1), 0.3, 0.4)
-        if name == 'local':   # (each M site a LocalCoordinatesSite off the water's plane: the frame's every axis in its place)
+        if name == 'local':   # M sites as LocalCoordinatesSites off the water's plane, using every frame axis
             for k in range(sv.getNumParticles()):
                 if sv.isVirtualSite(k): v_ = sv.getVirtualSite(k); sv.setVirtualSite(k, mm.LocalCoordinatesSite(v_.getParticle(0), v_.getParticle(1), v_.getParticle(2), mm.Vec3(1, 0, 0), mm.Vec3(-1, 1, 0), mm.Vec3(-1, 0, 1), mm.Vec3(0.008, 0.006, 0.004)))
         i, nb = next((i, f) for i, f in enumerate(sv.getForces()) if isinstance(f, mm.NonbondedForce)); sv.addForce(omm_openmm.NonbondedForce(nb)); sv.removeForce(i)
-        # (the warm-up: symbox's copies among other waters blow up in its first few hundred steps from some starts - stock
-        # OpenMM's own integrator and force as often as omm's, 2 in 30 each, at 2 fs and at 1 fs alike: the system's, not the
-        # step's - so a warm-up that blows up starts again, minimised afresh, at the next seed; the comparison below as before)
+        # The symbox system can blow up during warm-up from some starts (stock OpenMM too), so a failed warm-up retries
+        # with the next seed.
         retries = 0
         for seed in (1, 2, 3):
             c, integ = ctx(sv, seed=seed); c.setPositions(p0); mm.LocalEnergyMinimizer.minimize(c, 10, 600); c.setVelocitiesToTemperature(300 * u.kelvin, seed)
@@ -1138,7 +1110,7 @@ if want('vsites'):
                 if seed == 3: raise
                 retries += 1
             finally: del c, integ
-        out = {}; nat = {}; NS = 100 if name == 'symbox' else 300   # (the copies among other waters: a rougher system, its runs apart sooner)
+        out = {}; nat = {}; NS = 100 if name == 'symbox' else 300   # symbox is rougher, so its runs diverge sooner
         for arm, native in (('loop', True), ('arrays', False), ('arrays again', False)):
             c, integ = ctx(sv, friction=0, native=native); c.setPositions(st.getPositions()); c.setVelocities(st.getVelocities()); integ.step(NS)
             out[arm] = arr(c.getState(getPositions=True).getPositions(asNumpy=True)); nat[arm] = omm_openmm.native_loop(c); del c, integ
@@ -1148,7 +1120,7 @@ if want('vsites'):
             vs = sv.getVirtualSite(k)
             if isinstance(vs, mm.OutOfPlaneSite):
                 p1, p2, p3 = (x[vs.getParticle(j)] for j in range(3)); wx = p1 + vs.getWeight12() * (p2 - p1) + vs.getWeight13() * (p3 - p1) + vs.getWeightCross() * np.cross(p2 - p1, p3 - p1)
-            elif name.startswith('sym'):   # (the wrapper hands a SymmetrySite back as a plain VirtualSite)
+            elif name.startswith('sym'):   # the Python wrapper returns a SymmetrySite as a plain VirtualSite
                 po = x[vs.getParticle(0)]; wx = po + np.array([0.01, 0.005, 0]) if name == 'sym' else np.array([BX[0] - po[0], BX[1] - po[1], po[2]])
             elif isinstance(vs, mm.LocalCoordinatesSite):
                 p1, p2, p3 = (x[vs.getParticle(j)] for j in range(3)); ex = (p2 - p1) / np.linalg.norm(p2 - p1); ez = np.cross(p2 - p1, p3 - p1); ez /= np.linalg.norm(ez); ey = np.cross(ez, ex)
@@ -1174,9 +1146,8 @@ def hangles():
     return s2, added
 
 if want('not-native'):
-    # what omm's step kernel does not take, stepped by OpenMM's own LangevinMiddleIntegrator kernel in its stead: single
-    # precision and the CPU platform. Each against OpenMM's LangevinMiddleIntegrator with the same seed - the same
-    # kernel, so the same dynamics to the summation order of the forces (its control: OpenMM's twice)
+    # Single precision and the CPU platform are stepped by OpenMM's own LangevinMiddleIntegrator kernel, so they must match
+    # OpenMM's integrator with the same seed: within 20x OpenMM's own spread, kinetic energy within 1% + 50 kJ/mol.
     plat = mm.Platform.getPlatformByName('CPU') if 'CPU' in [mm.Platform.getPlatform(k).getName() for k in range(mm.Platform.getNumPlatforms())] else mm.Platform.getPlatformByName('Reference')
     for name, sy, prec, platform, steps in (('single', S, 'single', CUDA, 100), (plat.getName().lower(), S, None, plat, 10)):
         def go(ommInteg):
@@ -1193,11 +1164,9 @@ if want('not-native'):
                f"OpenMM's kernel stepping it: {steps} steps against OpenMM's integrator {d:.2e} nm (control {ctl:.2e}), kinetic {keo:.0f} against {ker:.0f}")
 
 if want('constraints'):
-    # constraint components past a water or an X-H star, under omm's own step (ommBigStep): AllBonds' chains, HAngles'
-    # triangles on them (each as a block a component, the default where one fits, and as kernels over the grid, a
-    # component past a block's), and stars made rigid (H-H added). Verlet from one state against OpenMM's VerletIntegrator (its
-    # control: OpenMM's twice), the worst constraint after it, a Langevin run's temperature and constraints; and a
-    # tolerance the solver cannot reach ending with its message
+    # Large constraint components (ommBigStep): AllBonds chains, HAngles triangles, and rigid X-H stars, with the
+    # per-block solver and the grid kernel. Verlet and Nose-Hoover against OpenMM's within 5x its own spread, worst
+    # relative constraint error 2e-5, Langevin T 285-315 K; an unreachable tolerance must raise "did not converge".
     import openmm.app as app
     def general(cons):
         s = systems.make(a.system, 0.9, 5e-4, None, None, cons)[0]
@@ -1219,21 +1188,20 @@ if want('constraints'):
         xl, ke = go(omm_openmm.LangevinMiddleIntegrator(300, 1, 0.002, seed=5, tune_list=False, constraint_kernel=kern), 3000)
         T = 2 * ke / ((3 * sy.getNumParticles() - sy.getNumConstraints() - 3) * 0.00831446261815324)
         d, ctl = rms(xo, x1), rms(x1, x2)
-        # (and Nose-Hoover's two phases around the chain: against OpenMM's NoseHooverIntegrator from the same state)
         xn, _ = go(omm_openmm.NoseHooverIntegrator(300, 10, 0.002, tune_list=False, constraint_kernel=kern), 100); n1, _ = go(mm.NoseHooverIntegrator(300, 10, 0.002), 100); n2, _ = go(mm.NoseHooverIntegrator(300, 10, 0.002), 100)
         dn, ctln = rms(xn, n1), rms(n1, n2)
         report(f'constraints {name if "grid" in name else name.split()[0]} NH', dn < 5 * max(ctln, 1e-7) and worst(xn) < 2e-5 and NATC[-1][0], f"{name}: NoseHoover 100 steps against OpenMM's {dn:.2e} nm (control {ctln:.2e}), worst constraint {worst(xn):.1e}")
         report(f'constraints {name if "grid" in name else name.split()[0]}', d < 5 * max(ctl, 1e-7) and worst(xo) < 2e-5 and worst(xl) < 2e-5 and 285 < T < 315 and all(q[0] for q in NATC),
                f'{name}: Verlet 100 steps against OpenMM {d:.2e} nm (control {ctl:.2e}), worst constraint {worst(xo):.1e} (OpenMM {worst(x1):.1e}); Langevin 3000 steps {T:.1f} K, worst constraint {worst(xl):.1e}' + ('' if all(q[0] for q in NATC) else f' - not omm-md\'s loop: {[q[1] for q in NATC if not q[0]][0]}'))
         if name.startswith('AllBonds'):
-            tolX = 1e-17 if kern == 'grid' else 1e-13   # (the grid's corrections are in double: it converges to 1e-13)
+            tolX = 1e-17 if kern == 'grid' else 1e-13   # the grid kernel works in double and can reach 1e-13
             try: go(omm_openmm.VerletIntegrator(0.002, tune_list=False, constraint_kernel=kern), 50, tol=tolX); msg = 'no exception'
             except mm.OpenMMException as e: msg = str(e)
             report(f'constraints tolerance {kern}', 'did not converge' in msg, f'a tolerance of {tolX:g}: {msg[:110]}')
 
 if want('reference'):
-    # the force on the Reference platform (where OpenMM's minimizer goes when forces are too large for mixed precision):
-    # OpenMM's own NonbondedForce for the same parameters, to the last digit
+    # On the Reference platform (used by OpenMM's minimizer when forces are too large for mixed precision) the force must
+    # give the stock NonbondedForce energy to 1e-6 relative.
     s1, pos = systems.make(a.system, 0.9, 5e-4, None, None)[:2]
     s2 = build()[0]
     REF = mm.Platform.getPlatformByName('Reference')

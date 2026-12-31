@@ -1,6 +1,6 @@
-"""OmmNonbondedForce against OpenMM's NonbondedForce, setting by setting: what a NonbondedForce can be asked for, omm
-asked the same - forces and energy against OpenMM's PME at 1e-6 in double precision with that setting, the bar each
-case's own (omm's accuracy, ~3e-4 relative at the default tolerance; the energy within a few kJ/mol of a 3e5 total).
+"""openmm-opt's NonbondedForce against OpenMM's, one NonbondedForce setting at a time. Each case compares forces and
+energy with stock OpenMM at the same setting (PME at 1e-6, double precision). Unless a case says otherwise the bars are
+force relative RMS < 5e-4 and energy within 5 kJ/mol.
   python tests/test_parity.py [--system=dhfr] [--only=name,...]
 Each case prints ok or FAIL with its numbers; the exit status is the number of failures."""
 import argparse, os, sys
@@ -8,37 +8,32 @@ import numpy as np
 import openmm as mm, openmm.unit as u
 here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, here)
 import openmm_opt as omm_openmm, systems
-omm_openmm.load(); omm_openmm.set_drop_in(False)   # (openmm-opt: OpenMM's own NonbondedForce stays stock here, the reference)
+omm_openmm.load(); omm_openmm.set_drop_in(False)   # keep OpenMM's own NonbondedForce stock as the reference
 ap = argparse.ArgumentParser(); ap.add_argument('--system', default='dhfr'); ap.add_argument('--only', default=''); ap.add_argument('--precision', default='mixed', help="omm's contexts' precision (double: omm's double-precision kernels)")
 a = ap.parse_args()
 CUDA = mm.Platform.getPlatformByName('CUDA')
 fails = []
 import time; _t = [time.time()]
-def worse(w, x):   # (a running worst that a NaN or inf makes inf: max(0.0, nan) is 0.0, and would pass)
+def worse(w, x):   # running maximum that becomes inf on NaN/inf (max(0.0, nan) would return 0.0 and pass)
     return float('inf') if not (np.isfinite(w) and np.isfinite(x)) else max(w, x)
 
 def report(name, ok, msg):
-    # (the seconds since the last result: where a run's time goes)
     now = time.time(); print(f'{name:<22} {"ok  " if ok else "FAIL"} {msg} [{now - _t[0]:.0f} s]', flush=True); _t[0] = now
     if not ok: fails.append(name)
 def want(name): return not a.only or name in a.only.split(',')
-# an NVE run's drift (the slope of the total energy, 20 samples dt ps apart) against stock's: past three times stock's
-# and past what the fit itself can tell from zero - 4 standard errors of a slope through samples scattered by fo (a
-# fixed 20 kJ/mol/ps was 2 of them on DHFR with LJPME, whose fluctuation is ~50, and failed one run in ~10 by chance:
-# stock's own drift there ranges -5.5 to +14.4 over runs) - or 20, whichever is largest; a broken force drifts by hundreds
+# NVE check: the total-energy drift (slope over 20 samples dt ps apart) must be below the largest of 3x stock's drift,
+# 20 kJ/mol/ps, and 4 standard errors of the fitted slope; the fluctuation must be below 3x stock's (at least 3).
 def driftOk(do, fo, ds, fs, dt):
     t = np.arange(20) * dt; se = max(fo, fs) / np.sqrt(((t - t.mean()) ** 2).sum())
     return abs(do) < max(3 * abs(ds), 20, 4 * se) and fo < 3 * max(fs, 1)
 
 S0, POS, _ = systems.make(a.system, 0.9, 5e-4, None, None)
 _bv = [v.value_in_unit(u.nanometer) for v in S0.getDefaultPeriodicBoxVectors()]
-RECT = all(abs(_bv[i][j]) < 1e-9 for i in range(3) for j in range(3) if i != j)   # (dhfr-dodec, dhfr-octa: triclinic)
+RECT = all(abs(_bv[i][j]) < 1e-9 for i in range(3) for j in range(3) if i != j)   # False for dhfr-dodec and dhfr-octa
 def nbOf(s): return next((i, f) for i, f in enumerate(s.getForces()) if isinstance(f, mm.NonbondedForce))
-# OpenMM before 8.3 leaves a charged system's neutralising background, -k pi Q^2 / (2 V alpha^2), out of its Ewald and PME
-# energy, at the alpha it takes (the given one, or sqrt(-ln(2 tol)) / rc), so stock's energy of a charged system moves with
-# the tolerance (DHFR here, net charge -11: 6.1 kJ/mol between 5e-4 and 1e-6); from 8.3 on the term is in the energy and
-# it does not. omm reports the running OpenMM's energy at its own force's settings; before 8.3 the reference (stock at
-# 1e-6) is put at those settings by the difference (asStock), from 8.3 it is already
+# OpenMM before 8.3 omits a charged system's neutralising background energy, -k pi Q^2 / (2 V alpha^2), so stock's energy
+# depends on alpha (the given one, or sqrt(-ln(2 tol)) / rc). openmm-opt reports the energy the running OpenMM would give
+# at its own settings, so on OpenMM < 8.3 asStock moves the 1e-6 reference to openmm-opt's alpha.
 _ver = tuple(int(x) for x in mm.__version__.split('.')[:2])
 OMITS_BG = _ver < (8, 3)
 def _v(x): return x._value if hasattr(x, '_value') else x
@@ -54,11 +49,11 @@ def netCharge(nb, lam=None):
     return Q
 def volumeOf(s): b = [_v(v) for v in s.getDefaultPeriodicBoxVectors()]; return b[0][0] * b[1][1] * b[2][2]
 def asStock(Er, nbRef, alphaOm, V, lam=None):
-    """the reference's energy (stock at nbRef's settings) as stock gives it at omm's force's alpha"""
+    """The reference energy Er (stock at nbRef's settings) as stock would report it at alpha alphaOm."""
     if not OMITS_BG or nbRef.getNonbondedMethod() not in (mm.NonbondedForce.PME, mm.NonbondedForce.Ewald, mm.NonbondedForce.LJPME): return Er
     Q = netCharge(nbRef, lam); bg = lambda al: -138.93545764438198 * np.pi * Q * Q / (2 * V * al * al)
     return Er + bg(alphaOf(nbRef)) - bg(alphaOm)
-ALPHA0, V0 = alphaOf(nbOf(S0)[1]), volumeOf(S0)   # (omm's forces here: the system's own settings)
+ALPHA0, V0 = alphaOf(nbOf(S0)[1]), volumeOf(S0)   # alpha and volume at the system's own settings
 
 def state(s, prec, pos=POS):
     c = mm.Context(s, mm.VerletIntegrator(0.001), CUDA, {'Precision': prec}); c.setPositions(pos)
@@ -66,12 +61,12 @@ def state(s, prec, pos=POS):
     return st.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer), st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
 
 def compare(name, change, frel=5e-4, ediff=5.0, control=False, base=None, pos=None, refAuto=False):
-    """the system with its NonbondedForce changed by change(nbf): stock OpenMM (PME 1e-6, double) against omm (mixed).
-    control: a method computed exactly (no mesh) - the bar is stock OpenMM's own in mixed precision against double, twice
-    over (float arithmetic, and a pair at the cutoff's edge on one side of it and not the other)"""
+    """Apply change(nb) to the NonbondedForce and compare openmm-opt (--precision) with stock (PME 1e-6, double).
+    control=True is for methods without a mesh: the force bar becomes max(2x stock mixed's own error, 3e-5) and the
+    energy bar at least 2x stock mixed's energy error."""
     base = S0 if base is None else base; pos = POS if pos is None else pos
     ref = mm.XmlSerializer.clone(base); i, nb = nbOf(ref); change(nb); nb.setEwaldErrorTolerance(1e-6)
-    if refAuto: nb.setPMEParameters(0, 0, 0, 0)   # (the reference converged, whatever omm was given)
+    if refAuto: nb.setPMEParameters(0, 0, 0, 0)   # the reference picks converged parameters itself
     om = mm.XmlSerializer.clone(base); j, nb2 = nbOf(om); change(nb2); alphaOm = alphaOf(nb2)
     om.addForce(omm_openmm.NonbondedForce(nb2)); om.removeForce(j)
     Fr, Er = state(ref, 'double', pos); F, E = state(om, a.precision, pos); Er = asStock(Er, nb, alphaOm, volumeOf(base))
@@ -86,20 +81,18 @@ if want('default'):
     compare('default', lambda nb: None)
 
 if want('short-cutoff'):
-    # cutoffs under 0.9 nm (one cutoff, no split): the forces within the tolerance asked for, 5e-4 - the default tier
-    # measured at 0.9 nm missed it here (DHFR 0.7 nm 5.6e-4); below 0.9 omm takes the split's setting (OmmForce.cu)
+    # Cutoffs below 0.9 nm: forces within the requested tolerance, 5e-4.
     for rc in (0.8, 0.7):
         compare(f'short-cutoff {rc}', lambda nb, rc=rc: nb.setCutoffDistance(rc))
 
 if want('switching'):
-    # OpenMM's LJ switching function (CHARMM's force fields: 1.0-1.2 nm; here 0.75 and 0.85 against the 0.9 cutoff), with
-    # and without the dispersion correction (which OpenMM integrates through the switch)
+    # OpenMM's LJ switching function at 0.75 and 0.85 nm (0.9 nm cutoff), with and without the dispersion correction.
     def sw(d, disp):
         def f(nb): nb.setUseSwitchingFunction(True); nb.setSwitchingDistance(d); nb.setUseDispersionCorrection(disp)
         return f
     for d in (0.75, 0.85):
         for disp in (False, True): compare(f'switching {d}{" +disp" if disp else ""}', sw(d, disp))
-    # (and the switch's size against omm without one: what the comparison would miss if the switch did nothing)
+    # Print the switch's own effect, to show the comparison is sensitive to it.
     i, nb = nbOf(mm.XmlSerializer.clone(S0))
     off = mm.XmlSerializer.clone(S0); _, n1 = nbOf(off); n1.setEwaldErrorTolerance(1e-6)
     on = mm.XmlSerializer.clone(S0); _, n2 = nbOf(on); n2.setEwaldErrorTolerance(1e-6); n2.setUseSwitchingFunction(True); n2.setSwitchingDistance(0.75)
@@ -107,11 +100,11 @@ if want('switching'):
     print(f'{"":<22}      (the switch at 0.75 itself: forces {np.linalg.norm(F2 - F1) / np.linalg.norm(F1):.2e} relative, energy {E2 - E1:+.1f} kJ/mol)')
 
 def withOmm(s):
-    """s with its NonbondedForce as omm's (and that omm force)"""
+    """Replace s's NonbondedForce with openmm-opt's, in place, and return s."""
     j, nb = nbOf(s); f = omm_openmm.NonbondedForce(nb); s.addForce(f); s.removeForce(j); return s
 
 def alchemical(nb, atoms, lam=0.5):
-    """an alchemical-style region: a global 'lambda' scaling the atoms' charges and LJ (and their exceptions') off"""
+    """Add a global 'lambda' whose offsets scale the atoms' charges, LJ and exceptions to zero at lambda=1."""
     nb.addGlobalParameter('lambda', lam)
     for i in atoms:
         q, sg, ep = nb.getParticleParameters(i)
@@ -126,21 +119,20 @@ def ctxOf(s, prec):
 def fe(c):
     st = c.getState(getForces=True, getEnergy=True)
     return st.getForces(asNumpy=True).value_in_unit(u.kilojoule_per_mole / u.nanometer), st.getPotentialEnergy().value_in_unit(u.kilojoule_per_mole)
-# one context at a time: a GPU in exclusive-process mode (a cluster's usual setting) allows one CUDA context on it, and
-# OpenMM gives each Context its own - so stock's reference and omm's run one after the other, each through the same steps
+# One Context at a time: a GPU in exclusive-process mode allows one CUDA context, and OpenMM gives each Context its own.
 def seq(s, prec, fns, pos=POS):
-    """a context of s: each of fns (functions of it) in turn, their results; the context gone after"""
+    """Create a Context of s, apply each of fns to it in turn, delete it, and return the results."""
     c = ctxOf(s, prec) if pos is POS else mm.Context(s, mm.VerletIntegrator(0.001), CUDA, {'Precision': prec})
     if pos is not POS: c.setPositions(pos)
     out = [f(c) for f in fns]; del c; return out
 def then(f=None):
-    """f applied to a context (a parameter set, positions moved), then its forces and energy"""
+    """A function of a Context that applies f (if given), then returns forces and energy."""
     def g(c):
         if f is not None: f(c)
         return fe(c)
     return g
 def twoContexts():
-    """whether this GPU takes a second context while one lives (not in exclusive-process mode)"""
+    """Whether this GPU accepts a second CUDA context while one exists (false in exclusive-process mode)."""
     s = mm.System(); s.addParticle(1.0); c1 = mm.Context(s, mm.VerletIntegrator(0.001), CUDA)
     try: c2 = mm.Context(s, mm.VerletIntegrator(0.001), CUDA); del c2; return True
     except Exception: return False
@@ -148,8 +140,8 @@ def twoContexts():
 def skip(name, why): print(f'{name:<22} skip {why}', flush=True)
 
 if want('offsets'):
-    # global parameters and parameter offsets (OpenMM's alchemical mechanism): the first 300 atoms' charges and LJ scaled
-    # off by lambda - at its default, and after Context.setParameter (0.2, 1, 0): omm against OpenMM, each value
+    # Global parameters and parameter offsets on the first 300 atoms, at the default lambda and after setParameter
+    # (0.2, 1, 0). Bars: 5e-4, 5 kJ/mol.
     atoms = list(range(300))
     ref = mm.XmlSerializer.clone(S0); _, nb = nbOf(ref); nb.setEwaldErrorTolerance(1e-6); alchemical(nb, atoms)
     om = mm.XmlSerializer.clone(S0); _, nb2 = nbOf(om); alchemical(nb2, atoms); withOmm(om)
@@ -163,8 +155,7 @@ if want('offsets'):
     report('offsets', worst < 5e-4 and ediff < 5, f'lambda -> forces rel RMS, energy diff kJ/mol: {"; ".join(msg)} (the region off against on: {e1 - e0:+.1f} kJ/mol)')
 
 if want('update'):
-    # updateParametersInContext: charges halved on 200 atoms and an exception changed in a live context - omm against
-    # OpenMM updated alike (Python: omm_openmm.updateParametersInContext with the changed NonbondedForce)
+    # updateParametersInContext with 200 charges halved and one exception changed. Bars: 5e-4, 5 kJ/mol.
     def change(nb):
         for i in range(1000, 1200):
             q, sg, ep = nb.getParticleParameters(i); nb.setParticleParameters(i, 0.5 * q, sg, ep)
@@ -177,9 +168,9 @@ if want('update'):
     report('update', rel < 5e-4 and abs(E - Er) < 5, f'forces rel RMS {rel:.2e}, energy diff {E - Er:+.2f} kJ/mol (the update moved the energy {Er - E0:+.1f})')
 
 if want('update-graph'):
-    # the same mid-run under omm's integrator, whose graphs replay the force without calling it: 60 steps, the update,
-    # 60 more - against 60 steps from the same state in a context made with the new parameters (zero friction: the same
-    # dynamics), the control two such fresh runs
+    # The same update mid-run under openmm-opt's integrator (whose CUDA graphs replay the force): 60 steps, update, 60
+    # more, against 60 steps from the same state in a Context built with the new parameters (zero friction). Passes if
+    # the RMS position difference is under 10x that of two identical fresh runs.
     def change(nb):
         for i in range(1000, 1200):
             q, sg, ep = nb.getParticleParameters(i); nb.setParticleParameters(i, 0.5 * q, sg, 0.8 * ep)
@@ -199,14 +190,12 @@ if want('update-graph'):
     report('update-graph', d < 10 * max(ctl, 1e-6), f'updated after 60 graphed steps, 60 more: {d:.2e} nm rms from a context made with the new parameters (control {ctl:.2e})')
 
 if want('update-pairs'):
-    # updateParametersInContext past OpenMM's own, which refuses it: exceptions added and moved to other particles in a
-    # live context (the engine built again for them) - against a context made with the changed force, both in a direct
-    # evaluation and mid-run under omm's integrator (60 graphed steps, the update, 60 more; zero friction, the control
-    # two fresh runs)
+    # updateParametersInContext that adds exceptions and moves one to another particle (OpenMM itself refuses this),
+    # against a Context built with the changed force: directly (5e-4, 5 kJ/mol) and mid-run as in update-graph.
     def change(nb):
-        nb.addException(5000, 6000, 0.0, 0.1, 0.0)                     # (two far waters' pair taken out)
-        nb.addException(7000, 9000, 2.0, 0.3, 0.5)                     # (and one given a pair term of its own)
-        i, j, qq, sg, ep = nb.getExceptionParameters(10); nb.setExceptionParameters(10, i, 8000, qq, sg, ep)   # (moved)
+        nb.addException(5000, 6000, 0.0, 0.1, 0.0)                     # exclude a pair
+        nb.addException(7000, 9000, 2.0, 0.3, 0.5)                     # add a pair term
+        i, j, qq, sg, ep = nb.getExceptionParameters(10); nb.setExceptionParameters(10, i, 8000, qq, sg, ep)   # move one
     ref = mm.XmlSerializer.clone(S0); _, nb = nbOf(ref); nb.setEwaldErrorTolerance(1e-6); change(nb)
     om = mm.XmlSerializer.clone(S0); _, src = nbOf(om); src = mm.XmlSerializer.clone(src); withOmm(om)
     (Fr, Er), = seq(ref, 'double', [then()])
@@ -229,9 +218,8 @@ if want('update-pairs'):
     report('update-pairs graph', d < 10 * max(ctl, 1e-6), f'the same after 60 graphed steps, 60 more: {d:.2e} nm rms from a context made so (control {ctl:.2e})')
 
 if want('offsets-graph'):
-    # Context.setParameter partway through a run under omm's integrator (its graphs dropped, direct steps first, the new
-    # values taken then): 60 steps at lambda 0.5, set to 0.2, 60 more - against 60 steps from the same state in a context
-    # made with lambda 0.2 as its default
+    # Context.setParameter mid-run under openmm-opt's integrator: 60 steps at lambda 0.5, set 0.2, 60 more, against a
+    # Context with default lambda 0.2 from the same state. Passes under 10x the control's RMS position difference.
     def run(lam, state, set_to=None):
         s = mm.XmlSerializer.clone(S0); _, nb = nbOf(s); alchemical(nb, list(range(300)), lam); withOmm(s)
         integ = omm_openmm.LangevinMiddleIntegrator(300, 0, 0.002, seed=1); c = mm.Context(s, integ, CUDA, {'Precision': 'mixed'})
@@ -246,17 +234,16 @@ if want('offsets-graph'):
     report('offsets-graph', d < 10 * max(ctl, 1e-6), f'lambda set after 60 graphed steps, 60 more: {d:.2e} nm rms from a context made at that lambda (control {ctl:.2e})')
 
 if want('reaction-field'):
-    # CutoffPeriodic: OpenMM's reaction field (no mesh) - at its default dielectric, at 1 (a plain shifted Coulomb), and
-    # with the switch and the dispersion correction
+    # CutoffPeriodic reaction field: default dielectric, dielectric 1, and with switching plus dispersion correction.
+    # Control bars, energy within 0.5 kJ/mol.
     RF = mm.NonbondedForce.CutoffPeriodic
     compare('reaction-field', lambda nb: nb.setNonbondedMethod(RF), ediff=0.5, control=True)
     compare('reaction-field eps=1', lambda nb: (nb.setNonbondedMethod(RF), nb.setReactionFieldDielectric(1.0)), ediff=0.5, control=True)
     compare('reaction-field +sw', lambda nb: (nb.setNonbondedMethod(RF), nb.setUseSwitchingFunction(True), nb.setSwitchingDistance(0.8), nb.setUseDispersionCorrection(True)), ediff=0.5, control=True)
 
 if want('exceptions-pbc'):
-    # exceptions between atoms more than half a box apart in their own positions (OpenMM's default computes an exception
-    # there, setExceptionsUsePeriodicBoundaryConditions at the nearest image): five added between protein atoms and far
-    # waters' oxygens, both ways, under PME and the reaction field
+    # Five exceptions between atoms more than half a box apart, with setExceptionsUsePeriodicBoundaryConditions off and
+    # on, under PME (5e-4, 5 kJ/mol) and the reaction field (control bars, 0.5 kJ/mol).
     L = S0.getDefaultPeriodicBoxVectors()[0][0].value_in_unit(u.nanometer)
     P = np.array(POS.value_in_unit(u.nanometer)); far = []
     for i0 in range(0, 2000, 7):
@@ -274,7 +261,7 @@ if want('exceptions-pbc'):
             compare(f'exceptions-pbc {name} {"on" if pbc else "off"}', exc(pbc, method), *((5e-4, 5.0) if name == 'pme' else (5e-4, 0.5, True)))
 
 def vacuum():
-    """the system's solute alone (the trailing waters - O, H, H - dropped), its own forces kept: a molecule in vacuum"""
+    """The solute alone (trailing O, H, H waters dropped) with its own forces, as a molecule in vacuum."""
     m = S0.getNumParticles()
     while m >= 3 and abs(S0.getParticleMass(m - 3).value_in_unit(u.dalton) - 15.999) < 0.01 and all(abs(S0.getParticleMass(m - k).value_in_unit(u.dalton) - 1.008) < 0.01 for k in (1, 2)): m -= 3
     s = mm.System(); s.setDefaultPeriodicBoxVectors(*S0.getDefaultPeriodicBoxVectors())
@@ -303,16 +290,15 @@ if want('no-cutoff') or want('cutoff-nonperiodic') or want('nonperiodic-run'):
     V, VPOS = vacuum()
     NC, CNP = mm.NonbondedForce.NoCutoff, mm.NonbondedForce.CutoffNonPeriodic
 if want('no-cutoff'):
-    # NoCutoff: every pair, no images (allpairs.cuh) - the solute in vacuum, and the whole system as it stands
+    # NoCutoff on the solute in vacuum (0.5 kJ/mol) and on the whole system (5 kJ/mol), control force bars.
     compare('no-cutoff', lambda nb: nb.setNonbondedMethod(NC), ediff=0.5, control=True, base=V, pos=VPOS)
     compare('no-cutoff whole', lambda nb: nb.setNonbondedMethod(NC), ediff=5.0, control=True)
 if want('cutoff-nonperiodic'):
-    # CutoffNonPeriodic: the reaction field with no images (the pair list in an internal box no image comes within the
-    # cutoff of) - the solute, switched, and the whole system
+    # CutoffNonPeriodic on the solute, switched, and on the whole system. Control force bars, 0.5 kJ/mol.
     compare('cutoff-nonperiodic', lambda nb: nb.setNonbondedMethod(CNP), ediff=0.5, control=True, base=V, pos=VPOS)
     compare('cutoff-nonperiodic sw', lambda nb: (nb.setNonbondedMethod(CNP), nb.setUseSwitchingFunction(True), nb.setSwitchingDistance(0.75), nb.setReactionFieldDielectric(1.0)), ediff=0.5, control=True, base=V, pos=VPOS)
     compare('cutoff-nonperiodic whole', lambda nb: nb.setNonbondedMethod(CNP), ediff=0.5, control=True)
-    # the internal box grows: the solute spread threefold about its centre through setPositions, and back
+    # The solute spread threefold about its centre and back, which grows the internal box. Bars: 1e-4, 2 kJ/mol.
     ref = mm.XmlSerializer.clone(V); _, nb = nbOf(ref); nb.setNonbondedMethod(CNP)
     om = mm.XmlSerializer.clone(V); _, nb2 = nbOf(om); nb2.setNonbondedMethod(CNP); withOmm(om)
     X = np.array(VPOS.value_in_unit(u.nanometer)); c0 = X.mean(0); msg, worst, ediff = [], 0.0, 0.0; scales = (1.0, 3.0, 1.0)
@@ -321,12 +307,9 @@ if want('cutoff-nonperiodic'):
     for scale, (Fr, Er), (F, E) in zip(scales, R, O):
         rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); worst = worse(worst, rel); ediff = worse(ediff, abs(E - Er)); msg.append(f'x{scale:g} {rel:.2e} {E - Er:+.2f}')
     report('cutoff-nonperiodic grow', worst < 1e-4 and ediff < 2, 'spread threefold and back (forces rel RMS, energy diff): ' + '; '.join(msg))
-    # OpenMM's atom order: the all-pairs path reads OpenMM's positions where they are when its order is the system's,
-    # which it keeps unless its own nonbonded utilities have a cutoff - a CustomNonbondedForce with one (zero energy)
-    # makes OpenMM reorder (CutoffNonPeriodic only: OpenMM's nonbonded forces must agree on a cutoff, and the custom
-    # force has the NonbondedForce's). Each way, 1000 steps under OpenMM's integrator (its graphs), then the forces where the atoms
-    # are against stock's there; and the temperature, which a force landing on the wrong atoms would not leave at 300 K
-    # (the reordering case on a TIP3P droplet: OpenMM reorders whole molecules, and the solute is one)
+    # Atom reordering: OpenMM reorders atoms only when one of its nonbonded forces has a cutoff, which a zero-energy
+    # CustomNonbondedForce forces here (CutoffNonPeriodic only, on a TIP3P droplet). After 1000 steps, forces against
+    # stock: rel RMS < 1e-4, energy within 0.5 kJ/mol, and 270 < T < 330 K (a force on the wrong atoms would heat it).
     import openmm.app as app
     ffw = app.ForceField('amber14-all.xml', 'amber14/tip3p.xml'); mw = app.Modeller(app.Topology(), [])
     mw.addSolvent(ffw, boxSize=mm.Vec3(2.6, 2.6, 2.6) * u.nanometer)
@@ -339,7 +322,7 @@ if want('cutoff-nonperiodic'):
                 if reorder:
                     cn = mm.CustomNonbondedForce('0*r'); cn.setNonbondedMethod(mm.CustomNonbondedForce.CutoffNonPeriodic); cn.setCutoffDistance(nb3.getCutoffDistance())
                     for _ in range(s2.getNumParticles()): cn.addParticle([])
-                    for e in range(nb3.getNumExceptions()): cn.addExclusion(*nb3.getExceptionParameters(e)[:2])   # (OpenMM: identical exclusions)
+                    for e in range(nb3.getNumExceptions()): cn.addExclusion(*nb3.getExceptionParameters(e)[:2])   # OpenMM requires identical exclusions
                     s2.addForce(cn)
                 if omm: withOmm(s2)
                 return s2
@@ -349,15 +332,14 @@ if want('cutoff-nonperiodic'):
             st = co.getState(getPositions=True, getEnergy=True); P = st.getPositions()
             dof = 3 * so.getNumParticles() - so.getNumConstraints() - 3
             T = (2 * st.getKineticEnergy() / (dof * u.MOLAR_GAS_CONSTANT_R)).value_in_unit(u.kelvin)
-            F, E = fe(co); del co, integ   # (before stock's context: one at a time)
+            F, E = fe(co); del co, integ   # delete before creating stock's Context
             cr = mm.Context(sr, mm.VerletIntegrator(0.001), CUDA, {'Precision': 'double'}); cr.setPositions(P)
             Fr, Er = fe(cr); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr)
             del cr
             report(f'nonperiodic order {mname}{" reordered" if reorder else ""}', rel < 1e-4 and abs(E - Er) < 0.5 and 270 < T < 330,
                    f"1000 steps of OpenMM's integrator{' (a 1,692-atom droplet, OpenMM reordering: a CustomNonbondedForce with a cutoff)' if reorder else ''}: forces rel RMS {rel:.2e}, energy diff {E - Er:+.2f}, {T:.0f} K")
 if want('nonperiodic-run'):
-    # dynamics under omm's integrator (graphs), no friction: the total energy's drift and fluctuation over 2000 steps
-    # (2 fs) against stock's integrator with stock's force, each method
+    # NVE drift and fluctuation over 2000 steps of 2 fs under openmm-opt's integrator against stock (driftOk).
     def run(method, omm):
         s = mm.XmlSerializer.clone(V); _, nb = nbOf(s); nb.setNonbondedMethod(method)
         if omm: withOmm(s)
@@ -373,20 +355,16 @@ if want('nonperiodic-run'):
         report(f'nonperiodic-run {name}', driftOk(do, fo, ds, fs, 0.2), f"omm's integrator, NVE 4 ps: drift {do:+.1f} kJ/mol/ps, fluctuation {fo:.1f} (stock {ds:+.1f}, {fs:.1f})")
 
 if want('triclinic') and a.system == 'dhfr':
-    # triclinic boxes - OpenMM's Modeller's rhombic dodecahedron and truncated octahedron around DHFR (tools/systems.py):
-    # PME and the reaction field against stock. (The whole suite runs on either with --system=dhfr-dodec / dhfr-octa.)
+    # Triclinic boxes (dodecahedron and octahedron): PME (default bars) and reaction field (control bars, 0.5 kJ/mol).
     for name in ('dhfr-dodec', 'dhfr-octa'):
         T, TPOS, _ = systems.make(name, 0.9, 5e-4, None, None)
         compare(f'triclinic {name[5:]}', lambda nb: None, base=T, pos=TPOS)
         compare(f'triclinic {name[5:]} rf', lambda nb: nb.setNonbondedMethod(mm.NonbondedForce.CutoffPeriodic), ediff=0.5, control=True, base=T, pos=TPOS)
 
 if want('ljpme'):
-    # LJPME: the dispersion's long range on omm's second mesh, against stock's converged (1e-6, double). The energy at a
-    # finite split is not the converged one: OpenMM's LJPME shifts each pair at the cutoff by C6 g(beta rc)/rc^6, at its
-    # own beta, and leaves out the tail past the cutoff the split does - so the bar on omm's energy (at its own beta, 2.9 /
-    # rc, shifted as OpenMM shifts) is stock's own distance from its converged at the same tolerance; the definition
-    # itself is checked at an explicit alpha (stock at that alpha, a fine grid: omm takes it). Switched (stock switches
-    # the LB LJ alone); its reciprocal space in a group of its own; offsets; the triclinic boxes
+    # LJPME against stock converged (1e-6, double). OpenMM's LJPME energy depends on beta through the cutoff shift, so
+    # the energy bar is stock's own distance from converged at the default tolerance; an explicit alpha is checked to
+    # 5 kJ/mol. Also switched, reciprocal force group, offsets, triclinic boxes, and an NVE run.
     LJ = mm.NonbondedForce.LJPME
     def stockOwn(base, pos):
         r = mm.XmlSerializer.clone(base); _, nb = nbOf(r); nb.setNonbondedMethod(LJ); nb.setEwaldErrorTolerance(1e-6); _, E1 = state(r, 'double', pos)
@@ -398,7 +376,7 @@ if want('ljpme'):
     def given(nb): nb.setNonbondedMethod(LJ); nb.setLJPMEParameters(3.0, 96, 96, 96)
     compare('ljpme alpha 3', given, ediff=5)
     compare('ljpme exceptions-pbc', lambda nb: (nb.setNonbondedMethod(LJ), nb.setExceptionsUsePeriodicBoundaryConditions(True)), ediff=bar)
-    # (the reciprocal group: omm's two parts sum to the whole)
+    # Direct and reciprocal force groups must sum to the whole: forces 1e-5, energy 0.05 kJ/mol.
     ref = mm.XmlSerializer.clone(S0); _, nb = nbOf(ref); nb.setNonbondedMethod(LJ); nb.setReciprocalSpaceForceGroup(2); nb.setForceGroup(1); withOmm(ref)
     c = ctxOf(ref, a.precision)
     def by(g):
@@ -406,7 +384,7 @@ if want('ljpme'):
     (F2, E2), (F4, E4), (F6, E6) = by(2), by(4), by(6); del c
     rs = np.linalg.norm(F2 + F4 - F6) / np.linalg.norm(F6)
     report('ljpme groups', rs < 1e-5 and abs(E2 + E4 - E6) < 0.05, f'direct + reciprocal against both: forces {rs:.1e}, energy {E2 + E4 - E6:+.3f}')
-    # offsets: a region's LJ scaled off by lambda, set in the context
+    # Offsets on 300 atoms with lambda set in the Context: forces 5e-4, energy within the LJPME bar.
     ref = mm.XmlSerializer.clone(S0); _, nb = nbOf(ref); nb.setNonbondedMethod(LJ); nb.setEwaldErrorTolerance(1e-6); alchemical(nb, list(range(300)))
     om = mm.XmlSerializer.clone(S0); _, nb2 = nbOf(om); nb2.setNonbondedMethod(LJ); alchemical(nb2, list(range(300))); withOmm(om)
     lams = (0.5, 0.0); fns = [then(lambda c, lam=lam: c.setParameter('lambda', lam)) for lam in lams]; worst, msg = 0.0, []
@@ -417,7 +395,7 @@ if want('ljpme'):
         for name in ('dhfr-dodec', 'dhfr-octa'):
             T, TPOS, _ = systems.make(name, 0.9, 5e-4, None, None)
             compare(f'ljpme {name[5:]}', lambda nb: nb.setNonbondedMethod(LJ), ediff=stockOwn(T, TPOS), base=T, pos=TPOS)
-    # dynamics: omm's integrator, no friction, against stock's integrator and stock's LJPME
+    # NVE run under openmm-opt's integrator against stock (driftOk).
     def run(omm):
         s = mm.XmlSerializer.clone(S0); _, nb = nbOf(s); nb.setNonbondedMethod(LJ)
         if omm: withOmm(s)
@@ -430,11 +408,10 @@ if want('ljpme'):
     report('ljpme run', driftOk(do, fo, ds, fs, 0.2), f"omm's integrator, NVE 4 ps: drift {do:+.1f} kJ/mol/ps, fluctuation {fo:.1f} (stock {ds:+.1f}, {fs:.1f})")
 
 if want('groups'):
-    # the reciprocal space in a force group of its own (setReciprocalSpaceForceGroup: multiple-time-step integrators) - the
-    # NonbondedForce in group 1, its reciprocal space in 2, the rest of the System in 0. omm's two parts are its own split
-    # (the prolate split's), not OpenMM's erfc one, so each group's share is omm's and differs from OpenMM's (reported); what holds
-    # is that the two groups sum to the whole, and the whole to OpenMM's. And setIncludeDirectSpace(false): the reciprocal
-    # part alone, in both groups
+    # setReciprocalSpaceForceGroup: NonbondedForce in group 1, reciprocal space in 2. openmm-opt splits direct and
+    # reciprocal differently from OpenMM's erfc split, so each group differs from OpenMM's (printed only). Checked: the
+    # groups sum to the whole (1e-5, 0.05 kJ/mol) and the whole matches OpenMM (5e-4, 5 kJ/mol). Then
+    # setIncludeDirectSpace(false) must give the reciprocal part alone (1e-5, 0.05 kJ/mol).
     def grp(nb): nb.setForceGroup(1); nb.setReciprocalSpaceForceGroup(2)
     ref = mm.XmlSerializer.clone(S0); _, nb = nbOf(ref); grp(nb); nb.setEwaldErrorTolerance(1e-6)
     om = mm.XmlSerializer.clone(S0); _, nb2 = nbOf(om); grp(nb2); withOmm(om)
@@ -455,9 +432,7 @@ if want('groups'):
     report('no-direct', rel(D[0], O[4][0]) < 1e-5 and abs(D[1] - O[4][1]) < 0.05, f'setIncludeDirectSpace(false), both groups: the reciprocal part ({rel(D[0], O[4][0]):.1e}, {D[1] - O[4][1]:+.3f} kJ/mol)')
 
 if want('mts'):
-    # a multiple-time-step run (OpenMM's MTSIntegrator, NVE: the reciprocal space every 4 fs, the rest every 2): the total
-    # energy's drift and fluctuation over 2000 outer steps, omm against stock OpenMM (its default PME, mixed) from the
-    # same start
+    # MTSIntegrator NVE run (reciprocal space every 4 fs, the rest every 2 fs) against stock from the same start (driftOk).
     def run(omm):
         s = mm.XmlSerializer.clone(S0); _, nb = nbOf(s); nb.setForceGroup(1); nb.setReciprocalSpaceForceGroup(2)
         if omm: withOmm(s)
@@ -477,8 +452,7 @@ if not TWO:
     for name in ('contexts', 'multi-device'):
         if want(name): skip(name, 'this GPU takes one CUDA context at a time (exclusive-process mode): the case needs two alive')
 if want('contexts') and TWO:
-    # more than one context in a process (OpenMM gives each its own CUDA context, the engine's constants with it): the
-    # default and a switched cutoff alive at once, evaluated in turn - each against stock
+    # Two live Contexts with different settings (default and switched), evaluated alternately. Bars: 5e-4, 5 kJ/mol.
     def mk(change):
         ref = mm.XmlSerializer.clone(S0); _, nb = nbOf(ref); change(nb); nb.setEwaldErrorTolerance(1e-6)
         om = mm.XmlSerializer.clone(S0); _, nb2 = nbOf(om); change(nb2); withOmm(om)
@@ -491,15 +465,15 @@ if want('contexts') and TWO:
     report('contexts', worst < 5e-4 and ediff < 5, 'two contexts, evaluated in turn (forces rel RMS, energy diff): ' + '; '.join(msg))
 
 if want('two-forces'):
-    # two omm forces in one context (they share its constants: each uploads its own): the NonbondedForce split into its
-    # charges (cutoff 0.9) and its LJ (cutoff 1.0, switched from 0.8) - against stock with the same two forces
+    # Two openmm-opt forces in one Context: charges (0.9 nm cutoff) and LJ (1.0 nm, switched from 0.8), against stock
+    # with the same two forces. Bars: 5e-4, 5 kJ/mol.
     def split(s):
         j, nb = nbOf(s); nb2 = mm.XmlSerializer.clone(nb)
         for i in range(nb.getNumParticles()):
             q, sg, ep = nb.getParticleParameters(i); nb.setParticleParameters(i, q, sg, 0.0); nb2.setParticleParameters(i, 0.0, sg, ep)
         for k in range(nb.getNumExceptions()):
             i, jj, qq, sg, ep = nb.getExceptionParameters(k); nb.setExceptionParameters(k, i, jj, qq, sg, 0.0); nb2.setExceptionParameters(k, i, jj, 0.0, sg, ep)
-        nb2.setCutoffDistance(1.0); nb2.setUseSwitchingFunction(True); nb2.setSwitchingDistance(0.8); nb2.setForceGroup(1); s.addForce(nb2)   # (OpenMM: one cutoff a force group)
+        nb2.setCutoffDistance(1.0); nb2.setUseSwitchingFunction(True); nb2.setSwitchingDistance(0.8); nb2.setForceGroup(1); s.addForce(nb2)   # OpenMM allows one cutoff per force group
         return s
     ref = split(mm.XmlSerializer.clone(S0))
     for f in ref.getForces():
@@ -509,7 +483,7 @@ if want('two-forces'):
         j = next(i for i, f in enumerate(om.getForces()) if isinstance(f, mm.NonbondedForce)); om.addForce(omm_openmm.NonbondedForce(om.getForce(j))); om.removeForce(j)
     Fr, Er = state(ref, 'double'); F, E = state(om, a.precision); rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); Er = asStock(Er, nbOf(ref)[1], ALPHA0, V0)
     report('two-forces', rel < 5e-4 and abs(E - Er) < 5, f'charges at 0.9 nm, LJ at 1.0 switched: forces rel RMS {rel:.2e}, energy diff {E - Er:+.2f} kJ/mol')
-    # and under omm's integrator (graphs, the constants uploaded inside them): 100 steps against one omm force holding both
+    # 100 steps under openmm-opt's integrator: the force split in two against one force holding both, under 1e-3 nm RMS.
     def run(s):
         integ = omm_openmm.LangevinMiddleIntegrator(300, 0, 0.002, seed=1); c = mm.Context(s, integ, CUDA, {'Precision': 'mixed'})
         c.setPositions(POS); c.setVelocitiesToTemperature(300 * u.kelvin, 1); integ.step(100)
@@ -523,10 +497,9 @@ if want('two-forces'):
     report('two-forces-run', d < 1e-3 and np.isfinite(x2).all(), f"omm's integrator, 100 steps, the force as two: {d:.2e} nm rms from one force (two runs of one: {ctl:.2e})")
 
 if want('multi-device') and TWO:
-    # a context over several GPUs (DeviceIndex "0,0": OpenMM's multi-device path, two contexts on this one GPU): omm's
-    # force on the first device, OpenMM summing the devices' forces into it - against stock on one device, evaluated
-    # repeatedly (a force added before OpenMM's clear of the buffer would be lost on some evaluations, not all); and a
-    # run with OpenMM's integrator against the same on one device; omm's integrator hands its steps to OpenMM's kernel
+    # Multi-device Context (DeviceIndex "0,0", two contexts on one GPU): five evaluations against stock on one device
+    # (5e-4, 5 kJ/mol), since a race with OpenMM's buffer clear would lose the force only sometimes. Then 100 steps with
+    # OpenMM's integrator on two devices against one, under 10x the control's RMS position difference.
     ref = mm.XmlSerializer.clone(S0); _, nb = nbOf(ref); nb.setEwaldErrorTolerance(1e-6); Fr, Er = state(ref, 'double'); Er = asStock(Er, nb, ALPHA0, V0)
     om = withOmm(mm.XmlSerializer.clone(S0))
     c = mm.Context(om, mm.VerletIntegrator(0.001), CUDA, {'Precision': 'mixed', 'DeviceIndex': '0,0'}); c.setPositions(POS)
@@ -542,8 +515,8 @@ if want('multi-device') and TWO:
     x1, x1b, x2 = run(None), run(None), run('0,0')
     d = np.sqrt(((x2 - x1) ** 2).sum(1).mean()); ctl = np.sqrt(((x1b - x1) ** 2).sum(1).mean())
     report('multi-device run', d < 10 * max(ctl, 1e-6), f"OpenMM's integrator, 100 steps on two devices against one: {d:.2e} nm rms (one against one: {ctl:.2e})")
-    # omm's integrator on two devices: OpenMM's LangevinMiddleIntegrator kernel steps it (omm's step takes one GPU) - the
-    # same dynamics as OpenMM's integrator there, to the summation order (zero friction)
+    # openmm-opt's integrator on two devices is stepped by OpenMM's own kernel, so it must match OpenMM's integrator there
+    # (zero friction, same bar).
     def runO(dev):
         integ = omm_openmm.LangevinMiddleIntegrator(300, 0, 0.002, seed=1); props = {'Precision': 'mixed', 'DeviceIndex': dev}
         c = mm.Context(withOmm(mm.XmlSerializer.clone(S0)), integ, CUDA, props); c.setPositions(POS); c.setVelocitiesToTemperature(300 * u.kelvin, 1)
@@ -552,23 +525,22 @@ if want('multi-device') and TWO:
     report('multi-device omm integrator', d < 10 * max(ctl, 1e-6), f"two devices, OpenMM's kernel stepping it: 100 steps against OpenMM's integrator there {d:.2e} nm rms (one against one: {ctl:.2e})")
 
 if want('pme-parameters'):
-    # PME parameters given (setPMEParameters): omm's split is its own, so it takes the accuracy they imply (OpenMM's own
-    # rules inverted) and holds its forces under it - a coarse grid, a finer one (2.1e-4 implied), past its reach (below), and
-    # one under float's (2.5e-5: in double)
+    # Explicit setPMEParameters: openmm-opt targets the accuracy they imply under OpenMM's rules, so the force bar is that
+    # accuracy (coarse: default bars; fine: 2.1e-4; 128^3 at alpha 3.5: 2.5e-5 and 0.5 kJ/mol).
     compare('pme-parameters coarse', lambda nb: nb.setPMEParameters(3.0, 32, 32, 32), refAuto=True)
     rel, _ = compare('pme-parameters fine', lambda nb: nb.setPMEParameters(3.2, 72, 72, 72), frel=2.1e-4, refAuto=True)
-    # past omm's reach - given parameters implying better than 1e-7, or a tolerance under it: OpenMM's own NonbondedForce
-    # kernel computes the force (saying so), so it is stock's at those settings, to its own run-to-run summation order
+    # Parameters implying better than 1e-7, or a tolerance below it, fall back to OpenMM's own kernel, so results must
+    # equal stock's to summation order: forces 1e-5, energy 1e-6 relative.
     for pname, change in (('past', lambda nb: nb.setPMEParameters(4.5, 512, 512, 512)), ('tolerance 1e-8', lambda nb: nb.setEwaldErrorTolerance(1e-8))):
         st_ = mm.XmlSerializer.clone(S0); _, nbs = nbOf(st_); change(nbs); om = mm.XmlSerializer.clone(st_); withOmm(om)
         Fs, Es = state(st_, 'mixed'); Fo, Eo = state(om, 'mixed')
         rel = np.linalg.norm(Fo - Fs) / np.linalg.norm(Fs)
         report(f'pme-parameters {pname}', rel < 1e-5 and abs(Eo - Es) < 1e-6 * abs(Es), f"OpenMM's kernel computing it: forces {rel:.1e} from stock's at the same settings, energy {Eo:.6g} against {Es:.6g} kJ/mol")
-    compare('pme-parameters double', lambda nb: nb.setPMEParameters(3.5, 128, 128, 128), frel=2.5e-5, ediff=0.5, refAuto=True)   # (2.5e-5 implied: double precision's)
+    compare('pme-parameters double', lambda nb: nb.setPMEParameters(3.5, 128, 128, 128), frel=2.5e-5, ediff=0.5, refAuto=True)   # implies 2.5e-5, which needs double precision
 
 def tiled(nx, ny, nz):
-    """the system's NonbondedForce tiled nx x ny x nz along its box vectors, the rest of the System dropped (a triclinic
-    box's supercell vectors put back in OpenMM's reduced form - the same lattice, so the same periodic system)"""
+    """A System of only the NonbondedForce, tiled nx x ny x nz along the box vectors. Triclinic supercell vectors are put
+    back into OpenMM's reduced form, which describes the same lattice."""
     bv = np.array([v.value_in_unit(u.nanometer) for v in S0.getDefaultPeriodicBoxVectors()])
     A, B, C = nx * bv[0], ny * bv[1], nz * bv[2]
     C = C - round(C[1] / B[1]) * B; C = C - round(C[0] / A[0]) * A; B = B - round(B[0] / A[0]) * A
@@ -583,9 +555,8 @@ def tiled(nx, ny, nz):
     s.addForce(nb); return s, np.concatenate(P) * u.nanometer
 
 if want('sizes'):
-    # boxes at omm's old limits, which stock takes: a box 2.0 nm across at a 0.9 nm cutoff (omm's list wanted twice the
-    # cutoff and skin; the skins are cut to fit now), and DHFR tiled 62 nm tall (a column held 1024 atoms at most) and
-    # 37 nm square, 850k atoms (4096 columns at most)
+    # Extreme box sizes stock accepts: a 2.0 nm water box at a 0.9 nm cutoff (default bars, plus a 2000-step run with
+    # 250 < T < 350 K), and tiled supercells that are tall or wide (forces 5e-4, energy 2e-5 relative).
     import openmm.app as app
     ff = app.ForceField('amber14-all.xml', 'amber14/tip3p.xml'); m = app.Modeller(app.Topology(), [])
     m.addSolvent(ff, boxSize=mm.Vec3(2.0, 2.0, 2.0) * u.nanometer)
@@ -595,61 +566,53 @@ if want('sizes'):
     c = mm.Context(s, integ, CUDA, {'Precision': 'mixed'}); c.setPositions(m.positions); mm.LocalEnergyMinimizer.minimize(c, 10, 200); integ.step(2000)
     T = (2 * c.getState(getEnergy=True).getKineticEnergy() / (s.getNumParticles() * 3 - s.getNumConstraints() - 3) / (u.MOLAR_GAS_CONSTANT_R)).value_in_unit(u.kelvin); del c, integ
     report('sizes small box run', 250 < T < 350, f"omm's integrator, 2000 steps in the 2.0 nm box: temperature {T:.0f} K")
-    # squeezed to 1.86 nm (stock's bound: twice the 0.9 nm cutoff) and back between evaluations: the skins cut to fit
+    # The 2.0 nm box squeezed to 1.86 nm (stock's limit, twice the cutoff) and back. Bars: 5e-4, 5 kJ/mol.
     om = withOmm(mm.XmlSerializer.clone(W)); ref = mm.XmlSerializer.clone(W); _, nb = nbOf(ref); nb.setEwaldErrorTolerance(1e-6)
     X = np.array(m.positions.value_in_unit(u.nanometer)); msg, worst, ediff = [], 0.0, 0.0; fs = (1.0, 0.93, 1.0)
     fns = [then(lambda c, f=f: (c.setPeriodicBoxVectors(mm.Vec3(2 * f, 0, 0), mm.Vec3(0, 2 * f, 0), mm.Vec3(0, 0, 2 * f)), c.setPositions(X * f * u.nanometer))) for f in fs]
     for f, (Fr, Er), (F, E) in zip(fs, seq(ref, 'double', fns, m.positions), seq(om, 'mixed', fns, m.positions)):
         rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); worst = worse(worst, rel); ediff = worse(ediff, abs(E - Er)); msg.append(f'x{f:g} {rel:.2e} {E - Er:+.2f}')
     report('sizes squeeze', worst < 5e-4 and ediff < 5, 'the 2.0 nm box squeezed to 1.86 and back (forces rel RMS, energy diff): ' + '; '.join(msg))
-    # (1x1x24, 149 nm tall: past the spread tile's shared memory, the spread without tiles)
+    # 1x1x24 is tall enough to exceed the tiled charge spread's shared memory, exercising the untiled spread.
     for dims, tol in (((1, 1, 10), 1e-5), ((6, 6, 1), 3e-5), ((1, 1, 24), 1e-5)):
         Tsys, TP = tiled(*dims)
         ref = mm.XmlSerializer.clone(Tsys); _, nb = nbOf(ref); nb.setEwaldErrorTolerance(tol); Fr, Er = state(ref, 'double', TP)
         try: om = withOmm(mm.XmlSerializer.clone(Tsys)); F, E = state(om, 'mixed', TP)
         except Exception as ex: report(f'sizes tiled {"x".join(map(str, dims))}', False, str(ex)[:150]); continue
-        rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); Er = asStock(Er, nb, ALPHA0, volumeOf(Tsys))   # (the tiles' net charge: the background at each tolerance)
+        rel = np.linalg.norm(F - Fr) / np.linalg.norm(Fr); Er = asStock(Er, nb, ALPHA0, volumeOf(Tsys))   # background term for the tiles' net charge
         report(f'sizes tiled {"x".join(map(str, dims))}', rel < 5e-4 and abs(E - Er) < 2e-5 * abs(Er), f'{Tsys.getNumParticles()} atoms: forces rel RMS {rel:.2e} against stock at {tol:g}, energy diff {E - Er:+.1f} of {Er:.0f}')
 
 if want('errors'):
-    # the engine's errors reach Python as OpenMM's exceptions, and the process goes on: the box squeezed under twice the
-    # cutoff between steps (stock refuses it too)
+    # Engine errors reach Python as OpenMM exceptions: a box shrunk below twice the cutoff must raise an error naming the box.
     s = withOmm(mm.XmlSerializer.clone(S0)); integ = mm.VerletIntegrator(0.001); c = mm.Context(s, integ, CUDA, {'Precision': 'mixed'}); c.setPositions(POS)
     c.getState(getForces=True); bv = S0.getDefaultPeriodicBoxVectors()
     if RECT: c.setPeriodicBoxVectors(bv[0] * 0.28, bv[1], bv[2])
-    else: c.setPeriodicBoxVectors(bv[0] * 0.28, bv[1] * 0.28, bv[2] * 0.28)   # (one vector alone leaves a triclinic box's reduced form)
+    else: c.setPeriodicBoxVectors(bv[0] * 0.28, bv[1] * 0.28, bv[2] * 0.28)   # scaling one vector alone would break the reduced form
     try: c.getState(getForces=True); msg = ''
     except Exception as ex: msg = str(ex)
     del c, integ
     report('errors', 'box' in msg, f'raised: {msg[:120]}')
 
 if want('overflow'):
-    # nothing an evaluation finds past its room makes it wrong: each against stock at the same positions -
-    # a list past its room (a 0.8 nm skin set at a third of the density, the density then 3.4x: the overflowed groups'
-    # pairs computed directly, and the next evaluation's list grown); a spread tile past its room (every atom moved up to
-    # 0.4 nm, far past its column: spread straight into the mesh); a layout past its slots at a rebuild (the system cut
-    # into 0.3 nm slabs 0.6 nm apart: groups close early at every gap - the engine built again for it)
-    # (each a deformation without close contacts: the comparison is of forces, not of overlaps)
-    BV = np.array([v.value_in_unit(u.nanometer) for v in S0.getDefaultPeriodicBoxVectors()])   # (rows a, b, c: a triclinic box too)
+    # Buffer overflows must not change results. After setting up at a third of the density, three deformations overflow
+    # the pair list (density 3.4x with a 0.8 nm skin), a spread tile (atoms sheared up to 0.4 nm out of their column), and
+    # the layout at a rebuild (0.3 nm slabs 0.6 nm apart). None creates close contacts. Each is evaluated twice (the
+    # overflowing evaluation and the next): forces 5e-4 against stock, energy within 0.5 kJ/mol of a fresh openmm-opt Context.
+    BV = np.array([v.value_in_unit(u.nanometer) for v in S0.getDefaultPeriodicBoxVectors()])   # rows a, b, c
     X = np.array(POS.value_in_unit(u.nanometer)); rng = np.random.default_rng(5)
     ref = mm.XmlSerializer.clone(S0); _, nb = nbOf(ref); nb.setEwaldErrorTolerance(1e-6); nb.setUseDispersionCorrection(False)
     om = mm.XmlSerializer.clone(S0); j, nb2 = nbOf(om); nb2.setUseDispersionCorrection(False); om.addForce(omm_openmm.NonbondedForce(nb2, skin=0.8, skin_h=0.8)); om.removeForce(j)
-    f = 1.5                                               # (setup: the engine set up at a third of the density)
-    T = X.copy(); T[:, 0] += 0.4 * np.sin(2 * np.pi * X[:, 2] / BV[2][2])                 # (tile: a shear, columns' atoms spread in x; periodic in c's height, so every image sheared alike)
+    f = 1.5                                               # setup at 1/f^3, about a third of the density
+    T = X.copy(); T[:, 0] += 0.4 * np.sin(2 * np.pi * X[:, 2] / BV[2][2])                 # shear in x, periodic in c so every image matches
     Z = X.copy(); Z[:, 2] = np.floor(Z[:, 2] / 0.3) * 0.9 + np.mod(Z[:, 2], 0.3)
-    BZ = BV.copy(); BZ[2][2] *= 3                         # (slabs: c's height three times, its x and y kept - the images' shift)
+    BZ = BV.copy(); BZ[2][2] *= 3                         # slabs: triple c's height, keeping its x and y
     cfgs = (('setup', BV * f, X * f), ('list', BV, X), ('tile', BV, T), ('slabs', BZ, Z))
     def put(box, P): return lambda c: (c.setPeriodicBoxVectors(mm.Vec3(*box[0]), mm.Vec3(*box[1]), mm.Vec3(*box[2])), c.setPositions(P * u.nanometer))
-    fns = [g for _, box, P in cfgs for g in (then(put(box, P)), then())]   # (each configuration: the evaluation, the next)
+    fns = [g for _, box, P in cfgs for g in (then(put(box, P)), then())]   # each configuration: the evaluation, then the next
     R = seq(ref, 'double', fns); O = seq(om, 'mixed', fns)
-    # the energy against omm's own in a context made at that configuration (no list, tile or layout carried past its room):
-    # what overflowing must not change. Stock's is no bar here - a deformed system moves the mesh's own energy error (the
-    # default tier on DHFR stretched 1.5x: -9.7 kJ/mol in the CPU model of the split, against +0.1 as it is)
-    # (the mesh as omm's: a context keeps its mesh when the box changes, as stock does, and the split's mesh energy moves
-    # with the spacing - DHFR in a dodecahedron, the list case's mesh kept from the 1.5x setup: -6.0 kJ/mol against a fresh
-    # context's own mesh, +0.001 against one with the same mesh and the 0.8 nm skin, -6.03 against the same mesh with the
-    # default skins. So the reference is a fresh context with the mesh omm holds there: setup's, kept in list and tile;
-    # slabs is built again, its mesh its own)
+    # The energy reference is a fresh openmm-opt Context at the same configuration, not stock: deforming the system moves
+    # the mesh's own energy error. A Context keeps its mesh when the box changes, so the fresh Context uses the same mesh
+    # (setup's for list and tile; slabs is rebuilt with its own).
     fresh = mm.XmlSerializer.clone(S0); jf, nbf = nbOf(fresh); nbf.setUseDispersionCorrection(False); fresh.addForce(omm_openmm.NonbondedForce(nbf)); fresh.removeForce(jf)
     meshAs = {'setup': 1.0, 'list': f, 'tile': f, 'slabs': 1.0}
     def freshAt(name, box, P, scale):
@@ -665,26 +628,23 @@ if want('overflow'):
         report(f'overflow {name}', all(r < 5e-4 and abs(d) < 0.5 for r, d, _ in out), '; '.join(f'{r:.2e} {d:+.3f} ({s:+.2f})' for r, d, s in out) + f" (forces rel RMS against stock, energy against a fresh omm context there with omm's mesh (against stock): the evaluation, the next{own})")
 
 if want('double'):
-    # double precision: an accuracy float cannot reach (a tolerance under 1e-4) or a double context - against stock's
-    # classical Ewald in double at 1e-8 (its PME there is no reference: at 1e-8 it returns garbage, and at 1e-7 is good to
-    # ~1e-7): each tier under its tolerance, and the double context at the default
-    # (the NonbondedForce alone: in a mixed context OpenMM's own bonded forces are float's, ~2e-5 of the whole)
+    # Double-precision tiers (tolerance below 1e-4, or a double Context) against stock classical Ewald at 1e-8 in double
+    # (stock PME is unreliable there). Force bar: the tolerance; energy within 1 kJ/mol. Only the NonbondedForce is kept,
+    # because the other forces are float in a mixed Context.
     def alone():
         s = mm.XmlSerializer.clone(S0)
         for i in reversed(range(s.getNumForces())):
             if not isinstance(s.getForce(i), mm.NonbondedForce): s.removeForce(i)
         return s
-    # (a triclinic box: OpenMM's Ewald takes none, so its PME at 1e-7 in double - good to ~1e-7: a bar for the 1e-5 and
-    # 1e-6 tiers; the 1e-7 tier there is held to 1e-6, what that reference can tell)
+    # OpenMM's Ewald does not support triclinic boxes, so there the reference is stock PME at 1e-7 and the 1e-7 tier is
+    # held to 1e-6.
     ref = alone(); _, nb = nbOf(ref); nb.setUseDispersionCorrection(False)
     if RECT: nb.setNonbondedMethod(mm.NonbondedForce.Ewald); nb.setEwaldErrorTolerance(1e-8)
     else: nb.setEwaldErrorTolerance(1e-7)
     REFNAME = 'classical Ewald' if RECT else "stock's PME at 1e-7"
     Fr, Er = state(ref, 'double')
-    # (a mixed context holds positions to float's precision - read back, they are up to ~2.4e-7 nm from those set - and
-    # every force in it, stock's too, is of those: 4e-6 relative from the forces at the positions set, past the 1e-6
-    # tier's bar. omm there matches its double context to 5e-15 from the same positions. So a mixed context is measured
-    # against the reference at the positions it holds)
+    # A mixed Context stores positions in float, which alone moves forces by more than the 1e-6 bar, so mixed results are
+    # compared with the reference at the positions the Context actually holds.
     def held(s, prec):
         c = mm.Context(s, mm.VerletIntegrator(0.001), CUDA, {'Precision': prec}); c.setPositions(POS)
         st = c.getState(getForces=True, getEnergy=True, getPositions=True); del c
@@ -700,8 +660,8 @@ if want('double'):
         report(f'double {tol:g} {prec}', rel < bar and abs(de) < 1, f'forces rel RMS {rel:.2e} against {REFNAME} (bar {bar:g}), energy diff {de:+.3f} kJ/mol')
 
 if want('reference'):
-    # off CUDA (the Reference platform: OpenMM's minimizer goes there) omm's force is OpenMM's own kernel - offsets and
-    # the switch included: against stock on the same platform, after a setParameter
+    # On the Reference platform openmm-opt's force runs OpenMM's own kernel: with switching and offsets at lambda 0.2,
+    # the energy must match stock to 1e-6 relative.
     REF = mm.Platform.getPlatformByName('Reference')
     def mk(omm):
         s = mm.XmlSerializer.clone(S0); _, nb = nbOf(s); nb.setUseSwitchingFunction(True); nb.setSwitchingDistance(0.8); alchemical(nb, list(range(300)))
@@ -715,7 +675,7 @@ if want('reference'):
 if want('opencl') and 'OpenCL' not in [mm.Platform.getPlatform(k).getName() for k in range(mm.Platform.getNumPlatforms())]:
     skip('opencl', 'no OpenCL platform in this OpenMM')
 elif want('opencl'):
-    # on OpenCL (any platform but CUDA) omm's force is OpenMM's own kernel: against stock there
+    # On OpenCL openmm-opt's force runs OpenMM's own kernel: energy must match stock to 1e-6 relative.
     OCL = mm.Platform.getPlatformByName('OpenCL'); es = []
     for omm in (False, True):
         s = mm.XmlSerializer.clone(S0); s = withOmm(s) if omm else s
@@ -723,11 +683,11 @@ elif want('opencl'):
     report('opencl', abs(es[1] - es[0]) < 1e-6 * abs(es[0]), f'OpenCL platform: {es[1]:.4f} against stock {es[0]:.4f}')
 
 if want('serialize'):
-    # a switched omm force through XML and back: the same forces
+    # A switched openmm-opt force round-tripped through XML gives the same forces (under 4x the difference between two
+    # Contexts of the original, at least 1e-4) and energy within 1e-3 kJ/mol.
     om = mm.XmlSerializer.clone(S0); j, nb2 = nbOf(om); nb2.setUseSwitchingFunction(True); nb2.setSwitchingDistance(0.8)
     om.addForce(omm_openmm.NonbondedForce(nb2)); om.removeForce(j)
-    # (against two contexts of the force as it is: the float atomics' summation order alone moves the largest atom's force
-    # by ~1e-3 kJ/mol/nm between contexts, which a fixed 1e-3 bar failed now and then)
+    # The bar is relative to two Contexts of the original because float atomic summation order varies between Contexts.
     F1, E1 = state(om, 'mixed'); F2, E2 = state(mm.XmlSerializer.clone(om), 'mixed'); F0, _ = state(om, 'mixed')
     d, ctl = np.abs(F1 - F2).max(), np.abs(F1 - F0).max()
     report('serialize', d < 4 * max(ctl, 1e-4) and abs(E1 - E2) < 1e-3, f'through XML and back: forces {d:.1e} (two contexts of the original: {ctl:.1e}), energy {E1 - E2:+.1e}')

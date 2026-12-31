@@ -1,7 +1,6 @@
-"""openmm-opt's loader, run at Python's start by openmm_opt.pth: when a script imports openmm, the openmm-opt plugin
-is loaded into it right after, so OpenMM's own forces are computed by openmm-opt's kernels with no change to the
-script. It imports nothing itself until openmm is imported. OPENMM_OPT_DISABLE=1 leaves OpenMM untouched (to compare
-against stock OpenMM in the same environment)."""
+"""openmm-opt's loader, run at Python startup by openmm_opt.pth. When a script imports openmm, the openmm-opt plugin is
+loaded right after, so OpenMM's own forces use openmm-opt's kernels with no change to the script. Nothing is imported
+until openmm is. OPENMM_OPT_DISABLE=1 leaves OpenMM untouched (to compare with stock OpenMM in the same environment)."""
 import os
 import sys
 
@@ -11,7 +10,8 @@ def _plugin_dir():
 
 
 def _load(module):
-    """the plugin into the openmm module just run (never breaks `import openmm`)"""
+    """Load the plugin into the openmm module just imported. Failures are reported, never raised, so `import openmm`
+    always works."""
     try:
         if getattr(module, '_openmm_opt_loaded', False):
             return
@@ -29,16 +29,15 @@ def _load(module):
 
 
 class _Finder:
-    """a meta path finder that waits for 'openmm', lets the other finders find it, and loads the plugin once its
-    module has run"""
+    """Meta path finder that waits for 'openmm', lets the other finders locate it, and loads the plugin after the module
+    has executed."""
 
     def find_spec(self, name, path=None, target=None):
         if name != 'openmm':
             return None
         import importlib.machinery
-        # (kept until openmm's module runs: importlib.util.find_spec('openmm') - a check for an optional package - asks
-        # without importing, and the import after it must still find the plugin's hook)
-        # (the finders after this one, in order - an environment's own, an editable install's - then the path's)
+        # Stay installed until openmm actually executes: importlib.util.find_spec('openmm') finds a spec without
+        # importing, and the later real import must still get the hook. Ask the other finders in order, then the path.
         spec = None
         for f in list(sys.meta_path):
             if f is self or not hasattr(f, 'find_spec'):
@@ -57,7 +56,7 @@ class _Finder:
 
         def exec_module(module):
             try:
-                sys.meta_path.remove(self)   # (once: never in the way of anything else)
+                sys.meta_path.remove(self)   # only needed once
             except ValueError:
                 pass
             run(module)
@@ -68,7 +67,7 @@ class _Finder:
 
 
 if os.environ.get('OPENMM_OPT_DISABLE', '').lower() not in ('1', 'true', 'yes'):
-    if 'openmm' in sys.modules:   # (imported already - by an earlier .pth: loaded now)
+    if 'openmm' in sys.modules:   # already imported (e.g. by an earlier .pth): load now
         _load(sys.modules['openmm'])
     else:
         sys.meta_path.insert(0, _Finder())

@@ -1,11 +1,11 @@
-// omm's nonbonded force: the pair list (pairlist.cuh), the pair and exception kernels (shortrange.cuh) and the prolate mesh
-// (mesh.cuh), as one object a driver owns. Host side: the parameters, the device buffers, the cuFFT plans.
+// The nonbonded force: the pair list (pairlist.cuh), the pair and exception kernels (shortrange.cuh) and the prolate
+// mesh (mesh.cuh) as one object a driver owns. Host side holds the parameters, device buffers and cuFFT plans.
 //
-// Order of things. Atoms keep their system order everywhere outside this object; inside, they live in SLOTS (the
-// column layout), set at each rebuild. gather() copies the system-order positions into the slots each step, minus the
-// periodic image fixed at the rebuild - so a slot's position is continuous between rebuilds and the list's image codes
-// stay valid until an atom has moved half the skin (displacement() checks). forces() writes slot-order forces;
-// addForces() adds them into a system-order array.
+// Atom order: atoms keep their system order everywhere outside this object. Inside, they live in SLOTS (the column
+// layout) set at each rebuild. gather() copies the system-order positions into the slots each step, minus the periodic
+// image fixed at the rebuild, so a slot's position is continuous between rebuilds and the list's image codes stay valid
+// until an atom has moved half the skin (checked by displacement()). forces() writes slot-order forces; addForces()
+// adds them into a system-order array.
 #pragma once
 #include "prolate.h"
 #include "system.h"
@@ -14,7 +14,7 @@
 #include "mesh.cuh"
 #include "sorted.cuh"
 #include "allpairs.cuh"
-constexpr int SPREAD_CG = 1;   // columns a side of a spread tile
+constexpr int SPREAD_CG = 1;   // columns per side of a spread tile
 #include <cub/cub.cuh>
 #include <cufft.h>
 #include <cuda.h>
@@ -38,18 +38,16 @@ constexpr int SPREAD_CG = 1;   // columns a side of a spread tile
 
 namespace omm {
 
-// the engine's errors (a limit passed, a CUDA call failed) as exceptions: the OpenMM plugin hands them on as OpenMM's,
-// omm-md stops with the message
+// Engine errors (a limit exceeded, a failed CUDA call) are thrown as exceptions; the OpenMM plugin rethrows them as
+// OpenMM exceptions.
 [[noreturn]] inline void fail(const char* fmt, ...) {
     char b[1024]; va_list a; va_start(a, fmt); vsnprintf(b, sizeof b, fmt, a); va_end(a); throw std::runtime_error(b);
 }
 
-// per step: the slots' positions from the system-order ones, minus the image fixed at the rebuild; and (one kernel, not
-// three memsets) the slot forces, a system-order force array (zero) and the mesh zeroed
-constexpr int PBINS = 256;   // the momentum's bins (integrate.cuh)
-// a blown run (a position not finite, or half the box from the list's reference for it): blown[0] set, and the first
-// atom to set it kept for the error (Nonbonded::checkFlags) - blown[1] its system index, blown[2..7] the position and
-// the reference, as floats
+constexpr int PBINS = 256;   // momentum bins (integrate.cuh)
+// Records a blown run (a non-finite position, or one half a box from its list reference). blown[0] is set and the first
+// atom to set it is kept for the error message (Nonbonded::checkFlags): blown[1] is its system index and blown[2..7]
+// its position and reference, as floats.
 constexpr int BLOWN_INTS = 8;
 __device__ __forceinline__ void markBlown(
     int* blown, int atom, float x, float y, float z, float rx, float ry, float rz) {
@@ -59,6 +57,7 @@ __device__ __forceinline__ void markBlown(
     f[0] = x; f[1] = y; f[2] = z; f[3] = rx; f[4] = ry; f[5] = rz;
 }
 
+// The step's bookkeeping, done by one thread. clear holds the relist flag and the overflow count.
 struct StepStart {
     int* clear;
     unsigned long long* step;
@@ -67,23 +66,22 @@ struct StepStart {
     double* Pbins = nullptr;
     int* work2 = nullptr;
     int cmFreq = 1;
-};   // the step's bookkeeping, done by thread 0 (clear:
-// the relist flag and the overflow count)
+};
+// Per step: copies the system-order positions into the slots minus the image fixed at the rebuild, and zeroes the slot
+// forces, a system-order force array and the mesh, all in one kernel.
 __global__ void gatherSlots(int nslots, const int* slotAtom, const int4* img, const float4* posq, float4* spos,
                             float4* fslot, int n, float4* f, int ngrid, float* grid, StepStart ss) {
     int s = blockIdx.x * blockDim.x + threadIdx.x;
-    // the step's bookkeeping and momentum in the grid's last block - launched one past the slots, mesh and forces
-    // (gatherAndClear), so it runs beside their blocks: in block 0, its serial chain (the bins' loads, a reduction, the
-    // step count's read) came before that block's own slots, and the kernel waited on it (ncu, DHFR: SMs active 3305
-    // cycles of the kernel's 7117)
+    // The last block does the step's bookkeeping and momentum sum. It is launched one block past those needed for the
+    // slots, mesh and forces, so it runs beside them instead of delaying a block's own slots.
     const bool book = blockIdx.x == gridDim.x - 1;
-    unsigned long long step0 = 0;   // (the step count before this step's: thread 0 of the last block, which adds the 1)
+    unsigned long long step0 = 0;   // step count before this step; thread 0 of the last block adds 1
     if (book && threadIdx.x == 0) {
         if (ss.work) ss.work[0] = ss.work[1] = 0;   // the list kernels' group counters, for a relist this step
-        if (ss.work2) ss.work2[0] = ss.work2[1] = ss.work2[2] = 0;   // (the caller's own: omm-md's bonded kernels')
+        if (ss.work2) ss.work2[0] = ss.work2[1] = ss.work2[2] = 0;   // the caller's own counters (bonded kernels)
         if (ss.step) { ss.clear[0] = ss.clear[1] = 0; step0 = *ss.step; *ss.step = step0 + 1; }
     }
-    if (ss.Pbins && book) {   // the last step's momentum: its bins summed (a thread a bin) and zeroed for this step's
+    if (ss.Pbins && book) {   // last step's momentum: bins summed (one thread per bin) and zeroed for this step
         __shared__ double sh[8][3];
         double3 b = make_double3(0, 0, 0);
         if (threadIdx.x < PBINS) {
@@ -108,8 +106,7 @@ __global__ void gatherSlots(int nslots, const int* slotAtom, const int4* img, co
                 for (int w = 0; w < 8; w++) t += sh[w][k];
                 ss.Ptot[k] = t;
             }
-        // (cmFreq: the momentum is removed on the steps whose count divides by it alone - OpenMM's CMMotionRemover's
-        // frequency)
+        // cmFreq: momentum is removed only on steps whose count is a multiple of it (OpenMM CMMotionRemover's frequency).
         if (threadIdx.x == 0 && ss.cmFreq > 1 && ss.step && step0 % ss.cmFreq != 0)
             ss.Ptot[0] = ss.Ptot[1] = ss.Ptot[2] = 0;
     }
@@ -121,7 +118,8 @@ __global__ void gatherSlots(int nslots, const int* slotAtom, const int4* img, co
     float4 p = posq[a]; int4 m = img[s]; const float3 t = lattice(m.x, m.y, m.z);
     spos[s] = make_float4(p.x - t.x, p.y - t.y, p.z - t.z, p.w);
 }
-// double precision: the slots' positions in double (posqD: the caller's, system order) and their forces zeroed
+// Double precision: copies the positions into the slots in double (posqD is the caller's, in system order) and zeroes
+// the slot forces.
 __global__ void gatherD(
     int nslots, const int* slotAtom, const int4* img, const double4* posqD, double4* sposD, double4* fslotD) {
     const int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= nslots) return;
@@ -130,15 +128,16 @@ __global__ void gatherD(
     const double4 p = posqD[a]; const int4 m = img[s]; double tx, ty, tz; latticeT<double>(m.x, m.y, m.z, tx, ty, tz);
     sposD[s] = make_double4(p.x - tx, p.y - ty, p.z - tz, p.w);
 }
-// (hs: each atom's half skin into ref.w, where a kernel checking an atom against its reference finds it beside it)
+// Records each atom's reference position. With hs, the atom's half skin goes into ref.w, so a kernel that checks an atom
+// against its reference finds it there.
 __global__ void recordRef(
     int n, const float4* posq, float4* ref, const int* when, unsigned* zero, const float* hs = nullptr) {
     if (when && !*when) return;
     int a = blockIdx.x * blockDim.x + threadIdx.x; if (a < n) { float4 p = posq[a]; if (hs) p.w = hs[a]; ref[a] = p; }
     if (a == 0 && zero) *zero = 0;
 }
-// (imax: the largest |m_y|, |m_z| of the images, kept - a pair's slots across the box differ by these in b and c, which
-// a flexible barostat's shear moves: its bound, OmmBarostat.cuh)
+// imax receives the largest |m_y| and |m_z| over the images. A pair's slots across the box differ by these multiples of b
+// and c, which a flexible barostat's shear moves (see the bound in OmmBarostat.cuh).
 __global__ void recordImages(int nslots, const int* slotAtom, const float4* posq, int4* img, float4* ref,
     const int* when = nullptr, const float* hs = nullptr, int* imax = nullptr) {
     if (when && !*when) return;
@@ -156,13 +155,14 @@ __global__ void recordImages(int nslots, const int* slotAtom, const float4* posq
         if ((threadIdx.x & 31) == 0 && v > 0) atomicMax(imax, v);
     }
 }
-// new LJ parameters into the slots' copy (placeSlots' at a rebuild), its sign - the overflow path's mark - kept
+// Copies new LJ parameters into the slots' copy (laid out by placeSlots at a rebuild), keeping its sign bit, which marks
+// the overflow path.
 __global__ void slotLJ(int n, const int* inv, const float2* lj, float2* slj) {
     const int a = blockIdx.x * blockDim.x + threadIdx.x; if (a >= n) return;
     float2* p = slj + inv[a]; const float2 v = lj[a];
     p->x = __uint_as_float(__float_as_uint(v.x) | (__float_as_uint(p->x) & 0x80000000u)); p->y = v.y;
 }
-// the largest squared displacement since the rebuild, over a bound: a flag (the list is no longer good)
+// Sets flag if any atom has moved more than sqrt(limit2) since the rebuild, meaning the list is stale.
 __global__ void displacementCheck(int n, const float4* posq, const float4* ref, float limit2, int* flag) {
     int a = blockIdx.x * blockDim.x + threadIdx.x; if (a >= n) return;
     float4 p = posq[a], r = ref[a];
@@ -177,78 +177,69 @@ __global__ void addSlotForces(int nslots, const int* slotAtom, const float4* fsl
 }
 
 struct NonbondedParams {
-    double c = 9.99;      // the split's shape
+    double c = 9.99;   // prolate split shape parameter c
     int degree = 7;       // Pg's degree (must be NPG - 1)
-    double skin = 0.05;   // nm past the cutoff a list holds between two heavy atoms...
-    // ...and between two hydrogens (a pair takes the mean of its atoms' skins). A hydrogen moves ~3.5x
+    double skin = 0.05;   // list skin in nm past the cutoff between two heavy atoms
+    // Skin between two hydrogens; a pair takes the mean of its atoms' skins. Hydrogens move about 3.5x as fast as heavy
+    // atoms, and an atom triggers a rebuild at half its own skin.
     double skinH = 0.15;
-    // as fast as a heavy atom (DHFR, max over atoms: 0.053 against 0.015 nm in 4 steps), and an atom
-    // triggers the rebuild at half its own skin
 
     double colw = 0.45;   // column width, nm
-    int P = 5;            // window points a dimension (5 or 6)
-    double c1 = 12.0;     // the window's shape
-    // mesh points along every axis (0: along each, ceil(c L_k / (pi rc)) rounded up to 2,3,5,7-smooth)
+    int P = 5;   // window points per dimension (5 or 6)
+    double c1 = 12.0;   // window shape parameter c1
+    // Mesh points along each axis; 0 means ceil(c L_k / (pi rc)) per axis, rounded up to a 2,3,5,7-smooth size.
     int nf = 0;
-    bool sorted = false;  // no pair list: the columns re-sorted every step and the pairs found from them (sorted.cuh)
-    double switchDist = -1; // OpenMM's LJ switching function from here to the cutoff (nm; negative: none)
-    // no mesh: OpenMM's reaction field (CutoffPeriodic) for the Coulomb
+    bool sorted = false;   // no pair list: columns are re-sorted every step and pairs found from them (sorted.cuh)
+    double switchDist = -1;   // OpenMM's LJ switching function starts here (nm); negative means none
+    // No mesh: the Coulomb uses OpenMM's reaction field (CutoffPeriodic).
     bool reactionField = false; double rfDielectric = 78.3;
-    bool excPBC = true;   // the exceptions' own terms at the nearest image (OpenMM's default is not: false)
-    // every pair, no cutoff, no images (OpenMM's NoCutoff: allpairs.cuh) - no list, no mesh, no box
+    bool excPBC = true;   // exceptions' own terms at the nearest image (OpenMM's default is false)
+    // Every pair, no cutoff, no images (OpenMM's NoCutoff; allpairs.cuh): no list, no mesh, no box.
     bool allPairs = false;
-    // ...within the cutoff, the reaction field's (a small CutoffNonPeriodic system: no list)
+    // All pairs within the cutoff with the reaction field (a small CutoffNonPeriodic system, no list).
     bool allPairsCut = false;
-    // double precision: the forces' arithmetic in double (positions, pairs, exceptions, the mesh); the list in float
+    // Double-precision force arithmetic (positions, pairs, exceptions, mesh); the list stays in float.
     bool dbl = false;
-    // OpenMM's LJPME: the dispersion's long range on a second mesh, Ewald's split at beta (1/nm)
+    // OpenMM's LJPME: dispersion long range on a second mesh, with Ewald's split at beta (1/nm).
     bool ljpme = false; double ljBeta = 0;
-    // the energy shift's C6 g(beta rc)/rc^6 (OpenMM's at a given beta); else C6/rc^6 (its limit)
+    // Energy shift C6 g(beta rc)/rc^6 (OpenMM's at a given beta); otherwise C6/rc^6 (its limit).
     bool ljShiftAtBeta = false;
-    // the Coulomb's real-space cutoff (nm) when shorter than the force's: the split and mesh are sized
+    // Coulomb real-space cutoff (nm) when shorter than the force's cutoff: the split and mesh are sized for it while LJ
+    // keeps the force's cutoff. 0 means one cutoff. Used only where splitApplies; the plugin chooses it, and a mesh that
+    // holds the accuracy, from the system.
     double rcC = 0;
-    // for it, the Lennard-Jones keeps the force's cutoff. 0: the force's (one cutoff). Taken only where
-    // splitApplies; the plugin chooses it (and the mesh to hold the accuracy) from the system
-    // with rcC: the list's reach by role (PC.dR) - a pair reaches the LJ's cutoff only if both its atoms
+    // With rcC, the list's reach depends on the pair (PC.dR): a pair reaches the LJ cutoff only if both atoms have LJ
+    // (epsilon nonzero, or an offset that may make it so: Nonbonded::ljSticky), otherwise rcC. Off when anything else
+    // reads the list for its own pairs (e.g. a CustomNonbondedForce); the plugin decides.
     bool roles = false;
-    // have LJ (epsilon not 0, or an offset that may make it so: Nonbonded::ljSticky), else rcC. Off
-    // where anything else reads the list for its own pairs (a CustomNonbondedForce: the plugin decides)
-    // a non-periodic system (CutoffNonPeriodic) in a box no image comes within the cutoff of: the
+    // A non-periodic system (CutoffNonPeriodic) placed in an internal box that no image comes within the cutoff of.
+    // The caller sets fallback (device) for an evaluation whose atoms have spread past that box; the pairs then come
+    // from allPairForces using sysPos (the system-order positions).
     bool internalBox = false;
-    // OpenMM's PME itself in place of the prolate split: Ewald's Gaussian split at alpha (1/nm), the order-5 B-spline window,
-    // and OpenMM's mesh (pmeN points an axis) - the same sum as OpenMM's PME kernel, by its parameters (the plugin
-    // finds them as OpenMM does: NonbondedForceImpl::calcPMEParameters and the platform's legal FFT sizes). P is 5; one
-    // cutoff; no LJPME
+    // OpenMM's PME instead of the prolate split: Ewald's Gaussian split at alpha (1/nm), the order-5 B-spline window and
+    // a mesh of pmeN points per axis, giving the same sum as OpenMM's PME kernel. The plugin derives the parameters as
+    // OpenMM does (NonbondedForceImpl::calcPMEParameters and the platform's legal FFT sizes). Requires P = 5, one cutoff
+    // and no LJPME.
     bool pme = false; double pmeAlpha = 0; int pmeN[3] = {0, 0, 0};
-    // caller sets fallback (device) for an evaluation whose atoms have spread past that, and the
-    // pairs are allPairForces' then, from sysPos (the system-order positions)
 };
-// where the Coulomb's cutoff may be shorter than the Lennard-Jones': a mesh holds the rest of the Coulomb (not a
-// reaction field, nor no cutoff), LJPME's dispersion split is not at it, the layout has a pair list, and the engine is
-// in float
+// The Coulomb cutoff may be shorter than the LJ cutoff only when a mesh holds the rest of the Coulomb (not a reaction
+// field or no cutoff), LJPME's split is not tied to it, the layout has a pair list, and the engine is in float.
 inline bool splitApplies(const NonbondedParams& p) {
     return p.rcC > 0 && !p.reactionField && !p.allPairs && !p.allPairsCut && !p.ljpme && !p.sorted && !p.internalBox &&
         !p.dbl && !p.pme;
 }
 
-// the influence function at a box: G = k_coul 4 pi / k^2 chihat(|k| rc) / (V (W_x W_y W_z)^2) (k = 0: zero), W the
-// window's transform along each of the mesh's axes in mesh units (w1: (P/2) chihat), k the reciprocal lattice's: 2 pi M
-// m for the mesh frequency m (M the fractional transform, lower triangular: M00 = 1/ax; M10, M11; M20, M21, M22) - a
-// rectangular box's k = 2 pi m / L. The split's transform by its quadrature (qa: weights times psi / mass, then qx:
-// nodes) LJPME's dispersion mesh: E = -1/2 sum_ij c_i c_j sum_images g(beta r)/r^6 in reciprocal space is 1/2 sum_k G6
-// |B|^2 with G6 = -(pi^3/2 beta^3 / V) f(|k| / 2 beta) / (W_x W_y W_z)^2, f(b) = ((1 - 2 b^2) e^-b^2 + 2 b^3 sqrt(pi)
-// erfc(b)) / 3 - k = 0 included (f = 1/3: OpenMM's -pi^3/2 beta^3 / 6V (sum c)^2) a box held on the device (B: the
-// diagonal a_x, b_y, c_z, then the off-diagonal b_x, c_x, c_y - a barostat's move inside a graph, where the host's
-// values are the capture's): its fractional transform and inverse volume
+// A box held on the device: B is the diagonal (a_x, b_y, c_z) then the off-diagonal (b_x, c_x, c_y). Used for barostat
+// moves inside a graph, where the host's values are those at capture. Returns the fractional transform M (lower
+// triangular: M00 = 1/ax; M10, M11; M20, M21, M22) and the inverse volume.
 __device__ __forceinline__ void boxTransform(
     const double* B, double& M00, double& M10, double& M11, double& M20, double& M21, double& M22, double& invV) {
     M00 = 1 / B[0]; M11 = 1 / B[1]; M22 = 1 / B[2];
     M10 = -B[3] / (B[0] * B[1]); M20 = (B[3] * B[5] - B[1] * B[4]) / (B[0] * B[1] * B[2]); M21 = -B[5] / (B[1] * B[2]);
     invV = 1 / (B[0] * B[1] * B[2]);
 }
-// a rectangular box's influence function is even in each mesh frequency (|k| and the window's transform are): a quarter
-// of the wavevectors computed - x and y up to half their counts - and each written to its mirrors (a barostat's trial
-// box asks for the function every move: 43 us of DHFR's)
+// A rectangular box's influence function is even in each mesh frequency (as are |k| and the window's transform), so only
+// a quarter of the wavevectors are computed (x and y up to half their counts) and each is written to its mirrors.
 template <class T>
 __device__ __forceinline__ void influenceMirror(T* G, T g, int x, int y, int z, int nx, int ny, int nh) {
     const int mx = (nx - x) % nx, my = (ny - y) % ny;
@@ -256,8 +247,8 @@ __device__ __forceinline__ void influenceMirror(T* G, T g, int x, int y, int z, 
     if (my != y) G[((size_t)x * ny + my) * nh + z] = g;
     if (mx != x && my != y) G[((size_t)mx * ny + my) * nh + z] = g;
 }
-// ...and the constants that follow a box, written where the kernels read them (setBox's, on the device: the symbols'
-// addresses - a later kernel of the same graph reads what this one wrote)
+// Writes the constants that follow the box where the kernels read them (setBox's job, done on the device at the
+// symbols' addresses, so a later kernel of the same graph reads what this one wrote).
 __global__ void boxConsts(const double* B, PairConsts* pc, PairConstsD* pcd, MeshConsts* mc, MeshConstsD* mcd, int ncx,
     int ncy, int n0, int n1, int n2) {
     double M00, M10, M11, M20, M21, M22, invV; boxTransform(B, M00, M10, M11, M20, M21, M22, invV);
@@ -292,13 +283,17 @@ __global__ void boxConsts(const double* B, PairConsts* pc, PairConstsD* pcd, Mes
         mcd->tm[5] = n2 * M22;
     }
 }
+// LJPME's dispersion mesh: E = -1/2 sum_ij c_i c_j sum_images g(beta r)/r^6 in reciprocal space is 1/2 sum_k G6 |B|^2,
+// with G6 = -(pi^3/2 beta^3 / V) f(|k| / 2 beta) / (W_x W_y W_z)^2 and
+// f(b) = ((1 - 2 b^2) e^-b^2 + 2 b^3 sqrt(pi) erfc(b)) / 3. k = 0 is included (f = 1/3 gives OpenMM's
+// -pi^3/2 beta^3 / 6V (sum c)^2).
 template <class T>
 __global__ void influence6(int nx, int ny, int nz, double M00, double M10, double M11, double M20, double M21,
     double M22, double beta, double invV, const double* w1, T* G, const double* B = nullptr) {
     const int nh = nz / 2 + 1, i = blockIdx.x * blockDim.x + threadIdx.x; if (i >= nx * ny * nh) return;
     if (B) boxTransform(B, M00, M10, M11, M20, M21, M22, invV);
     const int z = i % nh, y = (i / nh) % ny, x = i / (nh * ny);
-    // (influenceMirror)
+    // A rectangular box computes a quarter of the wavevectors; see influenceMirror.
     const bool rect = M10 == 0 && M20 == 0 && M21 == 0; if (rect && (x > nx / 2 || y > ny / 2)) return;
     const int fx = x <= nx / 2 ? x : x - nx, fy = y <= ny / 2 ? y : y - ny;
     const double kx = M00 * fx, ky = M10 * fx + M11 * fy, kz = M20 * fx + M21 * fy + M22 * z,
@@ -308,9 +303,9 @@ __global__ void influence6(int nx, int ny, int nz, double M00, double M10, doubl
     const T g = (T)(-pow(M_PI, 1.5) * beta * beta * beta * invV * f / (Wk * Wk));
     G[i] = g; if (rect) influenceMirror(G, g, x, y, z, nx, ny, nh);
 }
-// LJPME's direct-space term g(beta r)/r^6 (g = 1 - e^-x (1 + x + x^2/2), x = (beta r)^2) as a polynomial in u =
-// r^2/rc^2, fitted by Chebyshev interpolation in u and returned as monomials (as Prolate's psi): g/r^6 = beta^6 e^-x
-// sum_k>=3 x^(k-3)/k!, summed directly (no cancellation at small x)
+// LJPME's direct-space term g(beta r)/r^6, with g = 1 - e^-x (1 + x + x^2/2) and x = (beta r)^2, as a polynomial in
+// u = r^2/rc^2. Fitted by Chebyshev interpolation in u and returned as monomials. It is evaluated as
+// g/r^6 = beta^6 e^-x sum_{k>=3} x^(k-3)/k!, which avoids cancellation at small x.
 inline std::vector<double> fitP6(double beta, double rc, int K = NP6) {
     auto f = [&](double u) {
         const double x = beta * beta * rc * rc * u;
@@ -338,10 +333,10 @@ inline std::vector<double> fitP6(double beta, double rc, int K = NP6) {
     }
     return a;
 }
-// PME's real-space split in the engine's form, Pg(u) = erf(beta sqrt u) / sqrt u (u = r^2/rc^2, beta = alpha rc: the
-// pair term qq (1/r - Pg/rc) = qq erfc(alpha r)/r), fitted by Chebyshev interpolation in u on [0, 1] and returned as
-// monomials (as fitP6) - the double kernels' (degree 20: to double's rounding); the float kernels compute erf itself
-// (splitAt: degree 7 held it only to 6e-5 of 1/r at tolerance 5e-4), and hold the fit only as a placeholder
+// PME's real-space split in the engine's form, Pg(u) = erf(beta sqrt u) / sqrt u with u = r^2/rc^2 and beta = alpha rc,
+// so the pair term qq (1/r - Pg/rc) = qq erfc(alpha r)/r. Fitted by Chebyshev interpolation in u on [0, 1] and returned
+// as monomials. The double kernels use it (degree 20 reaches double rounding). The float kernels compute erf directly
+// (splitAt) and keep this fit only as a placeholder.
 inline std::vector<double> fitErfSplit(double beta, int K) {
     auto f = [&](double u) {
         if (u < 1e-14) return 2 * beta / std::sqrt(M_PI);
@@ -364,8 +359,9 @@ inline std::vector<double> fitErfSplit(double beta, int K) {
     }
     return a;
 }
-// OpenMM's B-spline moduli along an axis of n points (the order-5 B-spline at the integers 1..4, its discrete transform's
-// squared magnitude; one under 1e-7 the mean of its neighbours') - CommonCalcNonbondedForceKernel's: PME's W^2
+// OpenMM's B-spline moduli along an axis of n points: the squared magnitude of the discrete transform of the order-5
+// B-spline at the integers 1..4, with any value under 1e-7 replaced by the mean of its neighbours. This is PME's W^2, as
+// in CommonCalcNonbondedForceKernel.
 inline std::vector<double> bsplineModuli(int n) {
     const double b[5] = {0, 1.0 / 24, 11.0 / 24, 11.0 / 24, 1.0 / 24};
     std::vector<double> m(n);
@@ -381,57 +377,59 @@ inline std::vector<double> bsplineModuli(int n) {
         if (m[i] < 1e-7) m[i] = (m[(i - 1 + n) % n] + m[(i + 1) % n]) * 0.5;
     return m;
 }
-// each slot's LJPME coefficient (c = 2 sqrt(eps) sigma^3, system order) into its slot
+// Copies each atom's LJPME coefficient (c = 2 sqrt(eps) sigma^3, system order) into its slot.
 __global__ void slotC6(int n, const int* inv, const float* c6, float* sc6, const int* when = nullptr) {
     if (when && !*when) return;
     const int a = blockIdx.x * blockDim.x + threadIdx.x; if (a < n) sc6[inv[a]] = c6[a];
 }
-// (INFL lanes a wavevector, each a share of the quadrature's nodes, summed across them: one thread a wavevector was a
-// chain of 48 cosines in double - 42 us on DHFR's mesh however few the wavevectors, a barostat's trial box's every
-// move)
+// The influence function at a box: G = k_coul 4 pi / k^2 chihat(|k| rc) / (V (W_x W_y W_z)^2), zero at k = 0. W is the
+// window's transform along each mesh axis in mesh units (w1 = (P/2) chihat), and k = 2 pi M m for mesh frequency m (for
+// a rectangular box, k = 2 pi m / L). The split's transform uses its quadrature: quad holds weights times psi / mass,
+// then the nodes. INFL lanes share each wavevector, splitting the quadrature nodes and summing across lanes, which keeps
+// the per-thread chain of double cosines short.
 constexpr int INFL = 8;
 template <class T>
 __global__ void influence(int nx, int ny, int nz, double M00, double M10, double M11, double M20, double M21,
     double M22, double rc, double invV, const double* quad, int nq, const double* w1, T* G, const double* B = nullptr,
     double ewA = 0) {
-    // (a wavevector's lanes are in one warp: 256 a block)
+    // A wavevector's lanes are in one warp (256 threads per block).
     const int t = blockIdx.x * blockDim.x + threadIdx.x, sub = t % INFL, nh = nz / 2 + 1, i = t / INFL;
     if (B) boxTransform(B, M00, M10, M11, M20, M21, M22, invV);
     const int z = i % nh, y = (i / nh) % ny, x = i / (nh * ny);
     const bool rect = M10 == 0 && M20 == 0 && M21 == 0;
-    // (PME: OpenMM's frequencies, an even mesh's Nyquist point at -n/2 - k < (n+1)/2 ? k : k - n, pme.cc - where a
-    // triclinic box's |k| depends on the sign. The prolate split's: +n/2)
+    // PME uses OpenMM's frequencies, with an even mesh's Nyquist point at -n/2 (k < (n+1)/2 ? k : k - n, as in pme.cc);
+    // a triclinic box's |k| depends on the sign. The prolate split uses +n/2.
     const int fx = ewA > 0 ? (x < (nx + 1) / 2 ? x : x - nx) : (x <= nx / 2 ? x : x - nx),
               fy = ewA > 0 ? (y < (ny + 1) / 2 ? y : y - ny) : (y <= ny / 2 ? y : y - ny),
               fz = ewA > 0 && z >= (nz + 1) / 2 ? z - nz : z;
     const double kx = M00 * fx, ky = M10 * fx + M11 * fy, kz = M20 * fx + M21 * fy + M22 * fz,
                  k2 = 4 * M_PI * M_PI * (kx * kx + ky * ky + kz * kz);
-    // (every lane reaches the sum below: a wavevector past the mesh, or a rectangular box's mirrored one -
-    // influenceMirror - adds nothing and writes nothing)
+    // Every lane reaches the shuffle below; a wavevector past the mesh, or a mirrored one in a rectangular box (see
+    // influenceMirror), adds nothing and writes nothing.
     const bool live = i < nx * ny * nh && !(rect && (x > nx / 2 || y > ny / 2));
     const double kr = sqrt(k2) * rc; double ch = 0;
-    // (PME, ewA its alpha: the Gaussian's transform, exp(-k^2 / 4 alpha^2), on lane 0 - no quadrature)
+    // PME (ewA is alpha): the Gaussian's transform exp(-k^2 / 4 alpha^2) on lane 0, with no quadrature.
     if (live && k2 != 0) {
         if (ewA > 0) { if (sub == 0) ch = exp(-k2 / (4 * ewA * ewA)); }
         else for (int q = sub; q < nq; q += INFL) ch += quad[q] * cos(kr * quad[nq + q]);
     }
     for (int o = 1; o < INFL; o <<= 1) ch += __shfl_xor_sync(0xffffffffu, ch, o);
     if (sub || !live) return;
-    if (k2 == 0) { G[i] = 0.f; return; }   // (x = y = z = 0: no mirror)
+    if (k2 == 0) { G[i] = 0.f; return; }   // x = y = z = 0: no mirror
     const double Wk = w1[x] * w1[nx + y] * w1[nx + ny + z];
     const T g = (T)(K_COUL * 4 * M_PI / k2 * ch * invV / (Wk * Wk));
     G[i] = g; if (rect) influenceMirror(G, g, x, y, z, nx, ny, nh);
 }
 
-// a diagnostic hook (the plugin's OPENMM_OPT_DEBUG_CTX): called at the steps of an engine's teardown and setup, to see
-// which CUDA call leaves another context current (an exclusive-process GPU refuses the device's primary context)
+// Diagnostic hook (the plugin's OPENMM_OPT_DEBUG_CTX), called at each step of an engine's teardown and setup to find
+// which CUDA call leaves another context current (an exclusive-process GPU refuses the device's primary context).
 inline void (*ctxProbe)(const char*) = nullptr;
-inline void* ctxExpected = nullptr;   // (the context the probe compares with: the plugin sets it to the engine's own)
+inline void* ctxExpected = nullptr;   // the context the probe compares with; the plugin sets it to the engine's own
 inline void probe(const char* where) { if (ctxProbe) ctxProbe(where); }
-// the CUDA context current around a cuFFT plan's creation or destruction kept as it was: cufftDestroy (CUDA 11.8's
-// cuFFT, measured with OPENMM_OPT_DEBUG_CTX on an A100) leaves the device's primary context current instead of OpenMM's
-// - on a GPU in exclusive-process mode refused ("busy or unavailable", at the next runtime call: an engine built again
-// failed), elsewhere a second context made on the device. Put back, and the runtime's error from it cleared
+// Keeps the CUDA context current around a cuFFT plan's creation or destruction. cufftDestroy (CUDA 11.8's cuFFT) can
+// leave the device's primary context current instead of OpenMM's. On an exclusive-process GPU the next runtime call then
+// fails ("busy or unavailable"); elsewhere a second context is created on the device. The destructor restores the
+// context and clears the runtime error it caused.
 struct KeepContext {
     CUcontext c = nullptr;
     KeepContext() { cuCtxGetCurrent(&c); }
@@ -445,8 +443,8 @@ struct KeepContext {
     }
 };
 struct Nonbonded {
-    // every device allocation but the lists' (allocLists frees and remakes those), freed with the engine (an OpenMM
-    // force builds a new one when a non-periodic system outgrows its internal box)
+    // Every device allocation except the lists (allocLists frees and remakes those), freed with the engine. An OpenMM
+    // force builds a new engine when a non-periodic system outgrows its internal box.
     std::vector<void*> allocs;
     template <class T> cudaError_t dmalloc(T** p, size_t bytes) {
         const cudaError_t e = cudaMalloc(p, bytes);
@@ -471,23 +469,23 @@ struct Nonbonded {
         probe("~Nonbonded: streams and events destroyed");
     }
     NonbondedParams prm;
-    int* ovWork = nullptr; int ovBlocks = 0;   // overflowForces' atom counter and grid (4 blocks an SM)
-    // the list kernels' grids (as many blocks as the device holds) and their group counters
+    int* ovWork = nullptr; int ovBlocks = 0;   // overflowForces' atom counter and grid (4 blocks per SM)
+    // The list kernels' grids (as many blocks as the device holds) and their group counters.
     int lb1 = 0, lb2 = 0; int* work = nullptr; bool fetch = false;
     int nm[3] = {0, 0, 0}; size_t ngrid = 0;
-    // the window and the split (setBox recomputes the influence function from them)
+    // The window and the split; setBox recomputes the influence function from them.
     std::unique_ptr<Prolate> winP, splitP;
     double* dQuad = nullptr; double* dW1 = nullptr; int nquad = 0; double qsum = 0;
-    // the constants (PC, MC) as this engine has them, whole, in pinned memory: every change goes here and is uploaded
-    // from here (asynchronously: alive till it lands) - and uploadConsts() puts them back, for an engine sharing a CUDA
-    // context's constants with another (two omm forces in one OpenMM context), at the start of each of its evaluations
+    // The constants (PC, MC) as this engine has them, in pinned memory. Every change is made here and uploaded from here
+    // asynchronously, so the memory must outlive the copy. uploadConsts() re-uploads them at the start of each evaluation
+    // for an engine that shares a CUDA context's constants with another (two such forces in one OpenMM context).
     PairConsts* hPC = nullptr; MeshConsts* hMC = nullptr;
-    PairConstsD* hPCD = nullptr; MeshConstsD* hMCD = nullptr;   // (the double kernels': uploaded with PC, MC)
-    // the box's constants written on the device (a graph's barostat moves: boxConstsFrom, replayed) since the host's
-    // mirrors last had the box (setBox): an upload of the mirrors would put an older box back under the positions the
-    // moves scaled - a mid-run change of the list's skins (setSkins) did, and a JAC run under NPT went to NaN in 2 of
-    // 100 (the pairs' images and columns from one box, the positions in another). So every upload first takes the
-    // box's constants from the device into the mirrors (mirrorDeviceBox); the owner sets it when it launches moves
+    PairConstsD* hPCD = nullptr; MeshConstsD* hMCD = nullptr;   // the double kernels' constants, uploaded with PC and MC
+    // Set when the box's constants have been written on the device (by a graph's barostat moves: boxConstsFrom) since
+    // the host mirrors last had the box (setBox). Uploading the mirrors then would put an older box back under the
+    // positions the moves scaled, leaving pair images and columns from one box and positions from another. So every
+    // upload first copies the box's constants from the device into the mirrors (mirrorDeviceBox). The owner sets this
+    // when it launches moves.
     bool deviceBox = false;
     void mirrorDeviceBox(cudaStream_t st) {
         if (!deviceBox) return;
@@ -530,7 +528,7 @@ struct Nonbonded {
         CK(cudaMemcpyToSymbolAsync(PCD, hPCD, sizeof(PairConstsD), 0, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyToSymbolAsync(MCD, hMCD, sizeof(MeshConstsD), 0, cudaMemcpyHostToDevice, st));
     }
-    // double precision's buffers: the slots' positions and forces in double, the meshes, their spectra and influence
+    // Double-precision buffers: slot positions and forces, the meshes, their spectra and influence functions.
     double4 *sposD = nullptr, *fslotD = nullptr; const double4* sysPosD = nullptr;
     double *gridD = nullptr, *GD = nullptr, *grid6D = nullptr, *G6D = nullptr;
     cufftDoubleComplex *specD = nullptr, *spec6D = nullptr;
@@ -538,12 +536,13 @@ struct Nonbonded {
     int ncx = 0, ncy = 0;                      // columns along x and y
     int n = 0, nexc = 0, ncols = 0, maxSlots = 0, maxGroups = 0, nspec = 0, Wsub = 0, margin = 0, ngc = 0, tileW = 0;
     size_t tileBytes = 0;
+    // slabs: the staged spread's z slabs per column, each slabH points high; smark: each slot's slabs.
+    // spreadOne: spreadTile's one-pass staging. tileless: spread without tiles (spreadDirect).
     bool tileless = false, spreadOne = false;
     int slabs = 1, slabH = 0;
     unsigned char* smark =
-        nullptr;   // (slabs: the staged spread's z-slabs a column, slabH points high; smark: each slot's slabs)   //
-                   // (spreadOne: spreadTile's one-pass staging)   // (tileless: the spread without tiles, spreadDirect)
-    int lcap = 0;   // a group's list room (PC.lcap): setSkins
+        nullptr;
+    int lcap = 0;   // a group's list capacity (PC.lcap); see setSkins
     void allocLists() {
         if (list) {
             CK(cudaFree(list));
@@ -555,17 +554,17 @@ struct Nonbonded {
         CK(cudaMalloc(&list, m * 4));
         CK(cudaMalloc(&lexcl, m * sizeof(Mask)));
     }
-    float colwx = 0, colwy = 0, reach = 0;                    // reach: cutoff + the largest skin (the searches' bound)
-    // a half skin an atom; by slot; the slots' build records (groupBoxes)
+    float colwx = 0, colwy = 0, reach = 0;   // reach: cutoff plus the largest skin (the searches' bound)
+    // Half skin per atom, the same by slot, and the slots' build records (groupBoxes).
     std::vector<float> halfSkinH; float* halfSkin = nullptr; float* shalf = nullptr; float4* brec = nullptr;
-    // off: the triclinic box's b_x, c_x, c_y
+    // off: the triclinic box's b_x, c_x, c_y.
     double box[3] = {0, 0, 0}, off[3] = {0, 0, 0}, rc = 0, eSelf = 0, eBg = 0, chi0 = 0;
-    // with PC.dR: each atom's role, 1 with Lennard-Jones (groupBoxes marks its build record)
+    // With PC.dR: each atom's role, 1 if it has LJ (groupBoxes marks its build record).
     unsigned char* arole = nullptr;
-    // the roles on the host; ljSticky (the caller's, before setup): atoms an offset gives epsilon
+    // Roles on the host. ljSticky (set by the caller before setup) marks atoms that an offset gives epsilon.
     std::vector<unsigned char> roleH, ljSticky;
-    // an atom's role from its epsilon (and an offset that may give it one): a change from none to some makes the list's
-    // reach for its pairs too short, so the lists are rebuilt (listsStale)
+    // Sets each atom's role from its epsilon (or an offset that may give it one). Returns true if any atom gained LJ,
+    // since the list's reach for its pairs is then too short and the lists must be rebuilt (listsStale).
     bool rolesFrom(const std::vector<double>& eps) {
         if (!arole) return false;
         bool grown = false; roleH.resize(n);
@@ -576,11 +575,10 @@ struct Nonbonded {
         CK(cudaMemcpy(arole, roleH.data(), n, cudaMemcpyHostToDevice));
         return grown;
     }
-    // the Coulomb's real-space cutoff - the split's, the mesh's - from prm.rcC: at most rc, the Lennard-Jones
+    // Coulomb real-space cutoff (the split's and the mesh's), from prm.rcC: at most rc, the user's LJ cutoff, and equal
+    // to rc unless the split applies (splitApplies).
     double rcC = 0;
-    // cutoff (the user's), and rc itself unless the split applies (splitApplies)
-    // the fractional transform's off-diagonal and the box's widths between its faces (along grad f: a rectangular box's
-    // L)
+    // The fractional transform's off-diagonal, and the box's widths between opposite faces (L for a rectangular box).
     double m10() const { return -off[0] / (box[0] * box[1]); }
     double m20() const { return (off[0] * off[2] - box[1] * off[1]) / (box[0] * box[1] * box[2]); }
     double m21() const { return -off[2] / (box[1] * box[2]); }
@@ -590,18 +588,18 @@ struct Nonbonded {
                       : box[2];
     }
     bool triclinic() const { return off[0] != 0 || off[1] != 0 || off[2] != 0; }
-    // device
+    // Device buffers.
     float2* lj = nullptr;
     float4* eprm = nullptr;
     int *ei = nullptr, *ej = nullptr, *exStart = nullptr, *exList = nullptr;
     int *idx = nullptr, *order = nullptr, *inv = nullptr;
-    // slotOff: each sorted atom's slot in its column
+    // slotOff: each sorted atom's slot within its column.
     unsigned *ckey = nullptr, *cskey = nullptr; int* slotOff = nullptr;
     int *colCount = nullptr, *colPad = nullptr, *colStart = nullptr, *colPadStart = nullptr, *colPadEnd = nullptr,
         *colCursor = nullptr;
-    // (a rebuild's layout before it is taken: layoutCommit;
+    // A rebuild's layout before it is committed (layoutCommit). layGood[0] means taken and [1] not taken (see
+    // relistIfNotTaken).
     int *colPadStartN = nullptr, *colPadEndN = nullptr, *layGood = nullptr;
-    // layGood[0] taken, [1] not - then relistIfNotTaken)
     void relistIfNotTaken(const float4* posq, cudaStream_t st) {
         if (!sorted && !prm.allPairs) relist(posq, st, layGood + 1, nullptr);
     }
@@ -610,21 +608,21 @@ struct Nonbonded {
     int* exSlot = nullptr;
     int2* exGroup = nullptr;
     unsigned long long* exBloom = nullptr;
-    // the list build's candidate groups (phase 1 -> phase 2)
+    // The list build's candidate groups (phase 1 -> phase 2).
     int *gcand = nullptr, *gnc = nullptr, *zbin = nullptr;
-    // positions at the last re-sort; the largest drift since (float bits)
+    // Positions at the last re-sort, and the largest drift since then (as float bits).
     float4* sortRef = nullptr; unsigned* driftBits = nullptr; unsigned* maxHz = nullptr; float* sortZ = nullptr;
     int *slotAtom = nullptr, *list = nullptr, *llen = nullptr, *ovf = nullptr, *spov = nullptr, *moved = nullptr;
-    // set by the caller's kernel that hands positions in: one was not finite, or far from where the list has it
-    // (checkFlags fails)
+    // Set by the caller's kernel that hands positions in when one was not finite or was far from where the list has it;
+    // checkFlags then fails.
     int* blown = nullptr;
     Mask* lexcl = nullptr;
-    // (a device int a flexible barostat's owner points here: the slots' largest image in b and c, recordImages)
+    // A flexible barostat's owner points this at a device int: the slots' largest image in b and c (recordImages).
     int* imgMax = nullptr;
     int4* img = nullptr; float4 *spos = nullptr, *fslot = nullptr, *ref = nullptr; GBox* gbox = nullptr;
     float2* slj = nullptr;
     float *grid = nullptr, *G = nullptr; cufftComplex* spec = nullptr; cufftHandle fwd = 0, inv_ = 0;
-    // the mesh's transform: cuFFT's plans with applyInfluence between
+    // The mesh transform: cuFFT's forward and inverse plans with applyInfluence between them.
     void meshTransform(float* g, cufftComplex* sp, const float* G_, bool withEnergy) {
         cufftExecR2C(fwd, g, sp);
         if (withEnergy) applyInfluence<true><<<(nspec + 255) / 256, 256, 0, sMesh>>>(nspec, G_, sp, energy);
@@ -635,34 +633,33 @@ struct Nonbonded {
     void* tmp = nullptr; size_t tmpb = 0;
     cudaStream_t sMesh = nullptr, sExc = nullptr, sOvf = nullptr;
     cudaEvent_t evFork = nullptr, evMesh = nullptr, evExc = nullptr, evFlip = nullptr, evOvf = nullptr;
-    std::function<void(cudaStream_t)> extra;     // more work for the exception stream (omm-md: the bonded forces)
-    // (a caller's work forked from the pairs' stream just before the pair kernel - after the relist - and joined by
-    // afterPairs)
+    std::function<void(cudaStream_t)> extra;   // more work for the exception stream (e.g. bonded forces)
+    // A caller's work forked from the pairs' stream just before the pair kernel (after the relist) and joined by
+    // afterPairs.
     std::function<void(cudaStream_t, bool)> besidePairs;
-    // run on the main stream after the mesh and exception branches have forked, before the pairs: a step's relist, so
-    // its kernels (or their early exits) overlap the mesh instead of holding it up
+    // Run on the main stream after the mesh and exception branches have forked and before the pairs (a step's relist),
+    // so its kernels overlap the mesh instead of holding it up.
     std::function<void(cudaStream_t)> beforePairs;
+    // A caller's own pair terms over the list, run after the pair kernel on its stream; the flag requests energy.
     std::function<void(cudaStream_t, bool)> afterPairs;
-    // (a caller's kernel in place of the plain float pair kernel - the same pairs and terms, with its own: true when it
-    // ran)
+    // A caller's kernel run in place of the plain float pair kernel, with the same pairs and terms plus its own.
+    // Returns true when it ran.
     std::function<bool(cudaStream_t, bool)> ownPairs;
-    // (a caller's Lennard-Jones table by class, in the pair kernel's own pass - groupForcesT's TAB: the table, each
-    // slot's class, the classes a side; null: none) (a caller's own pair terms over the list as the pair kernel has it:
-    // after it, on its stream; with the energy)
+    // A caller's LJ table by atom class, used in the pair kernel's own pass (groupForcesT's TAB): the table, each slot's
+    // class, and the number of classes per side. Null means none.
     const float2* ljTab = nullptr; const int* ljCls = nullptr; int ljNc = 0;
-    // ...or ahead of the fork, the mesh and the exceptions waiting for it (forces(), single precision): the pairs then
-    // start sooner and the mesh runs beside them. Under OpenMM (OmmForce.cu), whose bonded kernel is held until the
-    // relist is in: ApoA1 540 -> 557 ns/day, Cellulose and STMV +0.5% and +0.2%, DHFR and JAC -1%; omm-md, whose bonded
-    // terms are on the exception stream, loses by it at every size (ApoA1 587 -> 550)
+    // Run the relist ahead of the fork, with the mesh and exceptions waiting for it (forces(), single precision). The
+    // pairs then start sooner and the mesh runs beside them. This helps when the caller's bonded work waits for the
+    // relist anyway, and not when the bonded terms run on the exception stream.
     bool relistFirst = false;
-    // a step's flags (relist, count, the overflow atoms: pairlist.cuh): set, the
+    // A step's flags (relist, count, overflow atoms; see pairlist.cuh). When set, overflow atoms leave the pair kernel
+    // for overflowForces this step.
     const int* overflow = nullptr;
-                                                 // overflow atoms leave the pair kernel for overflowForces this step
-    // ...at most this many (EXCAP the ceiling) (omm-md chooses it by timing; 0: relist at the first)
+    // At most this many overflow atoms per step (EXCAP is the ceiling); 0 relists at the first. The caller tunes it.
     int ovCap = 4096;
-    // the sorted layout (sorted.cuh): a column's cap of slots, the column reach of the pair search, the counts, the
-    // inboxes, the other slot -> atom buffer (the sort writes one from the other, the two swapping each step), the
-    // per-atom and per-slot exclusion masks, the z index
+    // The sorted layout (sorted.cuh): a column's slot capacity, the column reach of the pair search, the counts, the
+    // inboxes, the second slot -> atom buffer (the sort writes one from the other), the per-atom and per-slot exclusion
+    // masks, and the z index.
     bool sorted = false; int cap = 0, Rcol = 0;
     int *colN = nullptr, *inbox = nullptr, *inboxN = nullptr, *slotAtomB = nullptr, *szbin = nullptr;
     unsigned long long *exm = nullptr, *sexm = nullptr;
@@ -671,27 +668,28 @@ struct Nonbonded {
             maxSlots, cap, ncx, ncy, colN, slotAtom, posq, inbox, inboxN, ovf);
         sortIn<<<ncols, 256, 0, st>>>(cap, ncx, ncy, colN, slotAtom, slotAtomB, posq, lj, exm, inbox, inboxN, spos, slj,
             sexm, inv, fslot, szbin, colPadStart, colPadEnd, ovf);
-        // (copied back rather than swapped: a captured graph holds the pointers it was captured with, and a sort
-        // outside it - a report's force evaluation - would leave the two out of step)
+        // Copied back rather than swapped: a captured graph keeps the pointers it was captured with, and a sort outside
+        // it (e.g. a report's force evaluation) would leave the two out of step.
         CK(cudaMemcpyAsync(slotAtom, slotAtomB, (size_t)maxSlots * 4, cudaMemcpyDeviceToDevice, st));
     }
-    bool meshOn() const { return !prm.reactionField && !prm.allPairs; }   // (the long range on a mesh)
-    // all pairs: tiles a side, the grid, the exclusion masks (allpairs.cuh)
+    bool meshOn() const { return !prm.reactionField && !prm.allPairs; }   // the long range is on a mesh
+    // All pairs: tiles per side, the grid, the exclusion masks (allpairs.cuh).
     int T = 0, apGrid = 0, apRun = 1; int* excIdx = nullptr; unsigned* excMask = nullptr;
+    // internalBox: the caller's fallback flag and its system-order positions.
     int* fallback = nullptr; const float4* sysPos = nullptr;
-    // groups whose list overflowed its room (pairlist.cuh: their pairs computed directly) and the room they wanted; the
-    // arguments of that direct path (on the device: the pair kernel takes a pointer)
+    // Groups whose list overflowed its capacity (their pairs are computed directly; see pairlist.cuh) and the capacity
+    // they wanted, and the direct path's arguments (on the device, since the pair kernel takes a pointer).
     int* govf = nullptr; DirectArgs* dDirect = nullptr;
     DirectArgs directArgs() const {
         return DirectArgs{ncx, ncy, driftBits, maxHz, sortZ, zbin, colPadStart, colPadEnd, spos, slj, slotAtom, exStart,
             exList, sc6, sposD, exBloom};
     }
-    // LJPME: each atom's c (system order) and each slot's, the second mesh, its influence function, its self energy
+    // LJPME: each atom's c (system order) and each slot's, the second mesh, its influence function and its self energy.
     float *c6 = nullptr, *sc6 = nullptr, *grid6 = nullptr, *G6 = nullptr;
     cufftComplex* spec6 = nullptr;
     double eSelf6 = 0;
     std::vector<float> hostC6;
-    // (c into hostC6, and the self energy)
+    // Fills hostC6 with each atom's c and computes the self energy.
     void c6Totals(const std::vector<double>& sig, const std::vector<double>& eps) {
         hostC6.resize(n); double s2 = 0;
         for (int i = 0; i < n; i++) {
@@ -699,9 +697,9 @@ struct Nonbonded {
             hostC6[i] = (float)c;
             s2 += c * c;
         }
-        // (the mesh's self interaction, -c^2 beta^6 / 12 an atom, given back)
+        // The mesh's self interaction, -c^2 beta^6 / 12 per atom, given back.
         eSelf6 = std::pow(prm.ljBeta, 6) / 12 * s2;
-    }                    // (internalBox: the caller's flag, its system-order positions)
+    }
     void allPairSetup(const HostSystem& hs) {
         T = (n + 31) / 32;
         std::vector<int> xi;
@@ -714,30 +712,29 @@ struct Nonbonded {
         CK(cudaGetDevice(&dev));
         CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
         CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, allPairForces<false, false>, 128, 0));
-        // (a warp a tile pair, the device's worth at most)
+        // One warp per tile pair, at most what the device holds at once.
         apGrid = std::max(1, std::min(sms * occ, (int)(((long long)T * (T + 1) / 2 + 3) / 4)));
-        // a warp a run of apRun tile pairs along a row when there are eight runs a warp or more (one force atomic a run
-        // for the i atoms, not one a tile: 23,558 atoms 230 -> 254 Gpair/s at 8 on an A100), one tile pair a warp
-        // otherwise (2,489 atoms: 106 Gpair/s at 1, 76 at 8 - too few runs to fill the device)
+        // Each warp takes a run of apRun tile pairs along a row when there are at least eight runs per warp, which saves
+        // force atomics for the i atoms; otherwise one tile pair per warp, so a small system still fills the device.
         apRun = 1;
         for (int S : {8, 4, 2}) if ((long long)T * ((T + S - 1) / S) / 2 >= 8LL * apGrid * 4) { apRun = S; break; }
         CK(dmalloc(&fallback, 4)); CK(cudaMemset(fallback, 0, 4));
     }
+    // false: the caller computes the exceptions (e.g. by atom, with the bonded terms).
     bool exceptionsHere = true;
-    // another engine shares this CUDA context's constants (uploadConsts)                  // false: the caller computes
-    // the exceptions (omm-md: by atom, with the bonded terms)
+    // Another engine shares this CUDA context's constants (see uploadConsts).
     bool sharedConsts = false;
 
-    // the slots a layout of these positions (system order, x y z) closes early at gaps (layoutColumn's rule): each
-    // column padded to whole groups, a group closed early at a gap in z - setup allocates for twice this; a host-side
-    // check of whether a layout still fits (cz: each column's z, if wanted)
+    // Counts the slots a layout of these positions (system order, x y z) leaves empty by closing groups early at z gaps
+    // (layoutColumn's rule), with each column padded to whole groups. Setup allocates for twice this; this host-side
+    // check tells whether a layout still fits. czOut receives each column's z values if wanted.
     long earlySlots(const std::vector<double>& pos, std::vector<std::vector<float>>* czOut = nullptr) const {
         std::vector<std::vector<float>> cz(ncols);
-        for (int i = 0; i < n; i++) {   // (fractional, as columnKeys)
+        for (int i = 0; i < n; i++) {   // fractional, as in columnKeys
             const double x = pos[3 * i], y = pos[3 * i + 1], z = pos[3 * i + 2];
             if (!(std::isfinite(x) && std::isfinite(y) && std::isfinite(z)))
                 omm::fail("openmm-opt: particle %d's position is not a number (%g %g %g)", i, x, y,
-                    z);   // (a column index from one: an illegal address)
+                    z);   // a NaN would give an out-of-range column index
             double f[3] = {x / box[0] + y * m10() + z * m20(), y / box[1] + z * m21(), z / box[2]};
             for (int k = 0; k < 3; k++) f[k] -= std::floor(f[k]);
             int cx = std::min(ncx - 1, (int)(f[0] * ncx)), cy = std::min(ncy - 1, (int)(f[1] * ncy));
@@ -745,7 +742,7 @@ struct Nonbonded {
         }
         long early = 0;
         for (auto& v : cz) {
-            // (layoutColumn's rule)
+            // layoutColumn's rule
             std::sort(v.begin(), v.end()); int k = 0; float z0 = 0, zp = 0; const float zspan = zspanFor((float)box[2]);
             for (float z : v) {
                 if (k == GS) k = 0;
@@ -770,7 +767,7 @@ struct Nonbonded {
     void setup(const HostSystem& hs, const NonbondedParams& p) {
         prm = p; n = hs.n; nexc = hs.nexc; rc = hs.cutoff;
         rcC = splitApplies(p) && p.rcC < rc ? p.rcC : rc;
-        // (OpenMM's reduced form: a along x, b in x y)
+        // OpenMM's reduced form: a along x, b in the x-y plane.
         for (int k = 0; k < 3; k++) { box[k] = hs.box[k]; off[k] = hs.boxOff[k]; }
         if (p.sorted && triclinic()) { omm::fail("openmm-opt: the sorted layout takes a rectangular box"); }
 
@@ -778,7 +775,7 @@ struct Nonbonded {
             omm::fail("openmm-opt: PME takes 5 window points, one cutoff, alpha > 0 and no LJPME");
         if (!(p.P == 5 || p.P == 6 || (p.dbl && (p.P == 8 || p.P == 10))))
             omm::fail("openmm-opt: the window takes 5 or 6 points (8 or 10 in double), not %d", p.P);
-        // (double: its own split below, the prolate to degree 20)
+        // The float split has a smooth edge (m = 1); double precision uses a degree-20 prolate split, set below.
         Prolate S = smoothSplit(p.c, p.dbl ? 0 : 1, p.degree);
         auto pg = p.pme ? fitErfSplit(p.pmeAlpha * rcC, NPG) : S.pg();
         if ((int)pg.size() != NPG) { omm::fail("openmm-opt: --degree must be %d (the kernels' NPG - 1)", NPG - 1); }
@@ -798,8 +795,8 @@ struct Nonbonded {
             pc.swOn = 1; pc.rsw = (float)p.switchDist; pc.invSw = (float)(1 / (rc - p.switchDist));
         }
         for (int k = 0; k < 3; k++) { pc.L[k] = hs.box[k]; pc.invL[k] = 1 / hs.box[k]; }
-        // a reaction field in the same form: qq (1/r + krf r^2 - crf) = qq (1/r - Pg(u)/rc) with Pg = rc crf - krf rc^3
-        // u
+        // A reaction field in the same form: qq (1/r + krf r^2 - crf) = qq (1/r - Pg(u)/rc) with
+        // Pg = rc crf - krf rc^3 u.
         if (p.reactionField) {
             const double er = p.rfDielectric, krf = (er - 1) / ((2 * er + 1) * rc * rc * rc),
                          crf = 1 / rc + krf * rc * rc;
@@ -809,7 +806,7 @@ struct Nonbonded {
         pc.pmeA = p.pme ? (float)p.pmeAlpha : 0.f; pc.pmeG = p.pme ? (float)(2 * p.pmeAlpha / std::sqrt(M_PI)) : 0.f;
         if (p.ljpme) {
             const auto a6 = fitP6(p.ljBeta, rc);
-            // (p6 at u = 1: g(beta rc)/rc^6)
+            // p6 at u = 1 is g(beta rc)/rc^6.
             pc.ljpme = 1; double p1 = 0; for (int j = NP6 - 1; j >= 0; j--) p1 = p1 * 1 + a6[j];
             pc.inv_rc6 = (float)(p.ljShiftAtBeta ? p1 : std::pow(rc, -6));
             for (int j = 0; j < NP6; j++) {
@@ -831,7 +828,7 @@ struct Nonbonded {
         CK(cudaMallocHost(&hMCD, sizeof(MeshConstsD)));
         *hPCD = PairConstsD{};
         *hMCD = MeshConstsD{};
-        // the double kernels' constants: the split to degree 20 (or the reaction field's), LJPME's term likewise
+        // Double-kernel constants: the split (or reaction field) and LJPME's term, to degree 20.
         if (p.dbl) {
             PairConstsD& d = *hPCD;
             d.rc = rcC;
@@ -873,8 +870,8 @@ struct Nonbonded {
         }
 
         std::vector<float2> hlj(n);
-        // (sigma/2, sqrt(24 eps)): a pair's sigma is the sum, its 24 eps the product - the pair kernel's LJ prefactor
-        // directly
+        // Stored as (sigma/2, sqrt(24 eps)), so a pair's sigma is the sum and its 24 eps the product, which is the pair
+        // kernel's LJ prefactor directly.
         for (int i = 0; i < n; i++) hlj[i] = make_float2(0.5 * hs.sig[i], std::sqrt(24 * hs.eps[i]));
         std::vector<float4> heprm(nexc);
         for (int e = 0; e < nexc; e++) heprm[e] = make_float4(hs.eqq[e], hs.esig[e], hs.eeps[e], 0);
@@ -895,9 +892,9 @@ struct Nonbonded {
             c6Totals(hs.sig, hs.eps);
             up(c6, hostC6);
         }
-        // a slot an atom, in system order, at its own position (no image): the exception kernel and the
+        // All pairs: one slot per atom, in system order, at its own position (no image), so the exception kernel and
+        // the step's gather work unchanged; the pairs come from allPairForces.
         if (p.allPairs) {
-                            // step's gather work unchanged; the pairs are allPairForces'
             maxSlots = n; T = (n + 31) / 32;
             std::vector<int> id(n); for (int i = 0; i < n; i++) id[i] = i;
             up(inv, id); up(slotAtom, id);
@@ -928,8 +925,8 @@ struct Nonbonded {
             return;
         }
 
-        // the columns: p.colw wide - wider if a box is past the sort key's 65536 columns, narrower if its fullest
-        // column at the start holds over half what a column's sort takes (COLMAX: a box ~100 nm tall at 0.45 nm)
+        // Columns are p.colw wide: wider if the box would exceed the sort key's 65536 columns, narrower if the fullest
+        // column at the start holds over half of COLMAX (e.g. a box ~100 nm tall at 0.45 nm).
         { double cw = p.colw;
             auto layoutOf = [&](double w) {
                 ncx = std::max(1, (int)(box[0] / w));
@@ -959,14 +956,12 @@ struct Nonbonded {
         CK(dmalloc(&halfSkin, n * 4));
         setSkins(hs, p.skin, p.skinH);
         if (ncols > 65536) omm::fail("openmm-opt: %d columns, past the sort key's 16 bits", ncols);
-        // the slots: every column padded to whole groups, and room for groups closed early at gaps (layoutColumn) -
-        // twice
+        // Slots: every column padded to whole groups, plus room for groups closed early at gaps (layoutColumn), twice
+        // what the starting positions need, plus 8 groups. The per-group grids are sized from this.
         {
-            // what the starting positions need, and 8 groups more (the per-group grids are sized from it: n / 32 spare,
-            // or 64 groups, was 2-3 us of DHFR's 100)
             std::vector<std::vector<float>> cz; const long early = earlySlots(hs.pos, &cz);
             maxSlots = n + (GS - 1) * ncols + (int)(2 * early) + 8 * GS; maxGroups = maxSlots / GS;
-            if (p.sorted) {   // a column's cap: its fullest at the start, a quarter more and 32, in whole groups
+            if (p.sorted) {   // column capacity: its fullest at the start plus a quarter plus 32, in whole groups
                 size_t most = 0; for (auto& v : cz) most = std::max(most, v.size());
                 cap = ((int)(1.25 * most) + 32 + 31) / 32 * 32;
                 if (cap > SCAPP) {
@@ -1031,7 +1026,7 @@ struct Nonbonded {
             if (box[2] < 2 * rc + 1.0) {
                 omm::fail("openmm-opt: the sorted layout needs the box at least 2 x cutoff + 1 nm tall");
             }
-            // the exclusion masks: bit d - 1 of exm[a] for the exception (a, a + d)
+            // Exclusion masks: bit d - 1 of exm[a] marks the exception (a, a + d).
             std::vector<unsigned long long> hm(n, 0ull);
             for (int e = 0; e < nexc; e++) {
                 const int a = std::min(hs.ei[e], hs.ej[e]), d = std::abs(hs.ei[e] - hs.ej[e]);
@@ -1043,7 +1038,7 @@ struct Nonbonded {
                 hm[a] |= 1ull << (d - 1);
             }
             up(exm, hm);
-            // the starting layout: each column's atoms by z, at the column's start
+            // Starting layout: each column's atoms sorted by z, from the column's start.
             std::vector<std::vector<std::pair<float, int>>> cz(ncols);
             for (int i = 0; i < n; i++) {
                 double x[3];
@@ -1082,8 +1077,8 @@ struct Nonbonded {
         tmpb = std::max(t1, t2); CK(dmalloc(&tmp, tmpb));
 
         if (meshOn()) {
-            // the mesh: along each axis, about c L_k / (pi rc) points (the same spacing whatever the box's shape);
-            // fixed from here on - a box that changes (a barostat) rescales the spacing, setBox
+            // Mesh: about c L_k / (pi rc) points along each axis, for the same spacing whatever the box's shape. The
+            // counts are fixed from here on; a changing box (barostat) rescales the spacing in setBox.
             auto smooth = [](int v) {
                 for (int q : {2, 3, 5, 7})
                     while (v % q == 0) v /= q;
@@ -1091,18 +1086,14 @@ struct Nonbonded {
             };
             for (int k = 0; k < 3; k++) {
                 nm[k] = p.pme ? p.pmeN[k] : p.nf;
-                // along the lattice vector's LENGTH, not the box's diagonal - the mesh's frequencies are a
-                // parallelepiped whose inscribed sphere has radius pi n_k / |a_k| along each face (a triclinic box
-                // sized from its diagonal held too few: DHFR in a dodecahedron, c 6.8 nm long and 4.8 high, was 8e-4
-                // from PME at any tolerance) - and a triclinic box's 1.2 times as many, measured: DHFR in OpenMM's
-                // dodecahedron and octahedron (relaxed) at 9.2e-4 and 7.1e-4 Coulomb force error by length
-                // alone, 5.4e-4 / 4.8e-4 at 1.1, 3.4e-4 / 3.5e-4 at 1.2, the rectangular box's 3.4e-4 (which 1.25 moves
-                // only to 3.1e-4: the rectangular box is not resolution-limited)
+                // Size by the lattice vector's length, not the box's diagonal: the mesh's frequencies form a
+                // parallelepiped whose inscribed sphere has radius pi n_k / |a_k| along each face, so sizing from the
+                // diagonal leaves too few points for a triclinic box. A triclinic box also gets 1.2 times as many points,
+                // which brings its error down to that of a rectangular box.
                 const double len = k == 0 ? box[0]
                     : k == 1              ? std::hypot(off[0], box[1])
                                           : std::sqrt(off[1] * off[1] + off[2] * off[2] + box[2] * box[2]);
-                // (tests only: OPENMM_OPT_MESH_SCALE=s sizes the mesh as for a box s times as large - a fresh context
-                // with the mesh another kept from a larger box, test_parity's overflow reference)
+                // Tests only: OPENMM_OPT_MESH_SCALE=s sizes the mesh as for a box s times as large.
                 const char* ems = std::getenv("OPENMM_OPT_MESH_SCALE");
                 const double ms = ems && std::atof(ems) > 0 ? std::atof(ems) : 1.0;
                 if (nm[k] == 0) {
@@ -1111,7 +1102,7 @@ struct Nonbonded {
                 }
         }
         ngrid = (size_t)nm[0] * nm[1] * nm[2];
-        // (in double, the window and the split to degree 20: their transforms - the influence function's - from those)
+        // In double, the window and the split go to degree 20 and the influence function uses their transforms.
         if (p.dbl) {
             winP = std::make_unique<Prolate>(p.c1, 64, NWIND - 1);
             splitP = std::make_unique<Prolate>(p.c, 64, NPGD - 1);
@@ -1119,7 +1110,7 @@ struct Nonbonded {
             winP = std::make_unique<Prolate>(p.c1, 48, NWIN - 1);
             splitP = std::make_unique<Prolate>(smoothSplit(p.c, 1, p.degree));
         }
-        if (!p.dbl) {   // the window's polynomial and the point counts (the spacings: setBox)
+        if (!p.dbl) {   // the window's polynomial and point counts (the spacings are set in setBox)
             MeshConsts mc{}; mc.P = p.P; mc.pme = p.pme;
             for (int k = 0; k < 3; k++) mc.n[k] = nm[k];
             for (int j = 0; j < NWIN; j++) { mc.win[j] = winP->a[j]; if (j) mc.dwin[j - 1] = j * winP->a[j]; }
@@ -1133,7 +1124,7 @@ struct Nonbonded {
             }
         }
         const int nh = nm[2] / 2 + 1; nspec = nm[0] * nm[1] * nh;
-        // the split's transform at a wavenumber, chihat(k rc) = sum_i a_i cos(k rc x_i): its quadrature on the device
+        // The split's transform at a wavenumber, chihat(k rc) = sum_i a_i cos(k rc x_i), as a quadrature on the device.
         {
             std::vector<double> qa(splitP->gx.size()), qx(splitP->gx.size());
             for (size_t i = 0; i < qa.size(); i++) {
@@ -1146,7 +1137,7 @@ struct Nonbonded {
             CK(cudaMemcpy(dQuad + nquad, qx.data(), nquad * 8, cudaMemcpyHostToDevice));
             CK(dmalloc(&dW1, (size_t)(nm[0] + nm[1] + nm[2]) * sizeof(double)));
         }
-        // (PME: chi(0) = beta / sqrt pi - the self energy -k alpha / sqrt pi sum q^2)
+        // PME: chi(0) = beta / sqrt(pi), giving the self energy -k alpha / sqrt(pi) sum q^2.
         chi0 = p.pme ? p.pmeAlpha * rcC / std::sqrt(M_PI) : p.dbl ? splitP->chi(0) : S.chi(0); chargeTotals(hs.q);
         if (!p.dbl) {
         CK(dmalloc(&grid, ngrid * 4)); CK(dmalloc(&G, nspec * 4)); CK(dmalloc(&spec, nspec * sizeof(cufftComplex)));
@@ -1183,21 +1174,21 @@ struct Nonbonded {
             CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o1, buildLists<1>, BW * 32, 0));
             CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&o2, buildLists<2>, BW * 32, 0));
             const int full = (maxGroups + BW - 1) / BW;
-            // the counters only where the grid would not fit at once
+            // Use the group counters only where the grid would not fit on the device at once.
             fetch = full > std::min(sms * o1, sms * o2);
             lb1 = fetch ? sms * o1 : full; lb2 = fetch ? sms * o2 : full;
             CK(dmalloc(&work, 8)); CK(cudaMemset(work, 0, 8));
             CK(dmalloc(&ovWork, 4)); CK(cudaMemset(ovWork, 0, 4)); ovBlocks = 4 * sms;
         }
         if (meshOn() && !p.dbl) {
-        // the spread's tile: a group of SPREAD_CG x SPREAD_CG columns, their windows, and room for the atoms' drift
+        // The spread tile: a group of SPREAD_CG x SPREAD_CG columns, their windows, and room for the atoms' drift.
         ngc = ((ncx + SPREAD_CG - 1) / SPREAD_CG) * ((ncy + SPREAD_CG - 1) / SPREAD_CG);
         tileW = tileAcross(p.P);
         tileBytes = (size_t)tileW * tileW * (nm[2] | 1) * 4;
-        // (a tile past the shared memory a block can have on this GPU - its opt-in limit less the kernel's static
-        // shared memory: 99 KB on RTX 30/40 and A40/L4, 64 KB on RTX 20/T4, 163 KB on A100, 227 KB on H100 - a box tall
-        // in mesh points: the spread without tiles, spreadDirect) (the one-pass kernels' staging is bigger: their own
-        // room, and the tiles theirs only where they fit it)
+        // A tile larger than the shared memory a block can have on this GPU (the opt-in limit less the kernel's static
+        // shared memory; e.g. 64 KB on RTX 20/T4, 99 KB on RTX 30/40, 163 KB on A100, 227 KB on H100), which happens for
+        // a box tall in mesh points, falls back to spreadDirect. The one-pass kernels stage more, so they have their own
+        // limit and are used only where the tile fits it.
         size_t room = 0, roomOne = 0;
         {
             int dev = 0, optin = 0;
@@ -1218,22 +1209,20 @@ struct Nonbonded {
             tileless = tileBytes > room;
         }
         if (!tileless) {
-            // (the kernels' limit is the process's, shared by every instance on the device: raised to the largest tile
-            // set, never lowered under another instance's - a smaller box after a bigger one would fail the bigger
-            // one's launch)
+            // The kernels' shared-memory limit is per process and shared by every instance on the device, so it is
+            // raised to the largest tile set and never lowered; otherwise a smaller box after a bigger one would break
+            // the bigger one's launch.
             static size_t tileMax[64] = {}, tileMaxOne[64] = {};
             int dev = 0; CK(cudaGetDevice(&dev)); size_t& tm = tileMax[dev & 63]; size_t& tm1 = tileMaxOne[dev & 63];
             tm = std::max(tm, tileBytes);
             for (const void* k : {(const void*)spreadTile<5>, (const void*)spreadTile<6>}) {
                 CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)tm));
-                // the most shared memory: blocks an SM
+                // Prefer the most shared memory, for more blocks per SM.
                 CK(cudaFuncSetAttribute(k, cudaFuncAttributePreferredSharedMemoryCarveout, 100));
             }
-            // one-pass staging (each atom read and its window computed once, one round a tile) where the tiles run in
-            // at most two waves of the one-pass kernel: there a block's latency is the spread's time, and the blocks an
-            // SM it costs do not matter (A100, forced each way: DHFR and JAC, 169 tiles, 4 blocks an SM against 6, one
-            // wave, -0.5 us NVT / -1.4 NPT; ApoA1, 576 tiles, 3 against 4, 1.8 waves, -2.7 / -5.0). Past that,
-            // throughput: STMV's tiles ran faster at 4 blocks an SM than at 3 (SPCH above)
+            // One-pass staging (each atom read and its window computed once, one round per tile) is used when the tiles
+            // run in at most two waves of the one-pass kernel. There a block's latency sets the spread's time and the
+            // occupancy it costs does not matter; beyond that, throughput matters and the staged kernel wins.
             const bool fits = tileBytes <= roomOne;
             if (fits) {
                 tm1 = std::max(tm1, tileBytes);
@@ -1249,15 +1238,13 @@ struct Nonbonded {
             CK(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
                 &occ0, p.P == 5 ? (const void*)spreadTile<5> : (const void*)spreadTile<6>, 256, tileBytes));
             spreadOne = fits && occ > 0 && ngc <= 2 * sms * occ;
-            // (tests only: the path another GPU would choose, on this one)
+            // Tests only: force the path another GPU would choose.
             if (const char* e = std::getenv("OPENMM_OPT_SPREAD_ONE")) spreadOne = fits && e[0] == '1';
-            // the staged kernel's z-slabs: a tile the mesh's whole height bounds the blocks an SM by shared memory
-            // (STMV: 62.8 KB, 2 blocks, a quarter of the warps, the spread latency-bound); in slabs the tile is a slab
-            // high. Each slab costs its blocks' pass over the column's slots and the atoms whose stencil crosses a
-            // slab's edge spread twice ((P-1)/h of them), so slabs only where the whole height leaves at most 2 blocks
-            // an SM, at least 6P points high (A100: STMV 3 slabs 3050 us a step against 3081 whole, 2 slabs 3064;
-            // Cellulose, 3 blocks whole, 1175 whole against 1204/1232/1257 in 2/3/4). The fewest such slabs that give
-            // the most blocks an SM
+            // Z slabs for the staged kernel. A tile the mesh's whole height can limit occupancy to very few blocks per
+            // SM through shared memory, leaving the spread latency-bound; split into slabs, the tile is one slab high.
+            // Each slab costs its blocks a pass over the column's slots, and atoms whose stencil crosses a slab edge
+            // ((P-1)/h of them) spread twice. So slabs are used only where the whole height allows at most 2 blocks per
+            // SM, each at least 6P points high, choosing the fewest slabs that give the most blocks per SM.
             slabs = 1; slabH = nm[2];
             int occS = occ0;
             if (!spreadOne) {
@@ -1272,16 +1259,16 @@ struct Nonbonded {
                 }
                 occS = best;
                 slabH = (nm[2] + slabs - 1) / slabs;
-                // (and the slab's list)
+                // The slab's list follows the tile in shared memory.
                 if (slabs > 1) tileBytes = (size_t)tileW * tileW * (slabH | 1) * 4 + SLAB_LIST * 4;
-                // (a slab's tile and list past the whole height's, on a short mesh: the kernels' limit raised to it)
+                // On a short mesh a slab's tile plus list can exceed the whole-height tile; raise the limit to it.
                 if (tileBytes > tm) {
                     tm = tileBytes;
                     for (const void* k : {(const void*)spreadTile<5>, (const void*)spreadTile<6>})
                         CK(cudaFuncSetAttribute(k, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)tm));
                 }
             }
-            // (tests and benchmarks: the spread path chosen)
+            // Tests and benchmarks: report the spread path chosen.
             if (std::getenv("OPENMM_OPT_SPREAD_ONE") || std::getenv("OPENMM_OPT_SPREAD_SAY"))
                 fprintf(stderr,
                     "openmm-opt: spread one-pass %d (tiles %d of %d x %d columns, %d across, mesh %d x %d x %d, %d slabs of %d, %zu bytes; blocks an SM %d one-pass, %d staged whole height, %d in the slabs chosen)\n",
@@ -1298,11 +1285,11 @@ struct Nonbonded {
         { const double o[3] = {off[0], off[1], off[2]}; setBox(box, 0, o); } CK(cudaDeviceSynchronize());
     }
 
-    // the skins (heavy atoms, hydrogens): each atom's half skin and the searches' reach. Takes effect at the next
+    // Sets the skins (heavy atoms, hydrogens): each atom's half skin and the searches' reach. Takes effect at the next
     // rebuild; a captured graph holds the reach, so capture again after a change.
     void setSkins(const HostSystem& hs, double skin, double skinH) {
         skin0 = skin; skinH0 = skinH;
-        // (a massless site moves with its atoms)
+        // A massless site moves with its atoms, so it counts as heavy.
         heavy.resize(n); for (int i = 0; i < n; i++) heavy[i] = hs.full && (hs.mass[i] >= 1.5 || hs.mass[i] == 0);
         prm.skin = skin; prm.skinH = skinH;
         for (int k = 0; k < 3; k++)
@@ -1311,9 +1298,8 @@ struct Nonbonded {
                     width(k), k);
             }
         reach = rc + std::max(skin, skinH); hPC->reach = (float)reach;
-        // a group's list room from the density: the atoms within reach of a group (its 8 atoms span ~0.36 nm) at the
-        // system's mean density, with 35% for denser places (DHFR's lists peak near 1170 at 0.06 / 0.17 nm skins; a
-        // TIP4P-Ew box, four sites a water, at 1567 - past the 1536 every system had once)
+        // A group's list capacity from the density: the atoms within reach of a group (its 8 atoms span ~0.36 nm) at the
+        // system's mean density, plus 35% for denser regions.
         const double rho = n / (box[0] * box[1] * box[2]), vol = 4.0 / 3 * M_PI * std::pow(reach + 0.36, 3);
         const int want = std::max(LCAP, ((int)std::ceil(1.35 * rho * vol) + 31) / 32 * 32);
         if (want != lcap) {
@@ -1324,18 +1310,18 @@ struct Nonbonded {
             CK(cudaStreamSynchronize(0));
             if (list) allocLists();
         }
-        // hydrogens (mass < 1.5, or every atom when the export has no masses) and the rest
+        // Hydrogens (mass < 1.5, or every atom when the export has no masses) get skinH; the rest get skin.
         halfSkinH.resize(n);
         for (int i = 0; i < n; i++) halfSkinH[i] = (float)(0.5 * (heavy[i] ? skin : skinH));
         CK(cudaMemcpy(halfSkin, halfSkinH.data(), n * 4, cudaMemcpyHostToDevice));
         uploadPC(0);
         CK(cudaStreamSynchronize(0));
     }
-    // a new box's skins: those set (skin0, skinH0), cut to fit a box whose width leaves less than they need (the list's
-    // reach under half the width; stock's bound is the cutoff alone) - a barostat squeezing a small box - with a tenth
-    // to spare, and back up as it widens. The list must be rebuilt (a box change is). Past twice the cutoff, refused.
+    // Skins for a new box: the configured ones (skin0, skinH0), cut with a tenth to spare when the box is too narrow
+    // for them (the list's reach must stay under half the width), as when a barostat squeezes a small box, and restored
+    // as it widens. The list must be rebuilt, as after any box change. A box under twice the cutoff is refused.
     double skin0 = 0, skinH0 = 0; std::vector<char> heavy;
-    bool fitSkins(cudaStream_t st) {   // (true: the skins changed)
+    bool fitSkins(cudaStream_t st) {   // true if the skins changed
         double w = width(0); for (int k = 1; k < 3; k++) w = std::min(w, width(k));
         const double room = w / 2 - rc;
         if (room <= 0) omm::fail("openmm-opt: the box is %.3f nm across, under twice the %.3f nm cutoff", w, rc);
@@ -1346,36 +1332,34 @@ struct Nonbonded {
         CK(cudaMemcpyAsync(halfSkin, halfSkinH.data(), n * 4, cudaMemcpyHostToDevice, st));
         return true;
     }
-    // a new box (rectangular; the mesh's point counts and the columns' counts stay, their spacings follow): the
-    // constants, the influence function (on the device: a 48-point quadrature a wavevector) and the background term.
-    // The lists and slots are the old box's - rebuild before the next forces. the spread tile's points across:
-    // SPREAD_CG columns' worth of mesh, a window and room for the drift. A column is L / ncx and a mesh step L / nm, so
-    // the columns' share is CG nm / ncx whatever the box (and taken in integers: in floats the same ratio, an exact
-    // integer, rounded up past itself on one side and not the other - a setup it refused as "the box changed shape",
-    // and a barostat run it would have stopped)
+    // Spread tile width in mesh points: SPREAD_CG columns' worth of mesh, plus a window and room for drift. A column is
+    // L / ncx and a mesh step L / nm, so the columns' share is CG nm / ncx whatever the box. It is computed in integers
+    // because in floats the exact integer ratio can round differently on the two axes.
     int tileAcross(int P) const {
         return std::max((SPREAD_CG * nm[0] + ncx - 1) / ncx, (SPREAD_CG * nm[1] + ncy - 1) / ncy) + P + 3;
     }
-    // b: the diagonal (a_x, b_y, c_z); o: the off-diagonal (b_x, c_x, c_y), or none - rectangular
-    // (deviceHas: the device's constants and influence function are this box's already - a barostat's moves inside a
-    // graph, boxConstsFrom - and only the host's mirrors follow)
-    // (on st: ordered after the work before it, no synchronisation)
+    // A new box: b is the diagonal (a_x, b_y, c_z) and o the off-diagonal (b_x, c_x, c_y), or null for rectangular. The
+    // mesh point counts and column counts stay fixed while their spacings follow the box. Updates the constants, the
+    // influence function (on the device, a 48-point quadrature per wavevector) and the background term. The lists and
+    // slots still belong to the old box, so rebuild before the next forces. Runs on st, ordered after earlier work.
+    // deviceHas: the device's constants and influence function already match this box (barostat moves inside a graph,
+    // boxConstsFrom), so only the host mirrors are updated.
     void setBox(const double* b, cudaStream_t st = 0, const double* o = nullptr, bool deviceHas = false) {
         if (prm.allPairs) return;
-        deviceBox = false;   // (the mirrors take this box: the device's own when deviceHas, or the one uploaded below)
+        deviceBox = false;   // the mirrors take this box: the device's own when deviceHas, or the one uploaded below
         for (int k = 0; k < 3; k++) { box[k] = b[k]; off[k] = o ? o[k] : 0; }
         if (sorted && triclinic()) { omm::fail("openmm-opt: the sorted layout takes a rectangular box"); }
-        // (the mirror changes under work still queued that may read it - an upload a shared context's evaluation
-        // captured: wait for it first. Alone, the upload below is the only reader)
-        // (and alone: an earlier upload from it may still be queued - not inside a capture, where a wait is not
-        // allowed. Before fitSkins, which writes the mirror's reach)
+        // The mirror is about to change, but queued work may still read it (an upload captured by a shared context's
+        // evaluation), so wait first. Without sharing, an earlier upload from it may still be queued; wait then too,
+        // except inside a capture where waiting is not allowed. This must come before fitSkins, which writes the
+        // mirror's reach.
         {
             cudaStreamCaptureStatus cs;
             CK(cudaStreamIsCapturing(st, &cs));
             if (sharedConsts || cs == cudaStreamCaptureStatusNone) CK(cudaStreamSynchronize(st));
         }
-        // (the reach uploaded with the box below - and with deviceHas too when the skins were cut: the device has the
-        // box, not the reach, and the mirrors now hold the device's box)
+        // The reach is uploaded with the box below, and also with deviceHas when the skins were cut, since the device
+        // then has the box but not the reach, and the mirrors now hold the device's box.
         const bool refit = !heavy.empty() && fitSkins(st);
         float L[3], invL[3]; for (int k = 0; k < 3; k++) { L[k] = (float)box[k]; invL[k] = (float)(1 / box[k]); }
         colwx = box[0] / ncx; colwy = box[1] / ncy;
@@ -1399,7 +1383,7 @@ struct Nonbonded {
         if (!deviceHas || refit) uploadPC(st);
         if (!meshOn()) { eBg = 0; if (prm.dbl && !deviceHas) uploadD(st); return; }
         MeshConsts& mc = *hMC;
-        for (int k = 0; k < 3; k++) { mc.h[k] = 1; mc.inv_h[k] = 1; mc.two_over_Ph[k] = 2.0 / prm.P; }   // (mesh units)
+        for (int k = 0; k < 3; k++) { mc.h[k] = 1; mc.inv_h[k] = 1; mc.two_over_Ph[k] = 2.0 / prm.P; }   // mesh units
         mc.tm[0] = nm[0] / box[0];
         mc.tm[1] = nm[0] * m10();
         mc.tm[2] = nm[1] / box[1];
@@ -1417,12 +1401,11 @@ struct Nonbonded {
             hMCD->tm[5] = nm[2] / box[2];
         }
         const int tw = tileAcross(prm.P);
-        // (the box reshaped past the tile set up for it: no tiles from here)
+        // If the box has reshaped past the tile set up for it, spread without tiles from here on.
         if (!prm.dbl && tw > tileW) tileless = true;
-        // (the window's transform at each mesh frequency: its argument 2 pi |f| / L * P h / 2 = pi P |f| / n has no box
-        // in it, so it is evaluated once and only the factor P h / 2 follows the box - a barostat's move, ~190 us of
-        // host before)
-        // (PME: W the square root of OpenMM's B-spline moduli, no factor - the B-spline's weights sum to 1)
+        // The window's transform at each mesh frequency: its argument 2 pi |f| / L * P h / 2 = pi P |f| / n does not
+        // depend on the box, so it is evaluated once and only the factor P h / 2 follows the box.
+        // PME: W is the square root of OpenMM's B-spline moduli, with no factor (the B-spline's weights sum to 1).
         if (chiW.empty() && prm.pme) {
             for (int k = 0; k < 3; k++) for (double m : bsplineModuli(nm[k])) chiW.push_back(std::sqrt(m));
         }
@@ -1433,9 +1416,6 @@ struct Nonbonded {
                     chiW.push_back(winP->mass * winP->chihat(M_PI * prm.P * std::abs(f) / nm[k]));
                 }
         }
-        // (the stencil's discrete power, an atom's place in its cell averaged, in place of this continuous transform -
-        // a discrete deconvolution, tried with a refitted window - moved P5 c13's DHFR energy at 0.7 nm from +9.10 to
-        // +12.93 kJ/mol and P6 c10.5's not at all: not ours to take alone)
         std::vector<double> w1; w1.reserve(chiW.size());
         for (int k = 0, q = 0; k < 3; k++) for (int m = 0; m < nm[k]; m++) w1.push_back((prm.pme ? 1.0 : prm.P / 2.0) * chiW[q++]);
         hostW1 = w1; CK(cudaMemcpyAsync(dW1, hostW1.data(), hostW1.size() * 8, cudaMemcpyHostToDevice, st));
@@ -1459,8 +1439,8 @@ struct Nonbonded {
         CK(cudaGetLastError());
         eBg = -K_COUL * qsum * qsum / (2 * V) * 2 * M_PI * rcC * rcC * splitX2();
     }
-    // the box as a device array has it (B: boxTransform's six), inside a graph: the constants, and the influence
-    // function (the host's mirrors are the capture's until setBox is called with the same box, after the graph)
+    // Sets the box from a device array (B: boxTransform's six values) inside a graph: the constants and the influence
+    // function. The host mirrors keep the capture's values until setBox is called with the same box after the graph.
     void boxConstsFrom(const double* B, cudaStream_t st) {
         deviceBox = true;
         void *pc, *pcd, *mc, *mcd;
@@ -1488,22 +1468,23 @@ struct Nonbonded {
                     nm[0], nm[1], nm[2], 0, 0, 0, 0, 0, 0, prm.ljBeta, 0, dW1, G6D, B);
         }
     }
-    // PME's alpha for the influence function (0: the prolate split's quadrature), and the split's second moment x2 = int chi
-    // s^2 (the background's energy: PME's 1 / (2 beta^2), -k pi Q^2 / (2 V alpha^2))
+    // PME's alpha for the influence function (0 selects the prolate split's quadrature), and the split's second moment
+    // x2 = int chi s^2 for the background energy (PME: 1 / (2 beta^2), giving -k pi Q^2 / (2 V alpha^2)).
     double ewAlpha() const { return prm.pme ? prm.pmeAlpha : 0.0; }
     double splitX2() const {
         if (prm.pme) { const double b = prm.pmeAlpha * rcC; return 0.5 / (b * b); }
         return splitP->x2();
     }
-    // what follows the charges: their sum (the neutralising background's energy, setBox) and the self energy
+    // Totals that follow the charges: their sum (for the neutralising background's energy, see setBox) and the self
+    // energy.
     void chargeTotals(const std::vector<double>& q) {
         double qs = 0, q2 = 0; for (double v : q) { qs += v; q2 += v * v; }
         qsum = qs; eSelf = meshOn() ? -K_COUL * chi0 / rcC * q2 : 0;
     }
-    // new parameters for the same atoms and exceptions (a NonbondedForce's offsets at new global values, or its
-    // parameters updated in a context): the LJ and exception parameters on st, and into the slots now (a captured
-    // graph's next replay reads them: nothing has to be rebuilt), the charge totals; the charges themselves are the
-    // caller's (posq's w)
+    // New parameters for the same atoms and exceptions (a NonbondedForce's offsets at new global values, or parameters
+    // updated in a context). Uploads LJ and exception parameters on st and into the slots now, so a captured graph's
+    // next replay reads them with no rebuild, and updates the charge totals. The charges themselves are the caller's
+    // (posq.w).
     void setParameters(const std::vector<double>& q, const std::vector<double>& sig, const std::vector<double>& eps,
         const std::vector<double>& eqq, const std::vector<double>& esig, const std::vector<double>& eeps,
         cudaStream_t st) {
@@ -1512,14 +1493,14 @@ struct Nonbonded {
         for (int e = 0; e < nexc; e++) hostE[e] = make_float4(eqq[e], esig[e], eeps[e], 0);
         CK(cudaMemcpyAsync(lj, hostLJ.data(), n * sizeof(float2), cudaMemcpyHostToDevice, st));
         if (nexc) CK(cudaMemcpyAsync(eprm, hostE.data(), nexc * sizeof(float4), cudaMemcpyHostToDevice, st));
-        // (the sorted layout copies them every step)
+        // The sorted layout copies them every step.
         if (!sorted && listBuilt) slotLJ<<<(n + 255) / 256, 256, 0, st>>>(n, inv, lj, slj);
         if (prm.ljpme) {
             c6Totals(sig, eps); CK(cudaMemcpyAsync(c6, hostC6.data(), n * 4, cudaMemcpyHostToDevice, st));
             if (listBuilt) slotC6<<<(n + 255) / 256, 256, 0, st>>>(n, inv, c6, sc6);
         }
-        CK(cudaStreamSynchronize(st)); CK(cudaGetLastError());   // (from host buffers the next call refills)
-        // (an atom given LJ: its pairs' reach grows - the lists built again)
+        CK(cudaStreamSynchronize(st)); CK(cudaGetLastError());   // the host buffers are refilled by the next call
+        // An atom that gained LJ extends its pairs' reach, so the lists must be rebuilt.
         if (rolesFrom(eps) && listBuilt) listsStale = true;
         chargeTotals(q);
         eBg = meshOn()
@@ -1533,7 +1514,7 @@ struct Nonbonded {
         listsStale = false;
         if (prm.allPairs) return;
         listBuilt = true;
-        // (the layout into scratch, taken only if it fits: layoutCommit)
+        // The layout goes into scratch and is taken only if it fits (layoutCommit).
         CK(cudaMemsetAsync(colCount, 0, ncols * 4, st));
         CK(cudaMemsetAsync(layGood, 0x01, 4, st));
         CK(cudaMemsetAsync(layGood + 1, 0, 4, st));
@@ -1542,7 +1523,7 @@ struct Nonbonded {
         CK(cudaMemsetAsync(colCursor, 0, ncols * 4, st));
         scatterByColumn<<<(n + 255) / 256, 256, 0, st>>>(n, ckey, colStart, colCursor, bkey, border);
         sortColumns<<<ncols, 256, 0, st>>>(colStart, colCount, bkey, border, cskey, order, ovf, layGood, colPad,
-            slotOff);   // (and each column's layout)
+            slotOff);   // also each column's layout
         tb = tmpb; cub::DeviceScan::ExclusiveSum(tmp, tb, colPad, colPadStartN, ncols, st);
         columnEnds<<<(ncols + 255) / 256, 256, 0, st>>>(
             ncols, colPadStartN, colPad, colPadEndN, maxSlots, ovf, layGood);
@@ -1567,10 +1548,9 @@ struct Nonbonded {
             driftBits, maxHz, sortZ, zbin, gbox, colPadStart, colPadEnd, spos, brec, slotAtom, inv, exStart, exSlot,
             exGroup, exBloom, list, lexcl, llen, ovf, true, layGood, nullptr, fetch ? work + 1 : nullptr, govf);
     }
-    // a light rebuild: the slots stay, the group boxes and lists are rebuilt from where the atoms are now (spos must be
-    // current: after gather). `when`: a device flag - each kernel returns at once unless it is set. (A CUDA 12.4+ graph
-    // IF node over these four kernels, set by a 1-thread kernel, was measured slower: DHFR on an A100, CUDA 13 driver,
-    // NVT 114.9 against 106.4 us/step, NPT 127.9 against 118.7 - the node costs more than the four early exits)
+    // A light rebuild: the slots stay, and the group boxes and lists are rebuilt from where the atoms are now (spos must
+    // be current, i.e. after gather). when is a device flag: each kernel returns at once unless it is set. This is
+    // cheaper than a conditional graph node over the four kernels.
     void relist(const float4* posq, cudaStream_t st, const int* when, unsigned long long* counter) {
         if (sorted || prm.allPairs) return;
         recordRef<<<(n + 255) / 256, 256, 0, st>>>(n, posq, ref, when, maxHz, halfSkin);
@@ -1590,15 +1570,15 @@ struct Nonbonded {
                 gatherSlots<<<(nsys + 255) / 256, 256, 0, st>>>(
                     0, slotAtom, img, posq, spos, nullptr, nsys, fsys, 0, nullptr, StepStart{});
             return;
-        }   // (sortStep wrote the slots)
+        }   // sortStep wrote the slots
         gatherSlots<<<(m + 255) / 256, 256, 0, st>>>(
             maxSlots, slotAtom, img, posq, spos, nullptr, nsys, fsys, 0, nullptr, StepStart{});
     }
-    // the step's start in one kernel: slot positions, slot forces and mesh zeroed, fsys (system order) zeroed
+    // The step's start in one kernel: slot positions set, slot forces, mesh and fsys (system order) zeroed.
     void gatherAndClear(const float4* posq, float4* fsys, int nsys, cudaStream_t st, StepStart ss = StepStart{}) {
         int m = std::max(std::max(maxSlots, nsys), (int)ngrid);
         ss.work = work;
-        // the step's bookkeeping, fsys and the mesh zeroed; then the sort (its slots, their forces zeroed)
+        // The step's bookkeeping, fsys and the mesh are zeroed; then the sort fills the slots and zeroes their forces.
         if (sorted) {
             gatherSlots<<<(std::max(nsys, (int)ngrid) + 255) / 256 + 1, 256, 0, st>>>(
                 0, slotAtom, img, posq, spos, nullptr, nsys, fsys, (int)ngrid, grid, ss);
@@ -1612,14 +1592,14 @@ struct Nonbonded {
         float lim = 0.5f * prm.skin;
         displacementCheck<<<(n + 255) / 256, 256, 0, st>>>(n, posq, ref, lim * lim, moved);
     }
-    // slot-order forces (fslot, zeroed here) and, with energy, the energy into this->energy (zeroed here; the constant
-    // self and background terms are eSelf + eBg, on the host). Three branches run at once - the pair kernel on st, the
-    // mesh and the exceptions each on a stream of their own - and join on st; all three add into fslot atomically.
-    // the exceptions a force evaluation takes: all of them, or the first nexcNow (a caller that ordered them so)
+    // Slot-order forces into fslot and, with energy, the energy into this->energy (both zeroed here unless cleared; the
+    // constant self and background terms eSelf + eBg are on the host). Three branches run at once (the pair kernel on st,
+    // the mesh and the exceptions each on their own stream) and join on st; all three add into fslot atomically.
+    // nexcNow: the number of exceptions a force evaluation takes, all if negative (for a caller that orders them).
     int nexcNow = -1;
     int excNow() const { return nexcNow >= 0 ? nexcNow : nexc; }
-    // parts: 1 the direct space (the pairs, the overflow atoms, the exceptions - and with them the excluded pairs' mesh
-    // corrections), 2 the mesh; both by default (OpenMM's reciprocal-space force group asks for one at a time)
+    // parts: 1 is direct space (pairs, overflow atoms, exceptions, and the excluded pairs' mesh corrections with them),
+    // 2 is the mesh; both by default. OpenMM's reciprocal-space force group asks for one at a time.
     void forces(bool withEnergy, cudaStream_t st, bool cleared = false, int parts = 3) {
         if (prm.dbl) { forcesD(withEnergy, st, cleared, parts); return; }
         const bool direct = parts & 1, mesh = (parts & 2) && meshOn();
@@ -1629,7 +1609,7 @@ struct Nonbonded {
         if (first) beforePairs(st);
         CK(cudaEventRecord(evFork, st));
         CK(cudaStreamWaitEvent(sMesh, evFork, 0)); CK(cudaStreamWaitEvent(sExc, evFork, 0));
-        // the mesh
+        // The mesh.
         if (mesh) {
         if (!cleared) CK(cudaMemsetAsync(grid, 0, (size_t)ngrid * 4, sMesh));
         spread(grid, nullptr);
@@ -1638,7 +1618,7 @@ struct Nonbonded {
         if (prm.P == 5)
             interpolateForces<5><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, spos, slotAtom, grid, fslot);
         else interpolateForces<6><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, spos, slotAtom, grid, fslot);
-        if (prm.ljpme) {   // (the dispersion's mesh, weights c: the same window and plans)
+        if (prm.ljpme) {   // dispersion mesh with weights c, using the same window and plans
             CK(cudaMemsetAsync(grid6, 0, (size_t)ngrid * 4, sMesh));
             spread(grid6, sc6);
             meshTransform(grid6, spec6, G6, withEnergy);
@@ -1651,14 +1631,14 @@ struct Nonbonded {
         }
         }
         CK(cudaEventRecord(evMesh, sMesh));
-        // the exceptions, and whatever the caller hangs on that stream (extra)
+        // The exceptions, and whatever the caller adds to that stream (extra).
         if (exceptionsHere && direct && excNow() > 0)
             exceptionForces<<<(excNow() + 255) / 256, 256, 0, sExc>>>(
                 excNow(), ei, ej, eprm, inv, spos, img, fslot, withEnergy ? energy : nullptr, sc6, (float)prm.ljBeta);
         if (extra) extra(sExc);
         CK(cudaEventRecord(evExc, sExc));
-        // the pairs (and, without them, no relist: the next evaluation that takes them finds the same atoms past their
-        // half skins, against the same references)
+        // The pairs. Without them there is no relist; the next evaluation that takes them finds the same atoms past
+        // their half skins, against the same references.
         if (direct) {
         if (beforePairs && !first) beforePairs(st);
         if (overflow) {
@@ -1678,8 +1658,8 @@ struct Nonbonded {
         }
         CK(cudaStreamWaitEvent(st, evMesh, 0)); CK(cudaStreamWaitEvent(st, evExc, 0));
     }
-    // a mesh's spread on sMesh (wt: each slot's weight, in place of its charge): the tiles (one past its room adds its
-    // lines straight into the mesh)
+    // A mesh's spread on sMesh (wt: each slot's weight in place of its charge) through the tiles; a tile past its room
+    // adds its lines straight into the mesh.
     void spread(float* g, const float* wt) {
         if (tileless) {
             if (prm.P == 5) spreadDirect<5><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, spos, slotAtom, g, wt);
@@ -1696,7 +1676,7 @@ struct Nonbonded {
         k<<<ngc * slabs, 256, tileBytes, sMesh>>>(
             ncx, ncy, SPREAD_CG, tileW, colPadStart, colPadEnd, spos, slotAtom, g, spov, wt, slabs, slabH, smark);
     }
-    // double precision's evaluation: forces() with the double kernels (the same streams, the same joins)
+    // Double-precision evaluation: forces() with the double kernels, on the same streams with the same joins.
     template <int P> void meshD(double* g, double* G_, cufftDoubleComplex* sp, const float* wt, bool withEnergy) {
         CK(cudaMemsetAsync(g, 0, ngrid * 8, sMesh));
         spreadD<P><<<(maxSlots + 127) / 128, 128, 0, sMesh>>>(maxSlots, sposD, slotAtom, g, wt);
@@ -1778,15 +1758,14 @@ struct Nonbonded {
         }
         CK(cudaStreamWaitEvent(st, evMesh, 0)); CK(cudaStreamWaitEvent(st, evExc, 0));
     }
-    // all pairs, the short way (a small system's every microsecond is a launch): the exceptions and the pairs on one
-    // stream, from the caller's system-order positions (posq; posqD in double) - no slots to gather into; the forces
-    // into fslot (fslotD), which the caller reads and zeroes (ommOut) fo: the forces straight into a caller's
-    // fixed-point buffer (OpenMM's) rather than the slots
+    // All pairs, the short way (for a small system, where launches dominate): the exceptions and the pairs from the
+    // caller's system-order positions (posq; posqD in double), with no slots to gather into. Forces go into fslot
+    // (fslotD), which the caller reads and zeroes, or with fo straight into a caller's fixed-point buffer (OpenMM's).
     void forcesAllPairs(bool withEnergy, cudaStream_t st, const float4* posq, const double4* posqD,
         FixedOut fo = FixedOut{}, const float* qSep = nullptr) {
         if (withEnergy) CK(cudaMemsetAsync(energy, 0, 8, st));
         double* en = withEnergy ? energy : nullptr;
-        // (the exceptions beside the pairs, on a stream of their own: in series they added their 6.5 us to the pairs')
+        // The exceptions run beside the pairs on their own stream.
         if (nexc) { CK(cudaEventRecord(evFork, st)); CK(cudaStreamWaitEvent(sExc, evFork, 0)); }
         if (!prm.dbl) {
             if (nexc)
@@ -1830,7 +1809,7 @@ struct Nonbonded {
             else allPairForces<false, false><<<apGrid, 128, 0, st>>>(A, fslot, energy);
             return;
         }
-        // (the list's kernel, or - the caller's flag set - every pair within the cutoff instead)
+        // The list's kernel; with the caller's fallback flag set it computes every pair within the cutoff instead.
         if (prm.internalBox) {
             const AllPairArgs A{n, T, sysPos, lj, excIdx, excMask, inv, nullptr, apRun};
             if (withEnergy)
@@ -1853,7 +1832,7 @@ struct Nonbonded {
         }
         const int gb = (maxGroups * 32 + 127) / 128;
         if (ljTab && !prm.ljpme) {
-            // (OpenMM's PME: the split from erf - the kernel's own variant)
+            // OpenMM PME: the kernel variant that computes the split from erf.
             if (withEnergy && prm.pme)
                 groupForcesT<true, false, false, float, true, true><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list,
                     lexcl, llen, spos, slj, slotAtom, fslot, energy, nullptr, AllPairArgs{}, nullptr, govf, dDirect,
@@ -1882,7 +1861,7 @@ struct Nonbonded {
             return;
         }
         if (ownPairs && ownPairs(st, withEnergy)) return;
-        // (OpenMM's PME: the split from erf - the kernel's own variant)
+        // OpenMM PME: the kernel variant that computes the split from erf.
         if (withEnergy && prm.pme)
             groupForcesT<true, false, false, float, false, true><<<gb, 128, 0, st>>>(maxGroups, 1, lcap, list, lexcl,
                 llen, spos, slj, slotAtom, fslot, energy, nullptr, AllPairArgs{}, nullptr, govf, dDirect);
@@ -1899,24 +1878,23 @@ struct Nonbonded {
     void addForces(float4* f, cudaStream_t st) {
         addSlotForces<<<(maxSlots + 255) / 256, 256, 0, st>>>(maxSlots, slotAtom, fslot, f);
     }
-    // the flags checked every 100th call (a synchronisation): the OpenMM plugin, which has no reporting points of its
-    // own
+    // Checks the flags every 100th call (this synchronises). Used by the OpenMM plugin, which has no reporting points of
+    // its own.
     int checkCount = 0;
     void checkFlagsIfDue(cudaStream_t st) {
-        // (inside an integrator's graph)
+        // Skip inside an integrator's graph capture.
         cudaStreamCaptureStatus cs; CK(cudaStreamIsCapturing(st, &cs)); if (cs != cudaStreamCaptureStatusNone) return;
         if (++checkCount % 100) return; CK(cudaStreamSynchronize(st)); checkFlags("OpenMM plugin");
     }
-    // the flags a run must check (fails loudly): list overflow, spread overflow
-    // a list past its room is not an error now (its groups were computed directly): the lists grown to what was wanted
-    // and a quarter more, stale until the next rebuild (listsStale: the owner rebuilds, and drops graphs holding the
-    // old) (growOnOverflow: the owner rebuilds and recaptures on listsStale)
+    // listsStale: a list overflowed its capacity. This is not an error (its groups were computed directly); the lists
+    // are grown to what was wanted plus a quarter and are stale until the next rebuild, so the owner rebuilds and drops
+    // graphs holding the old ones. growOnOverflow: the owner rebuilds and recaptures on listsStale.
     bool listsStale = false, growOnOverflow = false, needSetup = false;
     bool growLists() {
         if (!govf || sorted) return false;
         int want = 0; CK(cudaMemcpy(&want, govf + 2 * (size_t)maxGroups + 1, 4, cudaMemcpyDeviceToHost));
         if (want <= lcap) return false;
-        // (omm-md: its graphs hold the lists)
+        // Without growOnOverflow the owner's graphs hold the lists, so they cannot be regrown here.
         if (!growOnOverflow) omm::fail("openmm-opt: a group's list needs %d entries, past %d", want, lcap);
         CK(cudaDeviceSynchronize());
         lcap = ((int)(1.25 * want) + 31) / 32 * 32; hPC->lcap = lcap; uploadPC(0); allocLists();
@@ -1931,8 +1909,8 @@ struct Nonbonded {
             if (z[0]) {
                 const int o[BLOWN_INTS] = {};
                 CK(cudaMemcpy(blown, o, sizeof o, cudaMemcpyHostToDevice));
-                // (which atom, where, and against what: a NaN, a jump of a whole box (an image's bookkeeping), or a
-                // real flight)
+                // Report which atom, where, and against what: a NaN, a jump of a whole box (image bookkeeping), or a
+                // real flight.
                 float f[6]; std::memcpy(f, z + 2, sizeof f);
                 const double d[3] = {f[0] - f[3], f[1] - f[4], f[2] - f[5]};
                 const double dist = std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
@@ -1951,8 +1929,8 @@ struct Nonbonded {
                     where, z[1], f[0], f[1], f[2], f[3], f[4], f[5], dist, what, width(0), width(1), width(2));
             }
         }
-        // a layout past its room (a column past what its sort takes, the slots past theirs) was not taken
-        // (layoutCommit): for an owner that can, the engine built again for where the atoms are (needSetup)
+        // A layout past its room (a column beyond what its sort takes, or slots beyond theirs) was not taken
+        // (layoutCommit). For an owner that can, the engine is set up again for where the atoms are (needSetup).
         if (growOnOverflow && ((a >= 500000 && a < 600000) || (a >= 200000 && a < 300000))) {
             int z = 0;
             CK(cudaMemcpy(ovf, &z, 4, cudaMemcpyHostToDevice));
@@ -1980,7 +1958,7 @@ struct Nonbonded {
             omm::fail("openmm-opt (%s): a group has %d candidate groups, past %d", where, a - 100000, GCAP);
         }
         if (a) { omm::fail("openmm-opt (%s): a group's list needs %d entries, past %d", where, a, lcap); }
-        // (a spread tile past its room spread straight into the mesh: a re-sort brings the atoms back to their columns)
+        // A spread tile past its room spread straight into the mesh; a re-sort brings the atoms back to their columns.
         if (b >= 300000) { int z = 0; CK(cudaMemcpy(spov, &z, 4, cudaMemcpyHostToDevice)); listsStale = true; }
 
     }

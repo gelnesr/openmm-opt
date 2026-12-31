@@ -1,23 +1,18 @@
-"""openmm_opt.set_electrostatics('pme'): OpenMM's PME itself (its alpha, mesh and order-5 B-spline window, as OpenMM's
-kernel chooses them) - the same sum as stock's, so forces and energy against stock OpenMM at the same settings agree to
-rounding, not to the prolate split's ~6e-4.
+"""openmm_opt.set_electrostatics('pme') computes OpenMM's own PME (same alpha, mesh and order-5 B-splines), so forces and
+energy agree with stock OpenMM at the same settings to rounding.
   python tests/test_pme.py [--amber-suite=DIR (adds jac,cellulose,stmv)] [--systems=a,b,... (exactly these)]
                            [--steps=2000]
-Per system, at 1.0 nm cutoff, HBonds, hydrogen mass 1.5 amu, and each precision (mixed, double):
-  forces   the NonbondedForce's (force group 1), relative RMS against stock PME in double precision at the same
-           settings: mixed under 2e-5 or 1.5x stock mixed's own distance on the same frame, whichever is larger (float
-           rounding grows with the box: on STMV stock mixed is 2.6e-5), double under 4e-7 (stock CUDA's own double is up to 1.22e-7 from OpenMM's
-           Reference platform: Cellulose). Stock's own mixed result's distance from the same reference printed beside
-  energy   its |E - E_stock| / |E_stock|, the same reference: mixed under 2e-6, double under 2e-7 (stock's own double:
-           up to 6.4e-8 from Reference, DHFR)
-at tolerance 5e-4 (OpenMM's default) and 1e-5 (a finer mesh, larger alpha), and with the PME parameters given by hand
-(setPMEParameters: alpha 3.2 /nm, OpenMM's mesh for it). Then, mixed, 5e-4, with a MonteCarloBarostat every 25 steps:
---steps of openmm_opt.LangevinMiddleIntegrator at 4 fs - finite, temperature 300 +- 15 K - and the forces again on its
-last positions and box against stock's there (the mesh kept, the box changed: the influence function at a new box).
-On the first system, its Coulomb alone (epsilons zeroed) in double against OpenMM's Reference platform (CPU, the exact
-sum at the same alpha and mesh): openmm-opt no further from it than stock CUDA, in forces and in energy.
-Last, set_electrostatics('prolate') on the first system: forces against stock past 1e-5 (the prolate split, not PME - the switch
-works both ways). Exit status: the number of failures."""
+Per system, at 1.0 nm cutoff, HBonds and hydrogen mass 1.5 amu, against stock PME in double precision, for
+tolerance 5e-4, tolerance 1e-5, and alpha 3.2 /nm given by hand (with OpenMM's mesh for it):
+  forces   NonbondedForce only (force group 1), relative RMS: mixed < max(2e-5, 1.5x stock mixed's own error on the
+           same frame), double < 4e-7
+  energy   |E - E_stock| / |E_stock|: mixed < 2e-6, double < 2e-7
+NPT: --steps of openmm_opt.LangevinMiddleIntegrator at 4 fs with a MonteCarloBarostat every 25 steps must stay finite
+with T within 300 +- 15 K; then the forces at the final box (mesh kept, box changed) are checked with the mixed bars.
+Coulomb only (epsilons zeroed), first system, double: openmm-opt's forces and energy must be no further from OpenMM's
+Reference platform than stock CUDA's are.
+set_electrostatics('prolate'), first system: force relative RMS against stock must lie between 1e-5 and 1e-3.
+Exit status: the number of failures."""
 import argparse, os, sys
 import numpy as np
 import openmm as mm, openmm.unit as u
@@ -32,15 +27,11 @@ a = ap.parse_args()
 names = a.systems.split(',') if a.systems else ['dhfr', 'apoa1', 'dhfr-dodec', 'dhfr-octa'] + (['jac', 'cellulose', 'stmv'] if a.amber_suite else [])
 openmm_opt.load()
 CUDA = mm.Platform.getPlatformByName('CUDA')
-# (double: stock CUDA's own double PME is this far from OpenMM's Reference platform at the same alpha and mesh - DHFR's
-# Coulomb 2.6e-8 forces, 6.4e-8 energy; Cellulose's 1.22e-7, 5.5e-8 - where openmm-opt's is 1.2e-8 / 1.1e-8 and 1.3e-8 /
-# 1.2e-9. Against stock the bar is stock's own largest distance from the exact sum, three times over; the check against
-# Reference itself, below, is the strict one)
+# (force rel RMS, energy rel) bars against stock double. The double bars allow about three times stock CUDA's own
+# distance from the Reference platform; the Coulomb check against Reference below is the strict one.
 BARS = {'mixed': (2e-5, 2e-6), 'double': (4e-7, 2e-7)}
-# (mixed forces: float rounding grows with the box and the atom count - stock CUDA's own mixed result is 2.6e-5 from its
-# double on STMV (1.07M atoms, 22 nm), past the 2e-5 set on DHFR to Cellulose. So the force bar is also 1.5x stock
-# mixed's own distance on the same frame, whichever is larger: openmm-opt measured 1.09-1.32x stock's on DHFR to
-# Cellulose, 0.92-0.94x on STMV, so a regression past stock's own float error still fails)
+# Float rounding grows with system size, so the mixed force bar is also at least this multiple of stock mixed's own
+# error on the same frame.
 STOCK_X = 1.5
 KJ = u.kilojoule_per_mole
 fails = []
@@ -52,8 +43,8 @@ def report(name, ok, msg):
 def nbOf(s): return next(f for f in s.getForces() if isinstance(f, mm.NonbondedForce))
 
 def evaluate(system, pos, box, precision, mode, integ=None):
-    """the NonbondedForce's forces (kJ/mol/nm) and energy in a fresh Context: mode 'stock' (OpenMM's CUDA kernel), 'ref'
-    (OpenMM's Reference platform), 'pme' or 'prolate' (openmm-opt's)"""
+    """NonbondedForce forces (kJ/mol/nm), energy and the fresh Context. mode: 'stock' (OpenMM CUDA), 'ref' (OpenMM
+    Reference), or 'pme' / 'prolate' (openmm-opt)."""
     openmm_opt.set_drop_in(mode in ('pme', 'prolate'))
     if mode in ('pme', 'prolate'): openmm_opt.set_electrostatics(mode)
     s = mm.XmlSerializer.clone(system); nbOf(s).setForceGroup(1)
@@ -61,7 +52,7 @@ def evaluate(system, pos, box, precision, mode, integ=None):
                    else (CUDA, {'Precision': precision, 'DeterministicForces': 'true'}))
     c = mm.Context(s, integ or mm.VerletIntegrator(0.001), plat, props)
     c.setPeriodicBoxVectors(*box); c.setPositions(pos)
-    st = c.getState(getForces=True, getEnergy=True, groups={1})   # (the NonbondedForce alone)
+    st = c.getState(getForces=True, getEnergy=True, groups={1})   # the NonbondedForce alone
     f = st.getForces(asNumpy=True).value_in_unit(KJ / u.nanometer); e = st.getPotentialEnergy().value_in_unit(KJ)
     return f, e, c
 
@@ -74,13 +65,11 @@ def compare(f, e, fr, er):
 for name in names:
     for tol, given in ((5e-4, None), (1e-5, None), (5e-4, 3.2)):
         system, pos, box = systems.make(name, 1.0, tol, hmass=1.5, amber_suite=a.amber_suite)
-        if given:   # (alpha by hand, and a mesh for it by OpenMM's own rule - NonbondedForceImpl::calcPMEParameters)
+        if given:   # alpha by hand, mesh by OpenMM's rule (NonbondedForceImpl::calcPMEParameters)
             L = [box[k][k].value_in_unit(u.nanometer) for k in range(3)]
             nbOf(system).setPMEParameters(given, *[max(6, int(np.ceil(2 * given * L[k] / (3 * tol ** 0.2)))) for k in range(3)])
         label = f'{name} tol {tol:g}' + (f' alpha {given}' if given else '')
-        # (the reference for both precisions: stock in double. Stock's mixed is no reference - OpenMM's mixed PME
-        # spreads, transforms and sums its reciprocal energy in float (pme.cc: eterm*|grid|^2 in real), ~1e-6 off its
-        # own double on a fine mesh (DHFR at 1e-5: 0.33 kJ/mol) - shown beside openmm-opt's, for scale)
+        # The reference is stock in double. Stock mixed computes the reciprocal energy in float, so it is shown only for scale.
         fr, er, c = evaluate(system, pos, box, 'double', 'stock'); del c
         for prec in ('mixed', 'double'):
             try:
@@ -123,7 +112,7 @@ for name in names:
     except Exception as ex:
         report(f'{name} {a.steps} steps NPT', False, str(ex))
 
-# the Coulomb alone in double against OpenMM's Reference platform: openmm-opt no further from the exact sum than stock CUDA
+# Coulomb alone in double against OpenMM's Reference platform: openmm-opt must be no further from it than stock CUDA.
 system, pos, box = systems.make(names[0], 1.0, 5e-4, hmass=1.5, amber_suite=a.amber_suite)
 nb = nbOf(system)
 for i in range(nb.getNumParticles()):
@@ -131,8 +120,7 @@ for i in range(nb.getNumParticles()):
 for k in range(nb.getNumExceptions()):
     i, j, qq, sg, ep = nb.getExceptionParameters(k); nb.setExceptionParameters(k, i, j, qq, sg, 0)
 nb.setUseDispersionCorrection(False)
-# (all three at stock CUDA's alpha and mesh, given: Reference's FFT takes sizes CUDA's does not - Cellulose 208x100x99
-# there, 210x100x100 on CUDA)
+# Fix all three at stock CUDA's alpha and mesh, since Reference's FFT accepts sizes CUDA's does not and would pick a different mesh.
 _, _, c = evaluate(system, pos, box, 'double', 'stock'); nb.setPMEParameters(*nbOf(c.getSystem()).getPMEParametersInContext(c)); del c
 fx, ex, c = evaluate(system, pos, box, 'double', 'ref'); del c
 fs, es, c = evaluate(system, pos, box, 'double', 'stock'); del c
@@ -141,7 +129,7 @@ rs, ds = compare(fs, es, fx, ex); ro, do = compare(fo, eo, fx, ex)
 report(f'{names[0]} coulomb vs Reference', ro <= rs and do <= ds,
        f'forces rel RMS opt {ro:.2e} / stock {rs:.2e}, energy rel opt {do:.1e} / stock {ds:.1e} (opt no further)')
 
-# the switch back: the prolate split is not PME
+# Switching back to the prolate split must give results that differ from PME.
 system, pos, box = systems.make(names[0], 1.0, 5e-4, hmass=1.5, amber_suite=a.amber_suite)
 fr, er, c = evaluate(system, pos, box, 'mixed', 'stock'); del c
 f, e, c = evaluate(system, pos, box, 'mixed', 'prolate'); del c

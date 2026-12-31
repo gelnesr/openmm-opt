@@ -9,7 +9,7 @@ import bisect, collections, sqlite3, statistics as S, sys
 
 import os
 if not os.path.isfile(sys.argv[1]): sys.exit(f'{sys.argv[1]}: no such file (nsys profile --export=sqlite writes it)')
-db = sqlite3.connect(f'file:{sys.argv[1]}?mode=ro', uri=True)   # (read-only: a wrong name is not created empty)
+db = sqlite3.connect(f'file:{sys.argv[1]}?mode=ro', uri=True)   # read-only, so a wrong name is not created empty
 if not db.execute("select 1 from sqlite_master where name = 'CUPTI_ACTIVITY_KIND_KERNEL'").fetchone():
     sys.exit(f'{sys.argv[1]}: no kernels recorded (an empty or unfinished profile, or nsys without --trace=cuda)')
 rows = db.execute("select s.value, k.start, k.end, k.streamId from CUPTI_ACTIVITY_KIND_KERNEL k "

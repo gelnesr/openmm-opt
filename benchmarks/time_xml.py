@@ -1,9 +1,9 @@
-"""Time a serialized System (and its State) as benchmarks/bench.py times its systems, with and without its
-CustomExternalForces, to see what one costs a step:
+"""Time a serialized System and State as benchmarks/bench.py does, with and without its CustomExternalForces, to see
+what they cost per step:
   python -u benchmarks/time_xml.py SYSTEM.xml STATE.xml [--arms stock,openmm-opt] [--warmup 5000] [--steps 10000] [--block 2500]
-Each arm runs in its own process (one CUDA context at a time). 4 fs as the State's integrator had it is not assumed:
---dt (fs, default 4). Variants: 'as is', and 'no external' (every CustomExternalForce removed). --chunk 10 takes the
-steps in calls of 10, as OpenMM's Simulation.step does (0, the default: one call a block, as benchmarks/bench.py).
+Each arm runs in its own process (one CUDA context at a time). --dt sets the step in fs (default 4). Variants: 'as is'
+and 'no external' (every CustomExternalForce removed). --chunk N calls step(N) repeatedly as Simulation.step does
+(default 0: one call per block, as bench.py).
 """
 import argparse, json, os, statistics, subprocess, sys, time
 
@@ -48,7 +48,7 @@ if a.child:
 
 print(f'{os.path.basename(a.system)}, {a.dt:g} fs, mixed, DeterministicForces; warm-up {a.warmup}, {a.steps} timed in blocks of {a.block}'
       + (f', step() {a.chunk} at a time' if a.chunk > 0 else ''), flush=True)
-for arm in ['openmm-opt' if x == 'omm' else x for x in a.arms.split(',')]:   # ('omm': openmm-opt's old name)
+for arm in ['openmm-opt' if x == 'omm' else x for x in a.arms.split(',')]:   # 'omm' is accepted as an alias for openmm-opt
     for variant in ('asis', 'noext'):
         env = dict(os.environ)
         if arm == 'stock': env['OPENMM_OPT_DISABLE'] = '1'

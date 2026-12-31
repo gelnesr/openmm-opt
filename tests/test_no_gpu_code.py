@@ -1,18 +1,13 @@
-"""A GPU the build has no code for: every context falls back to OpenMM's own kernels, in the same Context, and the GPU
-stays usable for the rest of the process.
+"""On a GPU the build has no code for, every Context falls back to OpenMM's own kernels and the GPU stays usable.
   python tests/test_no_gpu_code.py --expect=fallback   # a build without this GPU's code, e.g. on an A100 (sm_80):
                                                        #   pip install --no-build-isolation . -Ccmake.define.CMAKE_CUDA_ARCHITECTURES=75-real
-  python tests/test_no_gpu_code.py --expect=native     # a build with it (the default build, on its GPUs)
+  python tests/test_no_gpu_code.py --expect=native     # the default build, on a supported GPU
 DHFR at production settings (1.0 nm cutoff, PME 5e-4, HBonds, hydrogen mass 1.5 amu, 4 fs, MonteCarloBarostat every 25
-steps, CUDA mixed precision, DeterministicForces). Arms, one after another in one process:
-  stock      openmm.LangevinMiddleIntegrator with the drop-in off: the reference forces
-  drop-in    openmm.LangevinMiddleIntegrator, drop-in on
-  opt        openmm_opt.LangevinMiddleIntegrator
-Checks, for drop-in and opt:
-  the Context is made (no exception), minimizeEnergy and 2000 steps run without NaN, temperature within 300 +- 15 K
-  forces on the stock positions: --expect=fallback bitwise equal to stock's (OpenMM's own kernels computed them);
-         --expect=native not bitwise equal and relative RMS under 1e-3 (openmm-opt's computed them)
-and last, a stock Context made after them all: the GPU is still there for OpenMM.
+steps, CUDA mixed precision, DeterministicForces). Reference forces come from stock OpenMM with the drop-in off.
+For the drop-in and openmm_opt.LangevinMiddleIntegrator arms it checks:
+  the Context is created, and minimisation plus 2000 steps give finite positions and T within 300 +- 15 K;
+  forces: --expect=fallback requires bitwise equality with stock; --expect=native requires inequality and relative RMS < 1e-3.
+Finally a stock Context must still be creatable.
 """
 import argparse, os, sys
 import numpy as np

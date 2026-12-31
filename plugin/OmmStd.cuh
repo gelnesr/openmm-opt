@@ -1,16 +1,15 @@
-// openmm-opt: OpenMM's own NonbondedForce (and, with OpenMM's step hook, LangevinMiddleIntegrator) computed by omm on
-// the CUDA platform, so a script that builds a standard System runs omm without changing a line. The plugin registers
-// these kernels under OpenMM's names (registerKernelFactories, OmmForce.cu), which replaces the CUDA platform's own;
-// each falls back to the CUDA platform's kernel wherever omm would not take the force or the step:
-//   - the NonbondedForce (always): omm's (CalcOmmNonbondedKernel, made from the force as OmmNonbondedForce(force) is)
-//     on a single-GPU context whose System has no OmmNonbondedForce of its own, the accuracy asked for within omm's
-//     reach (as OmmNonbondedForceImpl::initialize decides); otherwise CUDA's own kernel
-//   - the LangevinMiddleIntegrator (only built with OMMOPT_HOOKS: an OpenMM whose IntegrateLangevinMiddleStepKernel
-//     has executeSteps, patches/openmm-step-hook.patch): omm's step kernel and graphs where the System has a force omm
-//     computes and omm's step takes the rest; otherwise CUDA's own kernel. Without the hook, OpenMM's loop takes the
-//     steps one at a time and omm's graphs are reached through openmm_opt.LangevinMiddleIntegrator instead
-//   - with DeterministicForces set, omm's list timing (tuneList) is off: timing picks settings by the clock, which
-//     changes the forces' last digits from run to run
+// Drop-in kernels: OpenMM's own NonbondedForce (and, with the step hook, LangevinMiddleIntegrator) computed by this
+// engine on the CUDA platform, so a script that builds a standard System needs no changes. The kernels are registered
+// under OpenMM's names (registerKernelFactories, OmmForce.cu), replacing the CUDA platform's. Each falls back to the
+// CUDA platform's kernel when the engine cannot take the force or the step:
+//   - NonbondedForce (always): CalcOmmNonbondedKernel is used on a single-GPU context whose System has no
+//     OmmNonbondedForce of its own and whose requested accuracy is within reach (see ommStdEligible).
+//   - LangevinMiddleIntegrator (only with OMMOPT_HOOKS, which needs an OpenMM whose IntegrateLangevinMiddleStepKernel
+//     has executeSteps; see patches/openmm-step-hook.patch): the engine's step kernel and CUDA graphs are used when
+//     the System has a force the engine computes. Without the hook, OpenMM steps one at a time, and the graphs are
+//     reached through openmm_opt.LangevinMiddleIntegrator instead.
+//   - With DeterministicForces set, list timing (tuneList) is off, because choosing settings by the clock changes the
+//     forces' last digits from run to run.
 // openmm-opt is under the MIT licence (LICENSE); colabfold-cuda's Beer-Ware notice is kept there.
 #pragma once
 #include "openmm/LangevinMiddleIntegrator.h"
@@ -31,7 +30,8 @@ bool ommStdEligible(const NonbondedForce& f, ContextImpl& context, std::string* 
             return no("the System has an OmmNonbondedForce too");
     if (system.getNumParticles() == 0) return no("no particles");
     const int method = f.getNonbondedMethod();
-    // (the box's narrowest width: room for a pair list's skin past twice the cutoff - setup's own bound, OmmForce.cu)
+    // The box's narrowest width must leave room for a pair-list skin past twice the cutoff (the same bound as setup in
+    // OmmForce.cu).
     if (f.usesPeriodicBoundaryConditions()) {
         Vec3 a, b, c; system.getDefaultPeriodicBoxVectors(a, b, c);
         const double A = a[0], B = b[1], C = c[2], m10 = -b[0] / (A * B), m20 = (b[0] * c[1] - B * c[0]) / (A * B * C),
@@ -42,7 +42,7 @@ bool ommStdEligible(const NonbondedForce& f, ContextImpl& context, std::string* 
             return no("a box too narrow for a pair list's skin past twice the cutoff");
     }
     if (method == NonbondedForce::PME || method == NonbondedForce::Ewald || method == NonbondedForce::LJPME) {
-        // (impliedTolerance reads only these, so no copy of the particles is made here)
+        // impliedTolerance reads only these fields, so the particles are not copied.
         OmmNonbondedForce o;
         o.method = method;
         o.cutoff = f.getCutoffDistance();
@@ -76,9 +76,8 @@ public:
                 e.users++;
             }
             key = {(const void*)data.contexts[0], (const Force*)&force};
-            // what getPMEParameters reports: the parameters OpenMM's CUDA PME would have used (omm's split is its own;
-            // set_electrostatics('pme': these are the ones used) - calcPMEParameters' grid rounded up to the
-            // platform's legal FFT sizes, as OpenMM's kernel does (Cellulose: 208x100x99 -> 210x100x100)
+            // getPMEParameters reports what OpenMM's CUDA PME would have used: calcPMEParameters' grid rounded up to
+            // legal FFT sizes, as OpenMM's kernel does. The engine's own split does not use these.
             CudaContext& cu = *data.contexts[0];
             if (force.getNonbondedMethod() == NonbondedForce::PME ||
                 force.getNonbondedMethod() == NonbondedForce::LJPME) {
@@ -98,15 +97,14 @@ public:
     }
     double execute(ContextImpl& context, bool includeForces, bool includeEnergy, bool includeDirect,
         bool includeReciprocal) override {
-        // (omm's kernel is told when a step begins - OmmNonbondedForceImpl::updateContextState, as omm ships - to tell
-        // a step from positions set from outside. OpenMM's NonbondedForceImpl tells it nothing, so: the step count
-        // moved since the last evaluation - a step was taken from there, and its reorder count is that evaluation's.
-        // Not stepBegins at this one: a getState after a step is the first evaluation at the new count too, and a
-        // setPositions after it would then pass for a step. An evaluation it misses costs a check of the positions)
+        // The kernel must distinguish a step from positions set externally. OpenMM's NonbondedForceImpl does not signal
+        // steps, so a step is inferred when the step count advanced by exactly one since the last evaluation. This is
+        // not treated as a step begin at the current evaluation, since a getState after a step is also the first
+        // evaluation at the new count and a later setPositions would then pass for a step. A missed step only costs a
+        // check of the positions.
         if (ommForce) {
             const long long step = context.getStepCount();
-            // (by one: a step evaluates once. A count set - setStepCount, a checkpoint's - is no step: positions set
-            // with it are checked)
+            // Any other change (setStepCount, a loaded checkpoint) is not a step, so the positions are checked.
             if (step != lastStep) {
                 const bool after = lastStep >= 0 && step == lastStep + 1;
                 lastStep = step;
@@ -119,7 +117,7 @@ public:
         return inner.getAs<CalcNonbondedForceKernel>().execute(
             context, includeForces, includeEnergy, includeDirect, includeReciprocal);
     }
-#ifdef OMMOPT_NO_RANGE_COPY   // (OpenMM 8.1: no particle/exception range)
+#ifdef OMMOPT_NO_RANGE_COPY   // OpenMM 8.1 has no particle/exception range
     void copyParametersToContext(ContextImpl& context, const NonbondedForce& force) override {
         if (!ommForce) {
             inner.getAs<CalcNonbondedForceKernel>().copyParametersToContext(context, force);
@@ -132,10 +130,10 @@ public:
 #endif
             return;
         }
-        // omm takes every parameter at once (the range is a hint for OpenMM's own kernel). The kernel checks and copies
-        // the new values first; only then is the OmmNonbondedForce it points to updated in place - its particles',
-        // exceptions' and offsets' values alone: the rest (method, cutoff, the global parameters) OpenMM's
-        // updateParametersInContext does not change, and a failed update leaves it as it was
+        // All parameters are copied at once; the range is only a hint for OpenMM's kernel. The kernel validates and
+        // copies the new values first, and only then is the shared OmmNonbondedForce updated in place, so a failed
+        // update leaves it unchanged. Only particle, exception and offset values are updated, since
+        // updateParametersInContext cannot change the rest (method, cutoff, global parameters).
         OmmNonbondedForce changed(force);
         inner.getAs<OmmNonbondedKernel>().copyParametersToContext(context, changed);
         {
@@ -171,13 +169,13 @@ private:
             if (it != ommStdForces.end() && --it->second.users <= 0) ommStdForces.erase(it);
         }
         key = {nullptr, nullptr};
-        inner = Kernel();   // (omm's kernel first: it points into ommForce)
+        inner = Kernel();   // released first, because it points into ommForce
         ommForce.reset();
     }
     ContextImpl& context;
     Kernel inner;
-    std::shared_ptr<OmmNonbondedForce> ommForce;   // (set: omm computes the force)
-    std::pair<const void*, const Force*> key{nullptr, nullptr};   // (its registry entry)
+    std::shared_ptr<OmmNonbondedForce> ommForce;   // set when the engine computes the force
+    std::pair<const void*, const Force*> key{nullptr, nullptr};   // registry entry
     long long lastStep = -1;
     double pme[1] = {0}, lj[1] = {0}; int pmeN[3] = {0, 0, 0}, ljN[3] = {0, 0, 0};
 };
@@ -191,8 +189,7 @@ public:
         own = Kernel(); stock = Kernel();
         std::string why;
         auto& data = *static_cast<CudaPlatform::PlatformData*>(context.getPlatformData());
-        // (omm's own integrator falling back to OpenMM's kernel - OmmLangevinMiddleIntegrator::initialize - has said
-        // why)
+        // OmmLangevinMiddleIntegrator::initialize already reports why it fell back, so stay quiet for it.
         const bool quiet = dynamic_cast<OmmLangevinMiddleIntegrator*>(&context.getIntegrator()) != nullptr;
         bool ommForce = false;
         for (int i = 0; i < system.getNumForces(); i++)
@@ -217,8 +214,8 @@ public:
         stock = Kernel(CudaKernelFactory().createKernelImpl(getName(), getPlatform(), context));
         stock.getAs<IntegrateLangevinMiddleStepKernel>().initialize(system, integ);
     }
-    // a single step, after LangevinMiddleIntegrator::step has evaluated the forces: only reached when executeSteps
-    // declined, which omm's kernel never does
+    // A single step after LangevinMiddleIntegrator::step has evaluated the forces. Only reached when executeSteps
+    // declined, which the engine's kernel never does.
     void execute(ContextImpl& context, const LangevinMiddleIntegrator& integ) override {
         if (stock.isValid()) { stock.getAs<IntegrateLangevinMiddleStepKernel>().execute(context, integ); return; }
         throw OpenMMException("openmm-opt: a single LangevinMiddle step outside executeSteps");
@@ -238,8 +235,8 @@ public:
     void stateChanged(State::DataType changed) override {
         if (own.isValid()) mirror.stateChanged(changed);
     }
-    // the noise counter, so a run continued from a checkpoint draws new noise (omm's draws are a function of the seed
-    // and this counter); a tag first, as a checkpoint written where this kernel wrote nothing ends before it
+    // Saves the noise counter (random draws are a function of the seed and this counter), so a continued run draws
+    // new noise. A tag comes first, to detect checkpoints written without this kernel.
     void createCheckpoint(std::ostream& s) const override {
         if (!own.isValid()) return;
         s.write(CKPT_TAG, sizeof CKPT_TAG); s.write((const char*)&mirror.noiseUsed, sizeof mirror.noiseUsed);
@@ -254,18 +251,18 @@ public:
             if (s.gcount() != (std::streamsize)sizeof used)
                 throw OpenMMException("openmm-opt: the checkpoint ends inside the integrator's noise counter");
         } else {
-            // (no counter in the checkpoint - written where this kernel wrote nothing: what was read is the next's,
-            // given back; and the noise started far along the counter, somewhere no run has drawn from)
+            // No counter in the checkpoint: rewind what was read, and start the noise at a random point far along the
+            // counter, where no run has drawn from.
             s.clear(); if (at != std::streampos(-1)) s.seekg(at);
             used = (long long)(std::mt19937_64{std::random_device{}()}() >> 4) | (1LL << 40);
         }
-        // (the checkpoint's counter as it was: a run continued from it draws what the first would have)
+        // A run continued from the checkpoint draws what the original run would have drawn.
         mirror.noiseUsed = used;
     }
 private:
     static constexpr char CKPT_TAG[8] = {'o', 'm', 'm', 'n', 'o', 'i', 's', '1'};
-    // the LangevinMiddleIntegrator's settings, read as each run of steps begins, into the OmmLangevinMiddleIntegrator
-    // omm's kernel reads them from (it is never bound to a context)
+    // Copies the LangevinMiddleIntegrator's settings, at the start of each run of steps, into the unbound
+    // OmmLangevinMiddleIntegrator that the engine's kernel reads.
     void sync(const LangevinMiddleIntegrator& integ) {
         mirror.temperature = integ.getTemperature();
         mirror.friction = integ.getFriction();
@@ -284,7 +281,7 @@ KernelImpl* createStdIntegrator(std::string name, const Platform& platform, Cont
 }
 #endif  // OMMOPT_HOOKS
 
-// (outside the hook block: the drop-in force needs no patched OpenMM)
+// Outside the hook block: the drop-in force needs no patched OpenMM.
 KernelImpl* createStdNonbonded(std::string name, const Platform& platform, ContextImpl& context) {
     return new OmmStdNonbondedKernel(name, platform, context);
 }

@@ -1,6 +1,6 @@
-"""openmm-opt's drop-in, run the way a production script runs: the System loaded from XML, an app.Simulation, unit
-Quantities for every argument, StateDataReporter and DCDReporter every 100 ps, and steps taken in 10 ps blocks. The
-same script runs on stock OpenMM in the same process.
+"""openmm-opt's drop-in, run like a production script: the System loaded from XML, an app.Simulation, unit Quantities
+for every argument, StateDataReporter and DCDReporter every 100 ps, and steps in 10 ps blocks. Stock OpenMM runs the
+same script in the same process.
   python tests/test_dropin.py [--system=dhfr] [--seconds=10] [--nvt]
 DHFR at production settings: 1.0 nm cutoff, PME tolerance 5e-4, HBonds and rigid water, hydrogen mass 1.5 amu,
 LangevinMiddle 4 fs at 300 K with friction 1/ps, MonteCarloBarostat 1 bar every 25 steps (none with --nvt),
@@ -9,11 +9,11 @@ CMMotionRemover, CUDA mixed precision, DeterministicForces. Arms:
   drop-in                the same script, plugin on (openmm-opt's force, OpenMM's integrator)
   openmm-opt integrator  the same script with one line changed: from openmm_opt import LangevinMiddleIntegrator
 Checks:
-  forces     openmm-opt's against stock's on the same positions: relative RMS under 1e-3, and not bitwise equal (else openmm-opt
-             did not take the force)
+  forces     openmm-opt's vs stock's on the same positions: relative RMS under 1e-3 and not bitwise equal
+             (bitwise equality means openmm-opt did not take the force)
   dynamics   each arm runs without NaN, temperature within 300 +- 10 K, volume within 1% of stock's (NPT only)
-  speed      ns/day of each arm, reporters and all
-  setTemperature  the openmm-opt integrator's temperature changed mid-run (as heating does) is the one the system goes to
+  speed      ns/day of each arm, including reporters (reported, not checked)
+  setTemperature  after setTemperature(350 K) mid-run, the openmm-opt integrator reaches 350 +- 10 K
 """
 import argparse, os, sys, tempfile, time
 import numpy as np
@@ -43,8 +43,8 @@ def check(name, ok, msg):
 def build():
     s, pos, box = systems.make(a.system, 1.0, 5e-4, 1.5, a.amber_suite)
     if not a.nvt: s.addForce(mm.MonteCarloBarostat(1 * u.bar, 300 * u.kelvin, 25))
-    if not any(isinstance(f, mm.CMMotionRemover) for f in s.getForces()): s.addForce(mm.CMMotionRemover(1))   # (createSystem's own, every step, where it has one: not a second)
-    # production loads its System from XML: do the same, so the serialized NonbondedForce is what the plugin sees
+    if not any(isinstance(f, mm.CMMotionRemover) for f in s.getForces()): s.addForce(mm.CMMotionRemover(1))   # add one only if createSystem did not
+    # Round-trip through XML as production does, so the plugin sees a deserialized NonbondedForce.
     path = os.path.join(out, 'system.xml')
     with open(path, 'w') as f: f.write(XmlSerializer.serialize(s))
     with open(path) as f: s = XmlSerializer.deserialize(f.read())
@@ -68,7 +68,7 @@ def temperature(sim):
     return 2 * sim.context.getState(getEnergy=True).getKineticEnergy().value_in_unit(u.kilojoule_per_mole) / (dof * 0.00831446261815324)
 
 s, pos = build()
-top = app.Topology()   # (DCDReporter needs only the atom count)
+top = app.Topology()   # DCDReporter needs only the atom count
 top.setPeriodicBoxVectors(s.getDefaultPeriodicBoxVectors())
 ch = top.addChain(); res_ = top.addResidue('X', ch)
 for i in range(s.getNumParticles()): top.addAtom('X', None, res_)
@@ -103,13 +103,13 @@ for name, dropIn, ommInt in (('stock', False, False), ('drop-in', True, False), 
 for name, (nsday, T, V, finite) in res.items():
     check(f'{name} runs', finite and abs(T - 300) < 10, f'T {T:.1f} K' + ('' if finite else ', NaN'))
     if name != 'stock' and not a.nvt: check(f'{name} volume', abs(V / res['stock'][2] - 1) < 0.01, f'{V:.2f} vs stock {res["stock"][2]:.2f} nm^3')
-# setTemperature mid-run, as an equilibration's heating does: the openmm-opt integrator's graphs take the new temperature
+# setTemperature mid-run, as heating during equilibration does.
 print('== setTemperature (openmm-opt integrator: 300 K, then 350 K)')
 sim = simulation(top, s, pos, True, True)
 sim.step(1000)
 sim.integrator.setTemperature(350 * u.kelvin)
 got = sim.integrator.getTemperature().value_in_unit(u.kelvin)
-sim.step(2500)   # (friction 1/ps: ~10 relaxation times)
+sim.step(2500)   # 10 ps, about 10 relaxation times at friction 1/ps
 temps = []
 for _ in range(20):
     sim.step(100); temps.append(temperature(sim))

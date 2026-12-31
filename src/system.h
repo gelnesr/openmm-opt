@@ -1,5 +1,5 @@
-// A system as the engine takes it (the layout of omm's export_system.py in colabfold-cuda): parameters, exceptions,
-// OpenMM's reference forces.
+// A system as the engine loads it from a binary export: nonbonded parameters, exceptions, the other forces,
+// and OpenMM's reference forces and energies.
 #pragma once
 #include <cstdio>
 #include <cstdint>
@@ -12,13 +12,13 @@ namespace omm {
 struct HostSystem {
     int n = 0, nexc = 0;
     double box[3], cutoff, tol;
-    // OpenMM's reduced triclinic box's off-diagonal (b_x, c_x, c_y); zero: rectangular
+    // Off-diagonal terms (b_x, c_x, c_y) of OpenMM's reduced triclinic box; all zero for a rectangular box.
     double boxOff[3] = {0, 0, 0};
     std::vector<double> pos, q, sig, eps;              // pos: n*3
     std::vector<int> ei, ej;
     std::vector<double> eqq, esig, eeps;
     std::vector<double> ref_force; double ref_energy = 0;
-    // the rest of the system (the nonbonded force alone does not need it)
+    // The rest of the system (bonds, angles, torsions, constraints); not needed by the nonbonded force alone.
     bool full = false;
     std::vector<double> mass;
     std::vector<int> bi, bj; std::vector<double> br0, bk;
@@ -26,7 +26,7 @@ struct HostSystem {
     std::vector<int> ti, tj, tk, tl, tn; std::vector<double> tph, tkk;
     std::vector<int> ci, cj; std::vector<double> cd;
     std::vector<double> all_force; double all_energy = 0;
-    // the dispersion correction's coefficient (the correction: disp / V)
+    // Dispersion correction coefficient; the energy correction is disp / V.
     double disp = 0;
 
     static HostSystem load(const std::string& path) {
@@ -94,7 +94,7 @@ struct HostSystem {
                 s.cd.push_back(v);
             }
             vec(s.all_force, 3 * (size_t)s.n); rd(&s.all_energy, 8, 1);
-            if (fread(&s.disp, 8, 1, f) != 1) s.disp = 0;   // (older exports end here: no dispersion correction)
+            if (fread(&s.disp, 8, 1, f) != 1) s.disp = 0;   // a file without this field has no dispersion correction
         }
         fclose(f);
         return s;

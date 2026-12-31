@@ -1,13 +1,12 @@
-// The prolate spheroidal wave function psi_0^c on [-1,1], and what the prolate split builds from it. Host C++, double precision.
+// The prolate spheroidal wave function psi_0^c on [-1,1] and the split built from it. Host C++, double precision.
 //
-// psi_0^c is the eigenfunction of smallest eigenvalue of  L = -d/dx (1-x^2) d/dx + c^2 x^2, which in the normalised
-// Legendre basis Pb_n = sqrt(n+1/2) P_n is symmetric tridiagonal over even n alone:
+// psi_0^c is the eigenfunction of smallest eigenvalue of L = -d/dx (1-x^2) d/dx + c^2 x^2. In the normalised Legendre
+// basis Pb_n = sqrt(n+1/2) P_n, L is symmetric tridiagonal over even n:
 //   L[n][n]   = n(n+1) + c^2 (2n^2+2n-1) / ((2n+3)(2n-1))
 //   L[n][n+2] = c^2 (n+1)(n+2) / ((2n+3) sqrt((2n+1)(2n+5)))
-// solved by inverse iteration (L is positive definite; the gap to the next even eigenvalue is ~3x, so it converges
-// in a few dozen steps). The kernels never see the Legendre series: they evaluate psi as a polynomial in u = x^2
-// (Horner), fitted here by Chebyshev interpolation in u - as omm's reference (colabfold-cuda's omm/ref/prolate.py) does
-// in numpy.
+// It is solved by inverse iteration (L is positive definite and the gap to the next even eigenvalue is about 3x, so a
+// few dozen steps suffice). The kernels evaluate psi as a polynomial in u = x^2 by Horner's rule; that polynomial is
+// fitted here by Chebyshev interpolation in u.
 #pragma once
 #include <cmath>
 #include <vector>
@@ -31,7 +30,7 @@ struct Prolate {
             if (k + 1 < M) e[k] = c * c * (n + 1) * (n + 2) / ((2 * n + 3) * std::sqrt((2 * n + 1) * (2 * n + 5)));
         }
         b.assign(M, 1.0);
-        for (int it = 0; it < 200; it++) {            // inverse iteration: solve L y = b (Thomas), normalise
+        for (int it = 0; it < 200; it++) {   // inverse iteration: solve L y = b (Thomas), normalise
             std::vector<double> cp(M), dp(M);
             cp[0] = e[0] / d[0]; dp[0] = b[0] / d[0];
             for (int k = 1; k < M; k++) {
@@ -127,16 +126,15 @@ struct Prolate {
     }
 };
 
-// ---- the smooth split: chi's value at the cutoff made zero, its force continuous there
-// omm's split above is psi_0^c fitted to degree D in u: chi(1) is small but not zero (c 9.99: 5e-4 of chi(0)), so a
-// pair's short-range force jumps by qq 2 chi(1)/(mass rc^2) as it crosses the cutoff (1.3e-3 of qq/rc^2; OpenMM's PME
-// at its default tolerance jumps 3.2e-3, and its energy too). smoothSplit(c, m, D) is instead the polynomial of degree
-// D in u with (1-u)^m as a factor that concentrates the most of its transform in |k| < c (the prolate's own criterion,
-// in that space: a generalised symmetric eigenproblem, solved here), so chi and its first m-1 derivatives vanish at the
-// cutoff. At D = 7 (the float kernels'), measured against the exact Ewald sum of each split on DHFR (CPU model): m = 1
-// takes the force jump to ~1e-8 for +4% force error (default tier 3.21e-4 -> 3.35e-4; P6 c12: 5.98e-5 -> 6.31e-5); m =
-// 2 costs +16..49% (too few coefficients left). The rest of Prolate (pg, g, chihat, x2, chi) follows a and mass
-// unchanged. A symmetric, row-major
+// Smooth split: chi is zero at the cutoff and the short-range force is continuous there.
+// The plain prolate fit above leaves chi(1) small but nonzero, so a pair's short-range force jumps by
+// qq 2 chi(1) / (mass rc^2) at the cutoff. smoothSplit(c, m, D) instead returns the degree-D polynomial in u with a
+// factor (1-u)^m that concentrates the most of its Fourier transform in |k| < c (the prolate criterion restricted to
+// that space, solved as a generalised symmetric eigenproblem). chi and its first m-1 derivatives then vanish at the
+// cutoff. With D = 7 (the float kernels), m = 1 removes the force jump at a small cost in force error; m = 2 leaves too
+// few free coefficients. The rest of Prolate (pg, g, chihat, x2, chi) works unchanged from the new a and mass.
+//
+// jacobiEigen: eigen-decomposition of a symmetric row-major matrix A by cyclic Jacobi rotations.
 inline void jacobiEigen(std::vector<double>& A, int n, std::vector<double>& V, std::vector<double>& w) {
     V.assign(n * n, 0.0); for (int i = 0; i < n; i++) V[i * n + i] = 1;
     for (int sweep = 0; sweep < 100; sweep++) {
@@ -164,11 +162,11 @@ inline void jacobiEigen(std::vector<double>& A, int n, std::vector<double>& V, s
     w.resize(n); for (int i = 0; i < n; i++) w[i] = A[i * n + i];
 }
 inline Prolate smoothSplit(double c, int m, int degree) {
-    Prolate S(c, 48, degree);          // (its quadrature; a and mass are replaced below)
+    Prolate S(c, 48, degree);   // used for its quadrature; a and mass are replaced below
     if (m <= 0) return S;
     const int D = degree, J = D - m + 1;
     if (J < 2) throw std::runtime_error("smoothSplit: degree too low for the edge order");
-    // basis in u: (1-u)^m P_2j(sqrt u), j < J (P_2j in x has only even powers: a polynomial in u of degree j)
+    // Basis in u: (1-u)^m P_2j(sqrt u) for j < J; P_2j has only even powers of x, so it is a degree-j polynomial in u.
     std::vector<std::vector<double>> basis(J);
     {
         std::vector<std::vector<double>> P(2 * J);            // Legendre P_n in x, monomial coefficients
