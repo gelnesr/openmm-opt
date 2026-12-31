@@ -1,6 +1,8 @@
 """openmm-opt's loader, run at Python startup by openmm_opt.pth. When a script imports openmm, the openmm-opt plugin is
-loaded right after, so OpenMM's own forces use openmm-opt's kernels with no change to the script. Nothing is imported
+loaded right after, so OpenMM's own forces use openmm-opt's kernels with no change to the script. The package holds
+libOpenMMOpt (CUDA platform), libOpenMMOptOpenCL (OpenCL platform), or both, as the install could build. Nothing is imported
 until openmm is. OPENMM_OPT_DISABLE=1 leaves OpenMM untouched (to compare with stock OpenMM in the same environment)."""
+import glob
 import os
 import sys
 
@@ -15,12 +17,14 @@ def _load(module):
     try:
         if getattr(module, '_openmm_opt_loaded', False):
             return
-        if not os.path.exists(os.path.join(_plugin_dir(), 'libOpenMMOpt.so')):
+        if not glob.glob(os.path.join(_plugin_dir(), 'libOpenMMOpt*')):
             sys.stderr.write('openmm-opt: plugin library missing (reinstall openmm-opt), OpenMM runs as stock\n')
             return
         module.Platform.loadPluginsFromDirectory(_plugin_dir())
+        # the OpenCL library alone failing (no OpenCL driver) is not fatal
+        libs = glob.glob(os.path.join(_plugin_dir(), 'libOpenMMOpt*'))
         failures = [f for f in module.Platform.getPluginLoadFailures() if 'OpenMMOpt' in f]
-        if failures:
+        if failures and (len(failures) >= len(libs) or any('OpenMMOptOpenCL' not in f for f in failures)):
             sys.stderr.write('openmm-opt: plugin not loaded, OpenMM runs as stock: ' + '; '.join(failures) + '\n')
         else:
             module._openmm_opt_loaded = True

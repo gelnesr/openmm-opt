@@ -1,8 +1,12 @@
-# openmm-opt: the plugin library (libOpenMMOpt.so), built against the OpenMM installed in the Python environment
-# (pip or conda) and installed into the openmm_opt package. Built by pip (scikit-build-core, pyproject.toml):
-#   pip install --no-build-isolation .   # needs nvcc (CUDA 11.7 or later) and OpenMM in the same environment
+# openmm-opt: the plugin libraries, built against the OpenMM installed in the Python environment (pip or conda) and
+# installed into the openmm_opt package. Built by pip (scikit-build-core, pyproject.toml):
+#   pip install --no-build-isolation .
+# Two libraries, each built when what it needs is found:
+#   libOpenMMOpt        CUDA platform: nvcc (CUDA 11.7 or later) and OpenMM's CUDA platform
+#   libOpenMMOptOpenCL  OpenCL platform: an OpenCL SDK and OpenMM 8.3 or later with its OpenCL platform (opencl/)
 # Settings (-C cmake.define.X=... with pip, -DX=... with cmake):
 #   OPENMM_DIR                 OpenMM's prefix (its lib/ and include/); default: found from Python's openmm
+#   OMMOPT_CUDA, OMMOPT_OPENCL AUTO (default: build if found), ON (required) or OFF
 #   CMAKE_CUDA_ARCHITECTURES   default: every GPU from Pascal (P100, TITAN Xp) on, PTX for newer ones
 cmake_minimum_required(VERSION 3.24)
 # (whether the GPU targets were chosen by whoever builds: read before project(), which sets CMAKE_CUDA_ARCHITECTURES to the
@@ -10,10 +14,11 @@ cmake_minimum_required(VERSION 3.24)
 if(DEFINED CMAKE_CUDA_ARCHITECTURES OR DEFINED ENV{CUDAARCHS})
     set(OMMOPT_ARCHS_GIVEN TRUE)
 endif()
-project(openmm_opt LANGUAGES CXX CUDA)
+project(openmm_opt LANGUAGES CXX)
+set(OMMOPT_CUDA AUTO CACHE STRING "build the CUDA library: AUTO, ON or OFF")
+set(OMMOPT_OPENCL AUTO CACHE STRING "build the OpenCL library: AUTO, ON or OFF")
 
 find_package(Python3 REQUIRED COMPONENTS Interpreter)
-find_package(CUDAToolkit REQUIRED)
 
 # ---- OpenMM: its libraries and headers, from the openmm Python package's install
 if(NOT OPENMM_DIR)
@@ -23,16 +28,97 @@ if(NOT OPENMM_DIR)
         message(FATAL_ERROR "openmm-opt: could not import openmm with ${Python3_EXECUTABLE}; install OpenMM first or set OPENMM_DIR")
     endif()
 endif()
-find_path(OPENMM_INCLUDE_DIR openmm/cuda/CudaContext.h HINTS ${OPENMM_DIR}/include ${OPENMM_DIR}/../include NO_DEFAULT_PATH)
+find_path(OPENMM_INCLUDE_DIR openmm/OpenMMException.h HINTS ${OPENMM_DIR}/include ${OPENMM_DIR}/../include NO_DEFAULT_PATH)
 find_library(OPENMM_LIB OpenMM HINTS ${OPENMM_DIR}/lib ${OPENMM_DIR} NO_DEFAULT_PATH)
-find_library(OPENMM_CUDA_LIB OpenMMCUDA HINTS ${OPENMM_DIR}/lib/plugins ${OPENMM_DIR}/plugins NO_DEFAULT_PATH)
-if(NOT OPENMM_INCLUDE_DIR OR NOT OPENMM_LIB OR NOT OPENMM_CUDA_LIB)
-    message(FATAL_ERROR "openmm-opt: OpenMM's headers (openmm/cuda/CudaContext.h), libOpenMM or its CUDA platform (libOpenMMCUDA) "
-                        "not found under ${OPENMM_DIR}. Install an OpenMM with its CUDA platform and headers (conda-forge's openmm has both), or set OPENMM_DIR")
+if(NOT OPENMM_INCLUDE_DIR OR NOT OPENMM_LIB)
+    message(FATAL_ERROR "openmm-opt: OpenMM's headers or libOpenMM not found under ${OPENMM_DIR}. Install an OpenMM with its "
+                        "headers (conda-forge's openmm has them), or set OPENMM_DIR")
 endif()
 get_filename_component(OPENMM_LIB_DIR ${OPENMM_LIB} DIRECTORY)
+message(STATUS "openmm-opt: OpenMM ${OPENMM_DIR} (headers ${OPENMM_INCLUDE_DIR})")
+
+# where the libraries find OpenMM: first relative to themselves (site-packages/openmm_opt/lib) - conda's $PREFIX/lib and
+# lib/plugins, or a pip OpenMM's OpenMM.libs - so an environment moved or cloned (conda create --clone, conda-pack) still
+# loads its own OpenMM; then the paths they were built against
+if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
+    set(ommopt_origin "@loader_path")
+else()
+    set(ommopt_origin "$ORIGIN")
+endif()
+set(OMMOPT_RPATH_BASE "${ommopt_origin}/../../../..;${ommopt_origin}/../../../../plugins;${ommopt_origin}/../../OpenMM.libs/lib;${ommopt_origin}/../../OpenMM.libs/lib/plugins;${OPENMM_LIB_DIR}")
+if(DEFINED SKBUILD_PLATLIB_DIR)
+    set(PY_DEST ${SKBUILD_PLATLIB_DIR})
+else()
+    set(PY_DEST ${CMAKE_INSTALL_PREFIX})
+endif()
+
+# ---- which libraries to build (an nvcc that is present but fails is an error, not a skip)
+set(OMMOPT_BUILD_CUDA FALSE)
+if(NOT OMMOPT_CUDA STREQUAL "OFF")
+    include(CheckLanguage)
+    check_language(CUDA)
+    find_program(OMMOPT_NVCC nvcc)
+    find_library(OPENMM_CUDA_LIB OpenMMCUDA HINTS ${OPENMM_DIR}/lib/plugins ${OPENMM_DIR}/plugins NO_DEFAULT_PATH)
+    if(CMAKE_CUDA_COMPILER AND OPENMM_CUDA_LIB AND EXISTS ${OPENMM_INCLUDE_DIR}/openmm/cuda/CudaContext.h)
+        set(OMMOPT_BUILD_CUDA TRUE)
+    elseif(OMMOPT_CUDA STREQUAL "ON" OR (OMMOPT_NVCC AND NOT CMAKE_CUDA_COMPILER))
+        message(FATAL_ERROR "openmm-opt: cannot build the CUDA library: nvcc ${OMMOPT_NVCC} (working: ${CMAKE_CUDA_COMPILER}), "
+                            "OpenMM's CUDA platform ${OPENMM_CUDA_LIB}, its headers (openmm/cuda/CudaContext.h) under ${OPENMM_INCLUDE_DIR}. "
+                            "nvcc may not accept the host compiler, ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION} "
+                            "(${CMAKE_CXX_COMPILER}): use one this CUDA supports (e.g. GCC 11 or older for CUDA 11.7), "
+                            "or pass OMMOPT_CUDA=OFF")
+    else()
+        message(STATUS "openmm-opt: no CUDA library (no nvcc, or OpenMM without its CUDA platform)")
+    endif()
+endif()
+set(OMMOPT_BUILD_OPENCL FALSE)
+if(NOT OMMOPT_OPENCL STREQUAL "OFF")
+    # OpenCL beside OpenMM (a conda env) first
+    if(NOT DEFINED OpenCL_ROOT)
+        set(OpenCL_ROOT ${OPENMM_DIR})
+    endif()
+    find_package(OpenCL QUIET)
+    find_library(OPENMM_OPENCL_LIB OpenMMOpenCL HINTS ${OPENMM_DIR}/lib/plugins ${OPENMM_DIR}/plugins NO_DEFAULT_PATH)
+    set(ommopt_ocl_fft FALSE)
+    if(EXISTS ${OPENMM_INCLUDE_DIR}/openmm/common/ComputeContext.h)
+        file(READ ${OPENMM_INCLUDE_DIR}/openmm/common/ComputeContext.h ommopt_cc_h)
+        string(FIND "${ommopt_cc_h}" "createFFT" ommopt_at)
+        if(ommopt_at GREATER -1)
+            set(ommopt_ocl_fft TRUE)
+        endif()
+    endif()
+    if(OpenCL_FOUND AND OPENMM_OPENCL_LIB AND ommopt_ocl_fft AND EXISTS ${OPENMM_INCLUDE_DIR}/openmm/opencl/OpenCLContext.h)
+        set(OMMOPT_BUILD_OPENCL TRUE)
+    elseif(OMMOPT_OPENCL STREQUAL "ON")
+        message(FATAL_ERROR "openmm-opt: cannot build the OpenCL library: needs an OpenCL SDK (found: ${OpenCL_FOUND}), "
+                            "OpenMM's OpenCL platform (${OPENMM_OPENCL_LIB}) and OpenMM 8.3 or later (ComputeContext::createFFT: ${ommopt_ocl_fft})")
+    else()
+        message(STATUS "openmm-opt: no OpenCL library (needs an OpenCL SDK, OpenMM 8.3 or later and its OpenCL platform)")
+    endif()
+endif()
+if(NOT OMMOPT_BUILD_CUDA AND NOT OMMOPT_BUILD_OPENCL)
+    message(FATAL_ERROR "openmm-opt: nothing to build: neither CUDA (nvcc and OpenMM's CUDA platform) nor OpenCL "
+                        "(an OpenCL SDK and OpenMM 8.3 or later with its OpenCL platform) was found")
+endif()
+
+if(OMMOPT_BUILD_OPENCL)
+    add_subdirectory(opencl)
+    get_filename_component(OPENMM_OPENCL_LIB_DIR ${OPENMM_OPENCL_LIB} DIRECTORY)
+    set_target_properties(OpenMMOptOpenCL PROPERTIES INSTALL_RPATH "${OMMOPT_RPATH_BASE};${OPENMM_OPENCL_LIB_DIR}")
+    install(TARGETS OpenMMOptOpenCL LIBRARY DESTINATION ${PY_DEST}/openmm_opt/lib)
+    message(STATUS "openmm-opt: building the OpenCL library")
+endif()
+# the loader (python/openmm_opt_autoload.py) and the .pth that runs it at Python's start, beside the package
+install(FILES python/openmm_opt_autoload.py python/openmm_opt.pth DESTINATION ${PY_DEST})
+if(NOT OMMOPT_BUILD_CUDA)
+    return()
+endif()
+
+# ---- the CUDA library
+enable_language(CUDA)
+find_package(CUDAToolkit REQUIRED)
 get_filename_component(OPENMM_CUDA_LIB_DIR ${OPENMM_CUDA_LIB} DIRECTORY)
-message(STATUS "openmm-opt: OpenMM ${OPENMM_DIR} (headers ${OPENMM_INCLUDE_DIR}), CUDA ${CUDAToolkit_VERSION}")
+message(STATUS "openmm-opt: building the CUDA library, CUDA ${CUDAToolkit_VERSION}")
 # the plugin links cuFFT from this toolkit, and OpenMM's environment carries its own: their major versions must agree
 # (cuFFT's SONAME is the CUDA major less one: libcufft.so.10 is CUDA 11's, .11 CUDA 12's), or the plugin either fails to
 # load or brings a second CUDA stack into the process. A conda env's runtime is found beside libOpenMM
@@ -93,15 +179,7 @@ if(NOT OMMOPT_ARCHS_GIVEN)
     endif()
 endif()
 
-# where the library finds OpenMM: first relative to itself (site-packages/openmm_opt/lib) - conda's $PREFIX/lib and
-# lib/plugins, or a pip OpenMM's OpenMM.libs - so an environment moved or cloned (conda create --clone, conda-pack) still
-# loads its own OpenMM; then the paths it was built against
-if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
-    set(ommopt_origin "@loader_path")
-else()
-    set(ommopt_origin "$ORIGIN")
-endif()
-set(OMMOPT_RPATH "${ommopt_origin}/../../../..;${ommopt_origin}/../../../../plugins;${ommopt_origin}/../../OpenMM.libs/lib;${ommopt_origin}/../../OpenMM.libs/lib/plugins;${OPENMM_LIB_DIR};${OPENMM_CUDA_LIB_DIR};${CUDAToolkit_LIBRARY_DIR}")
+set(OMMOPT_RPATH "${OMMOPT_RPATH_BASE};${OPENMM_CUDA_LIB_DIR};${CUDAToolkit_LIBRARY_DIR}")
 add_library(OpenMMOpt SHARED plugin/OmmForce.cu)
 set_target_properties(OpenMMOpt PROPERTIES CUDA_STANDARD 17 CUDA_STANDARD_REQUIRED ON CXX_STANDARD 17
                       CUDA_RUNTIME_LIBRARY Static POSITION_INDEPENDENT_CODE ON
@@ -128,11 +206,4 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(OpenMMOpt PRIVATE "LINKER:--no-undefined" "LINKER:-z,now")
 endif()
 
-if(DEFINED SKBUILD_PLATLIB_DIR)
-    set(PY_DEST ${SKBUILD_PLATLIB_DIR})
-else()
-    set(PY_DEST ${CMAKE_INSTALL_PREFIX})
-endif()
 install(TARGETS OpenMMOpt LIBRARY DESTINATION ${PY_DEST}/openmm_opt/lib)
-# the loader (python/openmm_opt_autoload.py) and the .pth that runs it at Python's start, beside the package
-install(FILES python/openmm_opt_autoload.py python/openmm_opt.pth DESTINATION ${PY_DEST})

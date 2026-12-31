@@ -1,4 +1,5 @@
-"""openmm-opt: faster OpenMM on CUDA GPUs, as a plugin for a stock OpenMM (pip or conda).
+"""openmm-opt: faster OpenMM on CUDA GPUs, as a plugin for a stock OpenMM (pip or conda); on the OpenCL platform, a
+faster PME reciprocal space (libOpenMMOptOpenCL, OpenMM 8.3 or later).
 
 Once installed, it takes effect in every script that imports openmm (via openmm_opt_autoload and a .pth file): on the
 CUDA platform, OpenMM's own NonbondedForce is computed by openmm-opt's kernels (prolate electrostatics and openmm-opt's
@@ -12,14 +13,14 @@ For the full speedup, use openmm-opt's integrator, which replays blocks of steps
 
 The engine and plugin are omm, from colabfold-cuda (Sergey Ovchinnikov, Beer-Ware); see README.md.
 """
-import itertools, os, re, sys
+import glob, itertools, os, re, sys
 import openmm
 
 def _lib():
     # The package's lib/, or for an editable install (this file in the source tree) the one in site-packages.
     here = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'lib')
     for d in [here] + [os.path.join(p, 'openmm_opt', 'lib') for p in sys.path if p]:
-        if os.path.exists(os.path.join(d, 'libOpenMMOpt.so')): return d
+        if glob.glob(os.path.join(d, 'libOpenMMOpt*')): return d
     return here
 
 LIB = _lib()
@@ -29,10 +30,12 @@ _sources = itertools.count(1)
 def load():
     """Load the plugin into OpenMM (once per process). openmm_opt_autoload already does this for installed packages."""
     if getattr(openmm, '_openmm_opt_loaded', False): return
-    if not os.path.exists(PLUGIN): raise RuntimeError(f'openmm-opt: no plugin at {PLUGIN} (reinstall: pip install openmm-opt)')
+    if not glob.glob(os.path.join(LIB, 'libOpenMMOpt*')): raise RuntimeError(f'openmm-opt: no plugin in {LIB} (reinstall: pip install openmm-opt)')
     openmm.Platform.loadPluginsFromDirectory(LIB)
     failures = [f for f in openmm.Platform.getPluginLoadFailures() if 'OpenMMOpt' in f]
-    if failures: raise RuntimeError('openmm-opt: the plugin did not load: ' + '; '.join(failures))
+    # (the OpenCL library alone failing, e.g. no OpenCL driver, is not fatal)
+    if failures and (len(failures) >= len(glob.glob(os.path.join(LIB, 'libOpenMMOpt*')))
+                     or any('OpenMMOptOpenCL' not in f for f in failures)): raise RuntimeError('openmm-opt: the plugin did not load: ' + '; '.join(failures))
     openmm._openmm_opt_loaded = True
 
 def set_drop_in(on):

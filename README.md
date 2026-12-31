@@ -22,6 +22,7 @@ pip install --no-build-isolation git+https://github.com/gelnesr/openmm-opt.git
 **You need:** an NVIDIA GPU from Pascal (P100) onward, OpenMM 8.1 or later, and a CUDA toolkit with `nvcc` 11.7 or
 later (the same major version as your OpenMM's CUDA) with a host compiler it accepts. Tested on P100, TITAN Xp, V100,
 A100 and H100. Details, reinstalling and troubleshooting: **[docs/install.md](docs/install.md)**.
+Without CUDA (Apple, AMD or Intel GPUs), the same commands install the OpenCL library: see below.
 
 ## Use
 
@@ -59,6 +60,24 @@ nothing else to install.
 - **Smooth at the cutoff:** both a pair's energy and its force go to zero there, which helps energy conservation.
 
 Details and numbers: **[docs/accuracy.md](docs/accuracy.md)**.
+
+## On OpenCL (Apple, AMD and Intel GPUs)
+
+With OpenMM 8.3 or later, `pip install` also builds a library for OpenMM's **OpenCL platform**, and builds it alone
+where there is no CUDA. It keeps OpenMM's PME (the same alpha, mesh and B-splines) and computes the reciprocal-space
+part faster, with the charge grid summed exactly in fixed point:
+
+- **1.09× faster** than stock OpenCL on an Apple M4 Pro (23,568-atom water box, 4 fs, single precision). AMD and Intel
+  GPUs are untested.
+- On NVIDIA GPUs OpenMM already runs PME alongside the direct-space forces, and the library leaves PME to OpenMM
+  there: same speed as stock. With that overlap turned off (`DisablePmeStream`), it is 1.18× faster on an A100. On
+  NVIDIA, the CUDA platform is the fast path.
+- **Matches stock:** reciprocal-space forces agree to 3×10⁻⁶ of the RMS force in single and mixed precision and to
+  10⁻¹⁴ in double, triclinic boxes included; over 3000-step runs it stays as close to stock as stock stays to itself.
+- `OPENMM_OPT_OPENCL=0` turns it off.
+
+It needs an OpenCL SDK to build: built in on macOS; on Linux, `conda install -c conda-forge ocl-icd-system
+opencl-headers`.
 
 ## More
 
