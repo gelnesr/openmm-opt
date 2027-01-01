@@ -10,8 +10,7 @@
 #include <type_traits>
 
 namespace omm {
-// OpenMM's 1/(4 pi eps0) in kJ nm / (mol e^2): ONE_4PI_EPS0 from CODATA 2018 (SimTKOpenMMRealType.h, OpenMM 8.1 and
-// later). Used by every Coulomb term.
+// OpenMM's ONE_4PI_EPS0 in kJ nm / (mol e^2) (CODATA 2018, SimTKOpenMMRealType.h, OpenMM 8.1 and later).
 constexpr double K_COUL = 138.93545764438198;
 
 // Terms of LJPME's direct-space dispersion g(beta r)/r^6 as a polynomial in u. Degree 11 holds it and its derivative
@@ -131,9 +130,8 @@ __device__ __forceinline__ void erfSplit(R alpha, R g, R r2, R ir, R& pgRc, R& d
 }
 // The split's two terms for a pair at r^2 = r2 (ir = 1/r, u = r2/rc^2): pgRc = Pg(u)/rc for the energy
 // qq (1/r - pgRc), and dps = dPg/du 2/rc^3 for the force over r, qq (1/r^3 + dps).
-// For OpenMM PME in float (C.pmeA > 0) it uses erff instead, because the degree-7 polynomial holds the erf split only
-// to 6e-5 of 1/r while erff is accurate to float rounding, as in OpenMM's own kernel. PMEM: 0 polynomial, 1 erf,
-// 2 decided by C (a uniform branch). The double kernels always use their degree-20 polynomial, accurate to 1e-13.
+// For OpenMM PME in float (C.pmeA > 0) it uses erff, as OpenMM's kernel does: the degree-7 polynomial holds the erf
+// split only to 6e-5 of 1/r. PMEM: 0 polynomial, 1 erf, 2 decided by C (uniform branch). Double kernels use degree 20.
 template <int NG, int PMEM = 2, class R, class CT>
 __device__ __forceinline__ void splitAt(const CT& C, R r2, R ir, R u, R& pgRc, R& dps) {
     if constexpr (std::is_same<R, float>::value && PMEM != 0) {
@@ -205,12 +203,10 @@ __device__ __forceinline__ void addFixed(unsigned long long* out, int k, int pad
 // map: a system atom's OpenMM index (identity if null).
 struct FixedOut { unsigned long long* f = nullptr; const int* map = nullptr; int pad = 0; };
 
-// Exceptions: each adds its own Coulomb (full 1/r) and LJ. With a mesh it also subtracts the mesh's long-range share of
-// the pair, qi qj g(s)/r = qi qj Pg(u)/rc (all of qi qj/r past the cutoff). Everything is evaluated at one displacement,
-// as OpenMM does: the nearest image with excPBC, else the atoms' own positions (spos + img L, OpenMM's default).
-// Indices are original atom numbers; forces land in sorted order through inv. With LJPME (sc6 holds each slot's c),
-// the dispersion mesh's share c_i c_j g(beta r)/r^6 is given back the same way, using the polynomial inside the cutoff
-// and the exact function beyond it (beta = ljBeta).
+// Exceptions: each adds its own Coulomb (full 1/r) and LJ. With a mesh it also subtracts the mesh's share
+// qi qj Pg(u)/rc (all of qi qj/r past the cutoff), and with LJPME (sc6) the dispersion mesh's c_i c_j g(beta r)/r^6.
+// Evaluated at one displacement as OpenMM does: the nearest image with excPBC, else spos + img L (OpenMM's default).
+// Indices are original atom numbers; forces land in sorted order through inv.
 template <class R = float>
 __global__ void exceptionForces(int nexc, const int* ei, const int* ej, const float4* eprm, const int* inv,
     const typename V4<R>::t* spos, const int4* img, typename V4<R>::t* force, double* energy,

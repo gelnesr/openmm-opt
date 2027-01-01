@@ -1,17 +1,7 @@
-// OmmCalcCustomGBKernel: computes a CustomGBForce in the engine's own kernels, for Systems that use the engine's
-// nonbonded force. It handles the implicit-solvent shape used by OpenMM's app (GBn2, GBn, OBC1/2, HCT): one computed
-// value summed over pairs, then per-atom values, and per-atom and pair energy terms. Every other shape, and Systems
-// without the engine's force or on several GPUs, use OpenMM's CUDA kernel.
-// Five passes, in OpenMM's order:
-//   P1 the pair value (one warp per pair of 32-atom tiles, each pair once, accumulating both atoms' shares);
-//   P2 the per-atom values and per-atom energy terms;
-//   P3 the pair energy terms, their forces, and their derivatives with respect to the atoms' values;
-//   P4 the chain rule through the per-atom values back to the pair value;
-//   P5 the pair value's forces from its derivative.
-// Expressions are compiled with NVRTC at context creation, using OpenMM's expression utilities. All launches use
-// OpenMM's stream and nothing is read back except the energy when requested, so the work can be captured in the
-// integrator's graphs. Positions are read from posq (float), forces go to OpenMM's fixed-point buffer, and OpenMM's atom
-// order is used throughout. Parameters are indexed through atomIndex, so a reorder needs nothing redone.
+// CustomGBForce and GBSAOBCForce on the engine's kernels, for the implicit-solvent shape of OpenMM's app (GBn2, GBn,
+// OBC1/2, HCT); other shapes, Systems without the engine's nonbonded force, and multi-GPU contexts use OpenMM's kernel.
+// NVRTC-compiled passes in OpenMM's order: P1 pair value; P2 per-atom values and energies; P3 pair energies, forces and
+// dE/dV; P4 chain rule back to the pair value; P5 the pair value's forces. Only the energy is read back (graph-safe).
 #include "openmm/CustomGBForce.h"
 #include "openmm/GBSAOBCForce.h"
 #include "openmm/cuda/CudaKernelFactory.h"
@@ -62,7 +52,7 @@ public:
         nval = f.getNumComputedValues();
         ng = f.getNumGlobalParameters();
         cutoff = f.getNonbondedMethod() == CustomGBForce::CutoffNonPeriodic; rc = f.getCutoffDistance();
-        // Tabulated functions: OpenMM's placeholders for the parser, coefficients on the device, and macros naming them.
+        // Tabulated functions: parser placeholders, device coefficients, and macros naming them.
         std::map<std::string, Lepton::CustomFunction*> fns;
         std::vector<const TabulatedFunction*> tfs;
         std::vector<std::pair<std::string, std::string>> fnames;
@@ -95,8 +85,7 @@ public:
             return v.count("x") || v.count("y") || v.count("z");
         };
         auto num = [](int k) { return std::to_string(k); };
-        // Variable names: pair expressions use suffixes 1 and 2 (P1, P2, V1, V2), per-atom expressions use P and V,
-        // globals use gl.
+        // Pair expressions use P1, P2, V1, V2; per-atom expressions P and V; globals gl.
         std::map<std::string, std::string> pairVars, atomVars;
         pairVars["r"] = "r";
         for (int k = 0; k < npar; k++) {
@@ -124,8 +113,7 @@ public:
             e["dval = "] = v0.differentiate("r").optimize();
             pairValueDr = code(e, pairVars, "pd");
         }
-        // P2: the per-atom values in order, the per-atom energy terms and their derivatives with respect to each value
-        // (into dEdV). P4: each value's derivatives with respect to the earlier values, for the chain rule.
+        // P2: per-atom values, energy terms and their dE/dV. P4: each value's derivatives by the earlier values.
         std::string atomValues, atomEnergy, chain;
         for (int k = 1; k < nval; k++) {
             const Lepton::ParsedExpression vk = parse(vex[k]);
@@ -196,8 +184,7 @@ public:
         if (inner) return inner->execute(context, includeForces, includeEnergy);
         ContextSelector selector(cu);
         const CUstream st = cu.getCurrentStream();
-        // Globals are uploaded when they change, which must happen outside graph capture. The host copy is updated
-        // only after the upload, so a refused change is seen again at the next call.
+        // Globals are uploaded on change, outside graph capture; the host copy is updated only after the upload.
         std::vector<float> now(hgl);
         bool changed = false;
         for (int k = 0; k < ng; k++) {
@@ -245,7 +232,7 @@ public:
         if (f.getNumParticles() != n)
             throw OpenMMException("openmm-opt: updateParametersInContext: the number of particles changed");
         ContextSelector selector(cu); copyParameters(f);
-        // New tabulated-function values. As in OpenMM's kernel, the functions and their sizes must be unchanged.
+        // As in OpenMM, tabulated functions and their sizes must be unchanged.
         if (f.getNumTabulatedFunctions() != (int)tabPtr.size())
             throw OpenMMException("openmm-opt: updateParametersInContext: the number of tabulated functions changed");
         for (int q = 0; q < f.getNumTabulatedFunctions(); q++) {
@@ -305,9 +292,8 @@ private:
             throw OpenMMException(std::string("openmm-opt: a kernel could not be launched: ") + (nm ? nm : "?"));
         }
     }
-    // Kernel source. Each pair pass uses one warp per pair of tiles (I <= J; on the diagonal each pair once, i < j).
-    // Lane l holds atom J*32+l. Tile I's atoms rotate around the warp: over 32 turns each lane's I-atom sums are passed
-    // to the next lane, so every lane meets every I atom once and the sums end at their owning lane.
+    // Kernel source. Pair passes: one warp per tile pair (I <= J; i < j on the diagonal), lane l holds atom J*32+l, and
+    // tile I's sums rotate one lane per turn for 32 turns, ending at their owning lane.
     static std::string kernelSource(const std::string& pairValue, const std::string& pairValueDr,
         const std::string& atomValues, const std::string& atomEnergy, const std::string& chain,
         const std::string& pairEnergy) {
@@ -445,8 +431,7 @@ extern "C" __global__ void gbPairForce(int n, int T, long long pairsT, const flo
 }
 )GB";
     }
-    // The pair value's code reads P1 as atom 1 and P2 as atom 2. The I atom's share uses it as is; the lane's share
-    // swaps the two.
+    // The I atom's share uses the pair value's code as is; the lane's share swaps P1 and P2.
     static std::string swap12(const std::string& c) { return c; }
     static std::string pairValueJ(const std::string& c) {
         std::string s = c; const std::string a = "P1[", b = "P2[", t = "P\x01[";
@@ -462,10 +447,8 @@ KernelImpl* createCustomGB(std::string name, const Platform& platform, CudaConte
     return new OmmCalcCustomGBKernel(name, platform, cu, context);
 }
 
-// OmmCalcGBSAOBCKernel: OpenMM's GBSAOBCForce (OBC2 with the ACE surface term) rewritten as the equivalent
-// CustomGBForce from OpenMM's documentation (CustomGBForce.h: Born integral with the engulfed-sphere correction C,
-// offset 0.009 nm, alpha 1, beta 0.8, gamma 4.85), with dielectrics and surface energy as constants, so the kernel
-// above can compute it. A periodic cutoff or double precision uses OpenMM's GBSAOBC kernel.
+// GBSAOBCForce (OBC2 with ACE surface term) as the equivalent CustomGBForce from CustomGBForce.h (offset 0.009 nm,
+// alpha 1, beta 0.8, gamma 4.85). A periodic cutoff or double precision uses OpenMM's kernel.
 class OmmCalcGBSAOBCKernel : public CalcGBSAOBCForceKernel {
 public:
     OmmCalcGBSAOBCKernel(std::string name, const Platform& platform, CudaContext& cu, ContextImpl& context)
@@ -492,8 +475,7 @@ public:
     }
     void copyParametersToContext(ContextImpl& c, const GBSAOBCForce& f) override {
         if (own) { own->copyParametersToContext(c, f); return; }
-        // Keep the original CustomGBForce: the integrator knows it by address, so replacing it would leave a dangling
-        // pointer.
+        // Keep the original CustomGBForce: the integrator knows it by address.
         const auto now = asCustom(f); gb->copyParametersToContext(c, *now);
     }
 private:
@@ -515,8 +497,7 @@ private:
         snprintf(b, sizeof b, "%.17g*(radius+0.14)^2*(radius/B)^6-0.5*%.17g*q^2/B", 4 * M_PI * f.getSurfaceAreaEnergy(),
             pre);
         c->addEnergyTerm(b, CustomGBForce::SingleParticle);
-        // With a cutoff, OpenMM's kernel shifts each pair term to zero at rc: -pre q1 q2 (1/f - 1/rc). The self term is
-        // not shifted.
+        // With a cutoff, OpenMM shifts each pair term to zero at rc; the self term is not shifted.
         if (f.getNonbondedMethod() == GBSAOBCForce::NoCutoff)
             snprintf(b, sizeof b, "-%.17g*q1*q2/f; f=sqrt(r^2+B1*B2*exp(-r^2/(4*B1*B2)))", pre);
         else

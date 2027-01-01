@@ -9,8 +9,7 @@
 #   OMMOPT_CUDA, OMMOPT_OPENCL AUTO (default: build if found), ON (required) or OFF
 #   CMAKE_CUDA_ARCHITECTURES   default: every GPU from Pascal (P100, TITAN Xp) on, PTX for newer ones
 cmake_minimum_required(VERSION 3.24)
-# (whether the GPU targets were chosen by whoever builds: read before project(), which sets CMAKE_CUDA_ARCHITECTURES to the
-# compiler's default - sm_52 up to CUDA 12, sm_75 from CUDA 13 - so its value afterwards cannot tell a choice from a default)
+# whether GPU targets were given: checked before project(), which sets CMAKE_CUDA_ARCHITECTURES to the compiler default
 if(DEFINED CMAKE_CUDA_ARCHITECTURES OR DEFINED ENV{CUDAARCHS})
     set(OMMOPT_ARCHS_GIVEN TRUE)
 endif()
@@ -37,9 +36,8 @@ endif()
 get_filename_component(OPENMM_LIB_DIR ${OPENMM_LIB} DIRECTORY)
 message(STATUS "openmm-opt: OpenMM ${OPENMM_DIR} (headers ${OPENMM_INCLUDE_DIR})")
 
-# where the libraries find OpenMM: first relative to themselves (site-packages/openmm_opt/lib) - conda's $PREFIX/lib and
-# lib/plugins, or a pip OpenMM's OpenMM.libs - so an environment moved or cloned (conda create --clone, conda-pack) still
-# loads its own OpenMM; then the paths they were built against
+# rpath: first relative to the library (conda's lib and lib/plugins, or pip's OpenMM.libs), so a moved or cloned
+# environment loads its own OpenMM; then the paths built against
 if(CMAKE_SYSTEM_NAME STREQUAL "Darwin")
     set(ommopt_origin "@loader_path")
 else()
@@ -119,9 +117,8 @@ enable_language(CUDA)
 find_package(CUDAToolkit REQUIRED)
 get_filename_component(OPENMM_CUDA_LIB_DIR ${OPENMM_CUDA_LIB} DIRECTORY)
 message(STATUS "openmm-opt: building the CUDA library, CUDA ${CUDAToolkit_VERSION}")
-# the plugin links cuFFT from this toolkit, and OpenMM's environment carries its own: their major versions must agree
-# (cuFFT's SONAME is the CUDA major less one: libcufft.so.10 is CUDA 11's, .11 CUDA 12's), or the plugin either fails to
-# load or brings a second CUDA stack into the process. A conda env's runtime is found beside libOpenMM
+# this toolkit's cuFFT must match the major version beside libOpenMM (SONAME is the CUDA major less one), or the plugin
+# fails to load or brings in a second CUDA stack
 file(GLOB env_cufft "${OPENMM_LIB_DIR}/libcufft.so.*")
 if(env_cufft)
     list(GET env_cufft 0 env_cufft0)
@@ -141,9 +138,7 @@ file(READ ${OPENMM_INCLUDE_DIR}/openmm/kernels.h KERNELS_H)
 string(FIND "${KERNELS_H}" "executeSteps" has_hook)
 string(FIND "${KERNELS_H}" "scaleXY" has_shears)
 
-# Older OpenMM (8.1, 8.2) lacks some of the API omm was written against.
-# Each piece is detected and its fallback compiled in: no compute queues (CudaQueue.h) -> CudaContext::setCurrentStream
-# for the graph capture; no ranged NonbondedForce copyParametersToContext; no barostat component count; no SymmetrySite.
+# fallbacks for API missing from older OpenMM (8.1, 8.2)
 set(OMMOPT_COMPAT "")
 if(NOT EXISTS ${OPENMM_INCLUDE_DIR}/openmm/cuda/CudaQueue.h)
     list(APPEND OMMOPT_COMPAT OMMOPT_NO_QUEUE)
@@ -162,10 +157,8 @@ if(OMMOPT_COMPAT)
     message(STATUS "openmm-opt: older OpenMM API, building with ${OMMOPT_COMPAT}")
 endif()
 
-# ---- GPU targets: machine code for Pascal..Hopper (P100, TITAN Xp and GTX 10, V100, RTX 20/30/40, A100, H100), PTX
-# for anything newer (RTX 50: the driver compiles it on first use); with CUDA 12.8 or later, machine code for Blackwell
-# too, and from CUDA 13 (which compiles nothing older than Turing) none for Pascal or Volta. A GPU a build has no code
-# for runs OpenMM's own kernels (ommNoGpuCode, OmmForce.cu)
+# ---- GPU targets: machine code from Pascal (Turing with CUDA 13) to Hopper (Blackwell with CUDA 12.8+), PTX for newer.
+# A GPU with no code runs OpenMM's own kernels
 if(NOT OMMOPT_ARCHS_GIVEN)
     if(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 13.0)
         set(CMAKE_CUDA_ARCHITECTURES 75-real 80-real 86-real 89-real 90-real 100-real 120-real 120-virtual)
@@ -174,7 +167,7 @@ if(NOT OMMOPT_ARCHS_GIVEN)
             60-real 61-real 70-real 75-real 80-real 86-real 89-real 90-real 100-real 120-real 120-virtual)
     elseif(CUDAToolkit_VERSION VERSION_GREATER_EQUAL 11.8)
         set(CMAKE_CUDA_ARCHITECTURES 60-real 61-real 70-real 75-real 80-real 86-real 89-real 90-real 90-virtual)
-    else()   # (CUDA 11.1-11.7: no Ada/Hopper machine code; their driver JIT-compiles the PTX)
+    else()   # no Ada/Hopper machine code before CUDA 11.8
         set(CMAKE_CUDA_ARCHITECTURES 60-real 61-real 70-real 75-real 80-real 86-real 86-virtual)
     endif()
 endif()
@@ -200,8 +193,7 @@ if(NOT has_shears EQUAL -1)
     target_compile_definitions(OpenMMOpt PRIVATE OMM_BAROSTAT_SHEARS)
 endif()
 target_link_libraries(OpenMMOpt PRIVATE ${OPENMM_LIB} ${OPENMM_CUDA_LIB} CUDA::cufft CUDA::cuda_driver)   # (cuda_driver: cuLaunchKernel, cuGetErrorName)
-# a symbol left undefined fails the link (--no-undefined), and the library binds every symbol when loaded (-z now): a
-# missing one is then an error OpenMM's plugin loader reports, not a crash at the first call
+# a missing symbol fails the link or the load, not the first call
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(OpenMMOpt PRIVATE "LINKER:--no-undefined" "LINKER:-z,now")
 endif()

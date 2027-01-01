@@ -1,14 +1,6 @@
-// The OpenMM plugin: OmmNonbondedForce, its ForceImpl, the CUDA kernel that runs the nonbonded engine
-// (src/nonbonded.cuh) inside OpenMM's CUDA context, the kernel factory and the serialization proxy. OpenMM loads the
-// library with Platform.loadPluginsFromDirectory, which calls registerKernelFactories below.
-//
-// Each force evaluation:
-//   - copies OpenMM's positions (its atom order, plus mixed precision's correction) into the engine's system-order posq;
-//   - finds atoms that moved past half their skin since the list was built (OpenMM, not the engine, integrates). Past
-//     the overflow cap the list is rebuilt; otherwise those atoms are computed directly;
-//   - does a full rebuild (atoms re-sorted into columns) every RESORT evaluations, when the box changes (barostat), when
-//     OpenMM reorders its atoms, and whenever energy is requested (the overflow path computes forces only);
-//   - adds the forces into OpenMM's 64-bit fixed-point buffer.
+// The OpenMM plugin: OmmNonbondedForce, its ForceImpl, the CUDA kernel running the nonbonded engine (src/nonbonded.cuh)
+// in OpenMM's context, the kernel factory and the serialization proxy. Each evaluation copies OpenMM's positions into
+// system order, relists or handles atoms past half their skin, and adds forces into OpenMM's fixed-point buffer.
 #include "OmmForce.h"
 #include "OmmIntegrator.h"
 #include <set>
@@ -42,8 +34,7 @@ using namespace OpenMM;
 #include <map>
 #include <algorithm>
 namespace OmmPlugin {
-// Instantiates a captured graph with node stream priorities (mesh stream above the pairs') when the toolkit (CUDA 11.7+)
-// and driver support them; otherwise the same graph without priorities. cudaGraphInstantiateWithFlags needs CUDA 11.4+.
+// Instantiates a graph with node priorities when the toolkit (11.7+) and driver support them.
 static cudaError_t instantiateGraph(cudaGraphExec_t* exec, cudaGraph_t graph, bool priorities = true) {
 #if CUDART_VERSION >= 11070
     if (priorities) {
@@ -58,21 +49,16 @@ static cudaError_t instantiateGraph(cudaGraphExec_t* exec, cudaGraph_t graph, bo
     return cudaGraphInstantiate(exec, graph, nullptr, nullptr, 0);
 #endif
 }
-// Keeps OpenMM's CUDA context current for the whole of a kernel's destruction, including its members' buffers; declare
-// it as the kernel's first member so it is destroyed last. OpenMM deletes kernels with no context current, and a CUDA
-// runtime call would then open the device's primary context, a second context that a GPU in exclusive-process mode
-// refuses ("busy or unavailable").
+// Keeps OpenMM's context current through a kernel's destruction; declare it first so it is destroyed last. OpenMM
+// deletes kernels with no context current, and a CUDA call would then open a second context, which an
+// exclusive-process GPU refuses.
 struct OmmCtxGuard {
     CudaContext* cu = nullptr;
     void enter(CudaContext& c) { c.pushAsCurrent(); cu = &c; }
     ~OmmCtxGuard() { if (cu) cu->popAsCurrent(); }
 };
-// OpenMM before 8.3 omits a charged system's neutralising-background energy from Ewald/PME/LJPME: -k pi Q^2 /
-// (2 V alpha^2), at the given alpha or sqrt(-ln(2 tol)) / rc (NonbondedForceImpl::calcPMEParameters). From 8.3 it is
-// included ("the correction for the neutralizing plasma"). The engine's eBg is this term at its own split. To match the
-// running OpenMM, on versions before 8.3 OpenMM's term is subtracted back out; openmmBackground returns its coefficient
-// of 1/V. It is constant for a given box and charge, so it contributes no force, and the device barostat sees the same
-// energy OpenMM would.
+// OpenMM before 8.3 omits a charged system's neutralising-background energy, -k pi Q^2 / (2 V alpha^2). To match it,
+// openmmBackground returns that term's coefficient of 1/V, which is subtracted from the engine's eBg.
 static bool openmmOmitsBackground() {
     static const bool omits = [] {
         int ma = 0, mi = 0;
@@ -88,28 +74,15 @@ static double openmmBackground(const OmmNonbondedForce& f, double qsum) {
     const double alpha = f.pmeAlpha > 0 ? f.pmeAlpha : std::sqrt(-std::log(2 * f.ewaldTolerance)) / f.cutoff;
     return -omm::K_COUL * M_PI * qsum * qsum / (2 * alpha * alpha);
 }
-// Below this many atoms, CutoffNonPeriodic computes all pairs (allpairs.cuh, cutoff applied in the pair kernel) instead
-// of building a list in an internal box, because all pairs is faster at these sizes.
+// Below this many atoms, CutoffNonPeriodic computes all pairs instead of listing in an internal box.
 static constexpr int CNP_ALLPAIRS_MAX = 5000;
-// Up to this many atoms, the all-pairs path reads OpenMM's positions in place (no ommIn). Above it, gathering with ommIn
-// and reading charges from the positions' w is faster.
+// Up to this many atoms, the all-pairs path reads OpenMM's positions in place (no ommIn).
 static constexpr int DIRECT_ORDER_MAX = 5000;
 
-// ---- the force
-// Prolate split shape (c) and window (P points per axis, shape c1) for an Ewald error tolerance: the cheapest settings
-// that keep the forces' relative RMS error under the tolerance, against OpenMM's PME in double precision.
-//   tolerance >= 4e-4      P 5, c 9.99, c1 12   (covers OpenMM's default 5e-4)
-//   >= 2.5e-4              P 5, c 11,   c1 11.5
-//   >= 1.4e-4              P 6, c 11,   c1 13
-//   >= 1e-4                P 6, c 12,   c1 13
-// Tighter tolerances need double precision (see accuracyFor).
-// LJPME's Ewald beta (1/nm) is 2.9 / rc. Smaller beta leaves more of the tail past the cutoff (C6 (1 - g(beta r))/r^6)
-// to the split's error; larger beta moves the error to the mesh, which shares the Coulomb mesh. The cutoff shift is
-// OpenMM's at this beta (C6 g(beta rc)/rc^6), which keeps each pair's energy continuous at the cutoff for good energy
-// conservation.
+// LJPME's Ewald beta (1/nm); the cutoff shift is OpenMM's at this beta.
 static double ljpmeBeta(double, double rc) { return 2.9 / rc; }
-// Below 1e-4 (beyond float's reach) the tiers are for double precision, chosen against classical Ewald at 1e-8. The last
-// tier (P 10, c 24) is the accuracy floor, about 8e-8.
+// Prolate split shape (c) and window (P points per axis, shape c1): the cheapest settings keeping the forces' relative
+// RMS error under the Ewald tolerance. Below 1e-4 the tiers need double precision; the last is the floor, about 8e-8.
 static void accuracyFor(double tol, omm::NonbondedParams& p) {
     if (tol < 1e-4) {
         if (tol >= 1e-5) { p.P = 8; p.c = 15; p.c1 = 16; }
@@ -123,9 +96,6 @@ static void accuracyFor(double tol, omm::NonbondedParams& p) {
     else { p.P = 6; p.c = 12; p.c1 = 13; }
 }
 OmmNonbondedForce::OmmNonbondedForce(const NonbondedForce& src) {
-    // The Ewald error tolerance is read as OpenMM's PME reads it, a bound on the forces' relative error; the split and
-    // window are chosen to stay under it (accuracyFor). Tolerances beyond reach are left to OpenMM's kernel
-    // (OmmNonbondedForceImpl::initialize).
     cutoff = src.getCutoffDistance();
     dispersionCorrection = src.getUseDispersionCorrection();
     ewaldTolerance = src.getEwaldErrorTolerance();
@@ -192,27 +162,9 @@ NonbondedForce OmmNonbondedForce::toNonbondedForce() const {
     return f;
 }
 
-// State shared by the engine's forces and integrator within one OpenMM context. OpenMM gives each Context its own CUDA
-// context, and so its own copy of the engine's __constant__s, so contexts are independent. Two engine forces in one
-// context share the constants, and each uploads its own at the start of every evaluation (Nonbonded::uploadConsts).
-//   dynamicsOnly: set by the integrator while it captures its steps. Those evaluations serve only its dynamics, which
-//     enforce every constraint in the System, so exceptions between two constrained atoms are left out (a central force
-//     along a constrained bond is absorbed entirely by the constraint). Energies, and forces requested by anyone else,
-//     include them.
-//   links: one per force. Each holds its engine (the integrator checks its flags, since graph replays run the force's
-//     kernels without calling the force); the reorder count it last saw (graph steps advance it without calling the
-//     force, so the integrator sets it after a run as the force would have seen it, and the next evaluation does not
-//     mistake the run for externally set positions); and, while a dynamics-only evaluation runs on its own stream forked
-//     from OpenMM's, the event the integrator joins before integrating (pending: recorded but not yet waited on). The
-//     forked stream lets OpenMM's bonded terms, issued afterwards, run beside the pairs; forces are then added
-//     atomically.
-//   generation: advanced when a force joins or leaves, so the others re-capture their graphs (with or without the
-//     constants' upload).
-// From this many atoms the relist kernels run ahead of the mesh and exceptions (Nonbonded::relistFirst), which only pays
-// off for large systems.
+// From this many atoms the relist kernels run ahead of the mesh and exceptions (Nonbonded::relistFirst).
 constexpr int RELIST_FIRST_MIN = 50000;
-// Evaluations between re-sorts (the integrator places them in its graphs: OmmIntegrator.cuh). Default 50.
-// OPENMM_OPT_RESORT=N (N >= 10) overrides it for testing; results are exact at any interval, only the cost changes.
+// Evaluations between re-sorts. OPENMM_OPT_RESORT=N (N >= 10) overrides it for testing; only the cost changes.
 inline int ommResortInterval() {
     const char* e = std::getenv("OPENMM_OPT_RESORT"); const int v = e ? std::atoi(e) : 0;
     if (v >= 10) {
@@ -222,12 +174,8 @@ inline int ommResortInterval() {
     return 50;
 }
 inline const int OMM_RESORT = ommResortInterval();
-// Lets the integrator's step kernel (inside a graph) hand the next step's positions directly to the engine, doing
-// ommIn's work while the new position is in registers: the float position at the atom's system index, counting atoms
-// past their half skin (overflow atoms up to cap, then the relist flag), the drift since the re-sort, and detection of
-// non-finite positions or positions far from their reference.
-// The slot gather is deliberately not done here, because its writes would be scattered relative to the step kernel's
-// order.
+// Lets the integrator's step kernel hand the next positions to the engine, doing ommIn's work (not the slot gather,
+// whose writes would be scattered in the step kernel's order).
 struct OmmNextIn { double4* outD = nullptr;   // double positions, when the engine runs in double
                    float4* out = nullptr; const float4* ref = nullptr; const float4* sortRef = nullptr;
                    int* flags = nullptr;
@@ -245,58 +193,51 @@ struct OmmLink {
     cudaEvent_t done = nullptr;
     bool pending = false;
     std::function<bool()> wantsDirect;   // true: the force must be called directly before more graphed steps
-    // A barostat move on the device (OmmBarostat.cuh), set by the integrator around the step it captures. beforeOut
-    // runs between the engine's force evaluation (with energy, after a list rebuild) and writing the forces out.
-    // baroOk: this force's engine supports it. boxMoved: reports the box the graph's moves left, for host copies.
-    // volumeEnergy: the energy part that scales as 1/V, times V. relistIf: on the step after a move, rebuild the list if
-    // this is set (the move was accepted).
+    // Device barostat (OmmBarostat.cuh): beforeOut runs between the force evaluation and writing the forces out.
+    // baroOk: supported. boxMoved: the box the graph's moves left. volumeEnergy: the 1/V energy part, times V.
+    // relistIf: on the step after an accepted move, rebuild the list.
     std::function<void(cudaStream_t)> beforeOut;
     const int* relistIf = nullptr;
-    // nextIn: the engine can take its next evaluation's positions from the step kernel (the bool argument: that
-    // evaluation is a barostat's, with no overflow atoms). posIn: the previous step did so, so ommIn is skipped.
+    // nextIn: the engine can take its next positions from the step kernel (bool: a barostat evaluation, no overflow).
+    // posIn: the previous step did so, so ommIn is skipped.
     std::function<bool(OmmNextIn&, bool)> nextIn;
     bool posIn = false;
     // Particle LJ parameters as this context has them (for pairLJTable).
     const std::vector<double>*sig = nullptr, *eps = nullptr;
     // Number of leading exceptions the integrator's graphs compute themselves.
     std::function<int()> excFree;
-    // noOut: this evaluation's forces stay in the engine's slots and the step kernel adds them itself (OmmSlotForces,
-    // when nextIn holds), so ommOut is skipped and OpenMM's buffer holds only the other forces.
+    // noOut: the step kernel reads this evaluation's forces from the slots (OmmSlotForces), so ommOut is skipped.
     bool noOut = false;
     std::function<bool()> baroOk;
     std::function<void(const double*, const double*, cudaStream_t)> boxMoved;
     std::function<double()> volumeEnergy;
-    // Pair-list settings tuned by timing (OmmIntegrator.cuh). tunable: the skins and overflow cap were all left
-    // unset. setList takes new values; the list is rebuilt at the force's next call. listOnly rebuilds the list for
-    // the context's current state without computing forces (executeIn).
+    // Pair-list settings tuned by timing (OmmIntegrator.cuh). tunable: none were set by hand. listOnly rebuilds the
+    // list without computing forces.
     std::function<void(ContextImpl&)> listOnly;
     std::function<bool()> tunable;
     std::function<void(double&, double&, int&)> getList;
     std::function<void(double, double, int)> setList;
 };
+// State shared by the engine's forces and integrator within one context.
+//   dynamicsOnly: set while the integrator captures steps. Its constraints absorb exceptions between constrained atoms,
+//     so those are left out; energies and other callers include them.
+//   links: one per force. generation: advanced when a force joins or leaves, so graphs are re-captured.
 struct OmmShared { bool dynamicsOnly = false; std::vector<OmmLink*> links; int generation = 0;
-    // Advanced when a force's device parameters change or its engine is rebuilt, so the integrator re-reads its own
-    // copies (its exception terms).
+    // Advanced when a force's device parameters change, so the integrator re-reads its exception terms.
     int paramGeneration = 0;
-    // A barostat move and the step after it (OmmBarostat.cuh, OmmIntegrator.cuh). OpenMM's barostat requests the
-    // energy before and after scaling, and those evaluations also fill the force buffer. So after the move the buffer
-    // holds the forces of the resulting state (the trial's when accepted; when rejected, the forces saved with the
-    // coordinates and restored with them), and the next step needs no third evaluation. evalsSinceStep counts force
-    // calls since the last integration; the saved forces are valid only if an evaluation happened since then.
+    // After an OpenMM barostat move the force buffer already holds the resulting state's forces, so the next step
+    // skips an evaluation. The saved forces are valid only if evalsSinceStep > 0 when saved.
     int evalsSinceStep = 0;
     bool baroMoved = false, baroRejected = false, baroForcesOk = false;
-    // The barostat scales molecules rather than atoms. From OpenMM 8.6 any of the four barostats may scale atoms.
+    // The barostat scales molecules rather than atoms.
     bool baroRigid = true;
-    // During the integrator's capture, from a graph's second step on: evPrev marks the end of the previous step
-    // (recorded on OpenMM's stream after its step kernels). The force's kernels wait only for this, not for what OpenMM
-    // queues at the start of a step (momentum removal, buffer clears), which only writing the forces out needs
-    // (evaluate's waitOut).
+    // During capture, from a graph's second step: the end of the previous step, which the force's kernels wait for
+    // instead of OpenMM's start-of-step work (only writing the forces out waits for that).
     cudaEvent_t evPrev = nullptr;
     bool prevSet = false;
     // The integrator kernel whose constants omm::IC holds (one set per context).
     const void* constsOf = nullptr;
-    // OpenMM forces computed entirely on the device by this plugin (e.g. a CustomGBForce, OmmGB.cuh), which the
-    // integrator may capture into its graphs.
+    // OpenMM forces this plugin computes on the device (e.g. OmmGB.cuh), which the integrator may capture.
     std::set<const void*> deviceForces;
                    };
 static std::mutex ommSharedMu;
@@ -306,17 +247,14 @@ static OmmShared& ommSharedOf(const CudaContext& cu) {
     auto& p = ommShared[&cu]; if (!p) p = std::make_unique<OmmShared>(); return *p;
 }
 
-// ---- Drop-in support (OmmStd.cuh): the OmmNonbondedForce made from a plain NonbondedForce, keyed by the context's
-// CudaContext and the force's address, kept while a kernel uses it. asOmm() returns it for a NonbondedForce the engine
-// computes in that context. The key includes the context so that one System in two contexts (one using the engine, one
-// OpenMM's kernel, or each with different parameters) does not share an entry.
+// Drop-in support (OmmStd.cuh): the OmmNonbondedForce made from a plain NonbondedForce, keyed by CudaContext and force
+// (one System may be in several contexts).
 struct OmmStdEntry { std::shared_ptr<OmmNonbondedForce> force; int users = 0; };
 static std::mutex ommStdMu;
 // Whether plain NonbondedForces go to the engine (openmm_opt.set_drop_in). Read when a context's kernels are created.
 static std::atomic<bool> ommDropIn{true};
-// Electrostatics for a PME NonbondedForce (openmm_opt.set_electrostatics, or OPENMM_OPT_ELECTROSTATICS=pme|prolate at
-// load): 1 uses OpenMM's PME parameters (its alpha, mesh and B-spline window, the same sum as OpenMM's kernel), 0 the
-// prolate split. Read when a context's kernel is first set up.
+// Electrostatics for a PME NonbondedForce (set_electrostatics or OPENMM_OPT_ELECTROSTATICS): 1 OpenMM's PME
+// parameters, 0 the prolate split.
 static std::atomic<int> ommElectrostatics{[] {
     const char* e = std::getenv("OPENMM_OPT_ELECTROSTATICS");
     return e && (std::string(e) == "pme" || std::string(e) == "PME") ? 1 : 0;
@@ -337,9 +275,7 @@ static bool ommHandles(ContextImpl& context, const Force& f) {
     return nb && ommStdEligible(*nb, context);
 }
 
-// ---- The kernels: the engine on CUDA. Elsewhere (Reference, CPU, OpenCL; OpenMM's minimizer switches to Reference when
-// forces are too large for mixed precision, e.g. a clashing start) OpenMM's NonbondedForce kernel with the same
-// parameters.
+// The engine on CUDA; OpenMM's NonbondedForce kernel on other platforms (including the minimizer's Reference fallback).
 class OmmNonbondedKernel : public KernelImpl {
 public:
     static std::string Name() { return "CalcOmmNonbonded"; }
@@ -402,9 +338,8 @@ public:
     // The step began at the last evaluation's reorder count.
     void stepTaken() override { if (seen) seen->stepAt[lastReorderCount & 1] = lastReorderCount; }
 private:
-    // Distinguishes a step from externally set positions (executeIn): OpenMM's reorder counter when the last two steps
-    // began, and whether it has since reordered the atoms or loaded a checkpoint (it calls its listeners for both, and
-    // owns them).
+    // Distinguishes a step from externally set positions: the reorder count when the last two steps began, and whether
+    // OpenMM has since reordered atoms or loaded a checkpoint. OpenMM owns the listener.
     struct Seen : ComputeContext::ReorderListener {
         int stepAt[2] = {-1, -1}; bool replaced = false;
         void execute() override { replaced = true; stepAt[0] = stepAt[1] = -1; }
@@ -412,8 +347,7 @@ private:
     Seen* seen = nullptr; int* jumpFlag = nullptr;   // jumpFlag is host-mapped
     bool atomsJumped(cudaStream_t st);
     void setup(ContextImpl& context);
-    // Base parameters as the force holds them (replaced by copyParametersToContext), the force's index of each
-    // exception in the engine's order (excOrder), and the global values last applied.
+    // Base parameters, the force's index of each exception in the engine's order, and the global values last applied.
     std::vector<double> q0, sig0, eps0, eqq0, esig0, eeps0; std::vector<int> excOrder; std::vector<double> applied;
     // Exception pairs as last given; updateParametersInContext may change them.
     std::vector<int> ei0, ej0; bool exceptionsChanged = false;
@@ -437,9 +371,8 @@ private:
     int n = 0, cap = 0, sinceSort = 0, nexcFree = 0, lastReorderCount = 0;
     bool rebuildNext = true, virtualSites = false;
     static inline const int RESORT = OMM_RESORT;
-    // An evaluation's kernels as CUDA graphs replayed on OpenMM's stream, to avoid per-kernel launch overhead: the
-    // ordinary evaluation and the rebuild, valid for the pointers and box they were captured with. One of each per part
-    // set (direct space, mesh, or both), since OpenMM's reciprocal-space force group can request them separately.
+    // Captured evaluations (ordinary and rebuild), one per part set (direct, mesh, both), valid for the pointers they
+    // were captured with.
     cudaGraphExec_t gStep[4] = {}, gRebuild[4] = {}; cudaStream_t sCap = nullptr;
     const void *capPos = nullptr, *capForce = nullptr, *capIndex = nullptr;
     void evaluate(cudaStream_t st, bool rebuild, bool energy, const void* pos, const float4* corr, const int* atomIndex,
@@ -452,15 +385,10 @@ private:
     cudaStream_t holdSt = nullptr; cudaEvent_t evHold = nullptr;   // evaluate: OpenMM's stream, held until the pairs
     // evaluate: what writing the forces into OpenMM's buffer waits for (the buffer's clearing, on OpenMM's stream).
     cudaEvent_t waitOut = nullptr;
-    // A context over several GPUs. OpenMM clears each device's force buffer on that device's own thread, which this
-    // force (called on the context's thread) must wait for before adding into the first device's buffer. The later sum
-    // of the devices' forces on that thread is ordered after this force's kernels on the same stream.
+    // A context over several GPUs: wait for OpenMM's work thread before adding into the first device's buffer.
     bool multiDevice = false;
-    // Non-periodic methods have no box (periodic = false). With a cutoff (CutoffNonPeriodic) the list works in an
-    // internal box. Every atom must stay inside its width less the cutoff, so no atom's image comes within the cutoff of
-    // another. The extent is tracked each evaluation (bbox; ext is host-mapped; extLimit), and the engine is rebuilt in
-    // a box sized to the atoms when a check finds them spreading toward the edge, or a rebuild finds the layout
-    // overflowing its slots.
+    // CutoffNonPeriodic lists in an internal box; atoms must stay within its width less the cutoff. The extent is
+    // tracked each evaluation (ext is host-mapped) and the engine is rebuilt in a larger box when atoms near the edge.
     bool periodic = true, internalBox = false;
     unsigned* bbox = nullptr;
     float *ext = nullptr, *extDev = nullptr, *extLimit = nullptr;
@@ -496,8 +424,6 @@ CalcOmmNonbondedKernel::~CalcOmmNonbondedKernel() {
                 cudaGraphExecDestroy(*g);
                 *g = nullptr;
             }   // no CK: a destructor must not throw
-    // This kernel's own buffers, streams and events; the engine's are freed with nb. OpenMM's context, current here,
-    // outlives them.
     for (void* p :
         {(void*)posq, (void*)oidx, (void*)qf, (void*)flags, (void*)posqD, (void*)qd, (void*)bbox, (void*)extLimit})
         if (p) cudaFree(p);
@@ -506,8 +432,7 @@ CalcOmmNonbondedKernel::~CalcOmmNonbondedKernel() {
     for (cudaEvent_t e : {evDyn, link.done, evHold}) if (e) cudaEventDestroy(e);
 }
 
-// Checks that exception and offset particle indices are within the System. OpenMM's NonbondedForce checks its own at
-// Context creation; the kernels read them unchecked.
+// Checks exception and offset indices, which the kernels read unchecked.
 static void checkIndices(const OmmNonbondedForce& f, int n) {
     if (f.ei.size() != f.ej.size())
         throw OpenMMException("openmm-opt: the exceptions' particle lists differ in length");
@@ -526,8 +451,7 @@ static void checkIndices(const OmmNonbondedForce& f, int n) {
 }
 
 void CalcOmmNonbondedKernel::initialize(const System& sys, const OmmNonbondedForce& f) {
-    // OPENMM_OPT_DEBUG_CTX=1 prints, at each stage of the engine's teardown and setup, the current CUDA context (vs.
-    // this OpenMM context's) and the runtime's last error to stderr.
+    // OPENMM_OPT_DEBUG_CTX=1 prints the current CUDA context and last error at each setup/teardown stage.
     if (std::getenv("OPENMM_OPT_DEBUG_CTX") && !omm::ctxProbe) {
         omm::ctxProbe = [](const char* where) {
             CUcontext cur = nullptr; cuCtxGetCurrent(&cur); const cudaError_t e = cudaPeekAtLastError();
@@ -542,7 +466,7 @@ void CalcOmmNonbondedKernel::initialize(const System& sys, const OmmNonbondedFor
     checkIndices(f, n);
     if (f.dispersionCorrection && f.usesPeriodicBoundaryConditions() && f.method != NonbondedForce::LJPME)
         dispCoef = NonbondedForceImpl::calcDispersionCorrection(sys, f.toNonbondedForce());
-    // Hold the parameters from the start, so an update before the first evaluation (which sets the engine up) is kept.
+    // Held now so an update before the first evaluation is kept.
     q0 = f.q;
     sig0 = f.sig;
     eps0 = f.eps;
@@ -555,8 +479,7 @@ void CalcOmmNonbondedKernel::initialize(const System& sys, const OmmNonbondedFor
     ej0 = f.ej;
 }
 
-// orderedBits maps a float to unsigned bits whose unsigned order matches the float order, so atomicMin / atomicMax work
-// on floats of either sign.
+// Maps a float to bits whose unsigned order matches the float order, for atomicMin / atomicMax.
 __device__ __forceinline__ unsigned orderedBits(float f) {
     const unsigned u = __float_as_uint(f);
     return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
@@ -570,18 +493,15 @@ struct ExtentArgs {
     volatile float* ext = nullptr;
     const float* limit = nullptr;
     int* fallback = nullptr;
-    // A position that is not finite, or further than sqrt(far2) from its list reference, sets *blown and is replaced
-    // by the reference (or the origin). Otherwise it would index past the engine's arrays and crash with a CUDA error,
-    // where OpenMM reports a NaN coordinate. fromSort: no list reference (a routine re-sort), so compare against the
-    // last re-sort's positions.
+    // A non-finite position, or one further than sqrt(far2) from its reference, sets *blown and is replaced by the
+    // reference (or the origin) so it cannot index past the arrays. fromSort: compare against the last re-sort.
     int* blown = nullptr;
     float far2 = 3e38f;
     bool fromSort = false;
 };
-// Copies OpenMM's positions (internal order, P = float4 or double4, plus mixed precision's correction) into system
-// order with charges. Given ref, it also finds atoms past their half skin since the list was built: up to cap are listed
-// for the overflow path (count in flags[1], indices from flags[2]); beyond that the relist flag (flags[0]) is set. It
-// also records the largest drift since the re-sort (driftBits, the searches' slack).
+// Copies OpenMM's positions (plus mixed precision's correction) into system order with charges. Given ref, lists atoms
+// past their half skin (count flags[1], indices from flags[2]) up to cap, beyond which it sets the relist flag
+// (flags[0]), and records the largest drift since the re-sort (driftBits).
 template <typename P>
 __global__ void ommIn(int n, const P* pos, const float4* corr, const int* atomIndex, const float* q, float4* out,
     const float4* ref, const float4* sortRef, const float* halfSkin, int cap, int* flags, unsigned* driftBits,
@@ -625,12 +545,9 @@ __global__ void ommIn(int n, const P* pos, const float4* corr, const int* atomIn
             const float ex = pq.x - s.x, ey = pq.y - s.y, ez = pq.z - s.z; drift = ex * ex + ey * ey + ez * ez;
         }
     }
-    // Bounding box of the atoms, for a non-periodic system's extent. The last block to finish computes the extent.
+    // Bounding box for a non-periodic system's extent; the last block publishes it and, past the limit, sets the
+    // all-pairs fallback.
     if (bbox) {
-        // The extent is published to the host (mapped memory; CalcOmmNonbondedKernel::outgrown rebuilds the engine in a
-        // bigger box) and compared with the box's limit, its width less the cutoff, beyond which an atom's image could
-        // come within the cutoff of another. Past the limit, this evaluation uses the all-pairs fallback
-        // (Nonbonded::fallback). The bounding box and block counter are reset for the next evaluation.
         for (int o = 16; o; o >>= 1)
             for (int c = 0; c < 3; c++) {
                 lo[c] = fminf(lo[c], __shfl_xor_sync(0xffffffffu, lo[c], o));
@@ -665,10 +582,8 @@ __global__ void ommIn(int n, const P* pos, const float4* corr, const int* atomIn
 __global__ void ommOrFlag(int* flags, const int* when) { if (*when) flags[0] = 1; }
 // Zeroes the flags for the next evaluation, as ommOut does, when the step kernel takes the forces (OmmLink's noOut).
 __global__ void ommZeroFlags(int* flags) { flags[0] = flags[1] = 0; }
-// Adds the slot forces into OpenMM's buffer: 64-bit fixed point (scale 2^32), x then y then z, each paddedNumAtoms long.
-// Threads run in OpenMM's order, so each does one gathered read and coalesced writes; ATOMIC is needed only when other
-// kernels write the buffer concurrently. Thread 0 also zeroes the next evaluation's relist flag and overflow count, since
-// everything that reads them has run, which avoids a separate memset node.
+// Adds the slot forces into OpenMM's buffer (fixed point, scale 2^32; x, y, z blocks of paddedNumAtoms). ATOMIC when
+// other kernels write it concurrently. Thread 0 also zeroes the relist flag and overflow count.
 template <bool ATOMIC, class F = float4>
 __global__ void ommOut(
     int n, const int* atomIndex, const int* slotOf, F* fslot, int padded, long long* force, int* flags) {
@@ -703,11 +618,8 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     exceptionsChanged = false; if (shared) shared->paramGeneration++;
     hs.n = n; hs.nexc = ei0.size(); hs.cutoff = force->cutoff; hs.tol = 0;
     periodic = force->usesPeriodicBoundaryConditions();
-    // CutoffNonPeriodic: a small system computes every pair within the cutoff directly (no list, no box), a large one
-    // uses the list in an internal box.
     const bool cnpAllPairs = force->method == NonbondedForce::CutoffNonPeriodic && n < CNP_ALLPAIRS_MAX;
     internalBox = force->method == NonbondedForce::CutoffNonPeriodic && !cnpAllPairs;
-    // The internal box is sized below.
     if (periodic) boxOf(context, hs.box, hs.boxOff); else for (int k = 0; k < 3; k++) hs.box[k] = 1;
     for (int k = 0; k < 3; k++) boxO[k] = hs.boxOff[k];
     std::vector<Vec3> pos; context.getPositions(pos);
@@ -743,8 +655,7 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     if (force->meshP > 0) prm.P = force->meshP;
     if (force->splitC > 0) prm.c = force->splitC;
     if (force->windowC1 > 0) prm.c1 = force->windowC1;   // manual mesh settings
-    // Double precision for a double context, or for an Ewald accuracy float cannot reach. The force arithmetic is then
-    // in double; the list stays in float.
+    // Double for a double context or an accuracy float cannot reach; the list stays in float.
     prm.dbl = cu.getUseDoublePrecision() || (force->ewaldLike() && tolNow < 1e-4);
     if (force->useSwitching) prm.switchDist = force->switchingDistance;
     prm.reactionField = force->method == NonbondedForce::CutoffPeriodic || internalBox;
@@ -759,10 +670,8 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
         prm.ljBeta = force->ljAlpha > 0 ? force->ljAlpha : ljpmeBeta(force->ewaldTolerance, force->cutoff);
         prm.ljShiftAtBeta = true;
     }
-    // OpenMM's PME (openmm_opt.set_electrostatics('pme')): alpha and mesh as OpenMM's kernel finds them
-    // (NonbondedForceImpl::calcPMEParameters on the force's settings and the System's default box, rounded to legal FFT
-    // sizes), order-5 B-spline window, one cutoff. Precision follows the context, as in OpenMM's kernel (the float
-    // kernels' split uses erff via splitAt), not the prolate tiers that switch to double below 1e-4.
+    // OpenMM's PME: alpha and mesh as NonbondedForceImpl::calcPMEParameters finds them, order-5 B-splines, precision
+    // as the context's.
     if (electrostatics < 0) electrostatics = ommElectrostatics.load();
     if (electrostatics == 1 && force->method == NonbondedForce::PME) {
         NonbondedForce pmeOf;
@@ -778,14 +687,9 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
         std::fprintf(stderr, "openmm-opt: PME, alpha %.5f /nm, mesh %dx%dx%d, %s precision\n", a, prm.pmeN[0],
             prm.pmeN[1], prm.pmeN[2], prm.dbl ? "double" : "float");
     }
-    // Split cutoff: Coulomb real space at rcC = 0.7 nm, Lennard-Jones at the force's own cutoff, and the mesh sized for
-    // rcC at the default tier's accuracy (P 6, c 10.5, c1 13). It computes the same Coulomb sum, split differently
-    // between real space and mesh, and is both more accurate and faster than a single cutoff. (P 5, c 13, c1 12 gives
-    // good forces but biases the mesh energy, so it is not used.)
-    // Enabled by default only where validated: cutoff >= 0.9 nm, the default accuracy tier (Ewald tolerance 4e-4 to
-    // 6e-4), and no manual mesh settings. Where it cannot apply (Nonbonded's splitApplies: no mesh, LJPME, the sorted
-    // layout, double precision) a single cutoff is used. For testing, OPENMM_OPT_SPLIT=rcC sets rcC for any tolerance
-    // from 4e-4 and any larger cutoff (mesh P 6, c 10.5, c1 13 unless set manually); OPENMM_OPT_SPLIT=0 disables it.
+    // Split cutoff: Coulomb real space at rcC = 0.7 nm, LJ at the force's cutoff, mesh sized for rcC. Default only
+    // where validated (cutoff >= 0.9 nm, tolerance 4e-4 to 6e-4, no manual mesh). OPENMM_OPT_SPLIT=rcC overrides; 0
+    // disables.
     const char* eSplit = std::getenv("OPENMM_OPT_SPLIT");
     const bool byHand = force->meshP > 0 || force->splitC > 0 || force->windowC1 > 0;
     const double rSplit =
@@ -797,8 +701,8 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
             if (!omm::splitApplies(prm)) prm.rcC = 0;
             else {
                 if (!byHand) { prm.P = 6; prm.c = 10.5; prm.c1 = 13; }
-                // List reach by role (Nonbonded's roles: a pair reaches the LJ cutoff only if both atoms have LJ).
-                // Disabled when a CustomNonbondedForce may read the engine's list for its own pairs at full reach.
+                // List reach by role (LJ cutoff only if both atoms have LJ); off when a CustomNonbondedForce may
+                // read the list.
                 bool customPairs = false;
                 for (int k = 0; k < system->getNumForces(); k++)
                     customPairs |= dynamic_cast<const CustomNonbondedForce*>(&system->getForce(k)) != nullptr;
@@ -810,16 +714,13 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
             }
         }
     }
-    // Cutoffs under 0.9 nm with a single cutoff: the default tier (P 5, c 9.99, c1 12) misses its tolerance there, so
-    // use the split's mesh setting (P 6, c 10.5, c1 13), which holds it. Applied only where validated: PME, the default
-    // tolerance window, float, no manual mesh settings.
+    // Under 0.9 nm with a single cutoff the default tier misses its tolerance, so use the split's mesh setting.
     if (prm.rcC == 0 && !byHand && !prm.pme && !prm.dbl && force->method == NonbondedForce::PME &&
         force->cutoff < 0.9 - 1e-9 && tolNow >= 4e-4 && tolNow <= 6e-4) {
         prm.P = 6; prm.c = 10.5; prm.c1 = 13;
     }
     const bool small = n < 50000, mid = n < 200000;
-    // Unset skins and overflow cap are chosen by system size and the current step size: atoms move further between
-    // rebuilds with a longer step, so skins are interpolated linearly between their 2 fs and 4 fs values.
+    // Unset skins are chosen by system size and interpolated between their 2 fs and 4 fs values.
     const double stepF = std::min(1.0, std::max(0.0, (context.getIntegrator().getStepSize() - 0.002) / 0.002));
     auto byStep = [&](double at2, double at4) { return at2 + stepF * (at4 - at2); };
     prm.skin = force->skin >= 0 ? force->skin
@@ -830,17 +731,15 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
                                   : (small ? byStep(0.17, 0.20)
                                             : mid ? byStep(0.12, 0.17)
                                                   : byStep(0.15, 0.20));
-    // With the split and reach by role, most pairs reach only rcC, so a wider skin costs the pair kernel little and the
-    // fewer rebuilds win.
+    // With reach by role most pairs reach only rcC, so a wider skin is cheap.
     if (prm.rcC > 0 && prm.roles) { if (force->skin < 0) prm.skin *= 1.25; if (force->skinH < 0) prm.skinH *= 1.25; }
     // Testing only: OPENMM_OPT_LIST="skin,skinH,cap" overrides the defaults (-1 keeps a default).
     double envSkin = -1, envSkinH = -1; int envCap = -1;
     if (const char* e = std::getenv("OPENMM_OPT_LIST")) std::sscanf(e, "%lf,%lf,%d", &envSkin, &envSkinH, &envCap);
     if (force->skin < 0 && envSkin >= 0) prm.skin = envSkin;
     if (force->skinH < 0 && envSkinH >= 0) prm.skinH = envSkinH;
-    // In a small box the list's reach (cutoff plus the larger skin) must be under half the width (OpenMM's own bound is
-    // the cutoff alone). Default skins are cut to fit, with 10% to spare for barostat compression; given skins that do
-    // not fit are refused.
+    // The cutoff plus the larger skin must be under half the box width. Default skins are cut to fit (10% spare for a
+    // barostat); given skins that do not fit are refused.
     if (periodic) {
         const double bx = hs.boxOff[0], cx = hs.boxOff[1], cy = hs.boxOff[2], A = hs.box[0], B = hs.box[1],
                      C = hs.box[2];
@@ -867,8 +766,8 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
         throw OpenMMException("openmm-opt: the overflow cap is at most " + std::to_string(omm::EXCAP));
     if (prm.allPairs) cap = 0;
     if (internalBox) {
-        // Internal box: each width is 1.5x the atoms' extent plus the cutoff plus 2 nm, and at least twice the cutoff
-        // plus skin (the list's own bound). Columns are at least 0.45 nm wide, few enough to fit the sort key's 4096.
+        // Internal box: 1.5x the extent plus the cutoff plus 2 nm, at least twice cutoff plus skin. Columns >= 0.45 nm
+        // and few enough for the sort key.
         double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
         for (int i = 0; i < n; i++)
             for (int k = 0; k < 3; k++) {
@@ -904,8 +803,7 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
             (float)(box[0] - force->cutoff), (float)(box[1] - force->cutoff), (float)(box[2] - force->cutoff)};
         CK(cudaMemcpy(extLimit, lim, 12, cudaMemcpyHostToDevice));
     }
-    // The device barostat needs a periodic box with room for the skins. A box squeezed until the skins must be cut to
-    // fit (setBox's fitSkins, on the host) is left to OpenMM's barostat.
+    // The device barostat needs a periodic box with room for the skins.
     link.baroOk = [this] {
         if (!periodic || nb->prm.allPairs || nb->sorted || nb->sharedConsts || multiDevice ||
             !force->includeDirectSpace || force->reciprocalGroup >= 0)
@@ -942,8 +840,6 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
         return true;
     };
     link.excFree = [this] { return nexcFree; }; link.sig = &sig0; link.eps = &eps0;
-    // The integrator steps directly (calling this force) so the engine can be rebuilt when atoms leave the internal
-    // box or updateParametersInContext changed the exception pairs.
     link.wantsDirect = [this] { return exceptionsChanged || (internalBox && wantsGrowth()); };
     hsMass = omm::HostSystem(); hsMass.n = n; hsMass.full = true; hsMass.mass = hs.mass;
     link.listOnly = [this](ContextImpl& c) {
@@ -975,8 +871,7 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
         CK(cudaMalloc(&flags, (2 + omm::EXCAP) * 4));
     }
     CK(cudaMemset(flags, 0, 8)); CK(cudaMemcpy(qf, q.data(), n * 4, cudaMemcpyHostToDevice));
-    // Record whether OpenMM's atom order is the identity. Setup runs outside any capture, so a graph captured before the
-    // first direct evaluation still finds it known (see evaluate).
+    // Record whether OpenMM's atom order is the identity (setup runs outside any capture).
     {
         std::vector<int> ix(n);
         CK(cudaMemcpy(
@@ -986,7 +881,6 @@ void CalcOmmNonbondedKernel::setup(ContextImpl& context) {
     if (prm.dbl) {
         if (!posqD) { CK(cudaMalloc(&posqD, n * sizeof(double4))); CK(cudaMalloc(&qd, n * 8)); }
         CK(cudaMemcpy(qd, q0.data(), n * 8, cudaMemcpyHostToDevice)); nb->sysPosD = posqD;
-    // Rebuilt in float: free the double copies.
     } else if (posqD) { cudaFree(posqD); cudaFree(qd); posqD = nullptr; qd = nullptr; }
     nb->sysPos = posq;   // positions for the all-pairs fallback, written by ommIn
     if (!force->globalNames.empty()) applyParameters(context, (cudaStream_t)cu.getCurrentStream());
@@ -998,11 +892,8 @@ bool CalcOmmNonbondedKernel::parametersCurrent(ContextImpl& context) {
         if (context.getParameter(force->globalNames[g]) != applied[g]) return false;
     return true;
 }
-// Applies the parameters at the context's global values (OpenMM's offsets: base + value * scale for each particle's and
-// exception's charge, sigma and epsilon) to the engine and the charge arrays, updating the engine's self and background
-// energies. The dispersion correction is not updated here: like OpenMM, it stays at the parameters the context was
-// created with through Context.setParameter, and is recomputed on updateParametersInContext (initialize,
-// copyParametersToContext).
+// Applies the parameter offsets at the context's global values. As in OpenMM, the dispersion correction is not updated
+// by setParameter, only by updateParametersInContext.
 void CalcOmmNonbondedKernel::applyParameters(ContextImpl& context, cudaStream_t st) {
     const size_t ng = force->globalNames.size(); applied.resize(ng);
     for (size_t g = 0; g < ng; g++) applied[g] = context.getParameter(force->globalNames[g]);
@@ -1031,10 +922,8 @@ void CalcOmmNonbondedKernel::applyParameters(ContextImpl& context, cudaStream_t 
     nb->setParameters(q, sg, ep, xq, xs, xe, st);   // synchronises st, so qfh has been read before it goes out of scope
     if (shared) shared->paramGeneration++;
 }
-// Implements NonbondedForce::updateParametersInContext: same particles and offset targets, new values, applied
-// immediately (the integrator's graphs read them from the device without calling the force). Unlike OpenMM's kernel, it
-// also accepts exceptions added, removed or moved to other particles; the engine is then rebuilt at the next evaluation,
-// since its exclusions are part of its layout.
+// NonbondedForce::updateParametersInContext, applied immediately. Unlike OpenMM it accepts changed exception pairs; the
+// engine is then rebuilt at the next evaluation.
 void CalcOmmNonbondedKernel::copyParametersIn(ContextImpl& context, const OmmNonbondedForce& f) {
     if ((int)f.q.size() != n)
         throw OpenMMException("openmm-opt: updateParametersInContext cannot change the number of particles (" +
@@ -1064,20 +953,17 @@ void CalcOmmNonbondedKernel::copyParametersIn(ContextImpl& context, const OmmNon
     eeps0 = f.eeps;
     pOff = f.particleOffsets;
     eOff = f.exceptionOffsets;
-    // Changed pairs make the integrator drop its graphs and take the next step directly.
     if (pairs) { ei0 = f.ei; ej0 = f.ej; exceptionsChanged = true; if (shared) shared->generation++; }
     if (force->dispersionCorrection && force->usesPeriodicBoundaryConditions() &&
         force->method != NonbondedForce::LJPME)
         dispCoef = NonbondedForceImpl::calcDispersionCorrection(*system, f.toNonbondedForce());
-    // Not set up yet, or new pairs: the next evaluation builds the engine with them.
     if (!nb || exceptionsChanged) return;
     if (multiDevice) cu.getWorkThread().flush();
     // The selector pops the context on an exception too.
     { ContextSelector selector(cu); applyParameters(context, (cudaStream_t)cu.getCurrentStream()); }
 }
 
-// Issues an evaluation's kernels on st (or captures them from it): positions in, list maintenance (rebuild, or relist
-// past the cap, with overflow atoms computed directly), and forces out into OpenMM's buffer.
+// Issues an evaluation's kernels on st: positions in, list maintenance, forces out.
 void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy, const void* pos, const float4* corr,
     const int* atomIndex, long long* force, int capNow, bool atomicOut, int parts,
     const std::function<void(cudaStream_t)>* beforeOut) {
@@ -1098,19 +984,12 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
         double w = std::min({nb->width(0), nb->width(1), nb->width(2)});
         X.far2 = (float)(0.25 * w * w);
     }   // no stable atom moves half the box from its reference; a blown-up one does at once
-    // A rebuild after a jump (rebuildChecked) has no reference to compare with, and neither does a re-sort after OpenMM
-    // reordered its atoms, which wraps molecules by whole boxes.
+    // No reference after a jump or after OpenMM reordered (and rewrapped) its atoms.
     X.fromSort = rebuild && !cu.getAtomsWereReordered();
-    if (nb->prm.allPairs) {   // All pairs: no slots and no list. The pair and exception kernels add into OpenMM's
-                              // buffer directly at each atom's OpenMM index, so there is no ommOut.
-        // When OpenMM's atoms are in system order, positions are read in place (charges separately), skipping ommIn.
-        // OpenMM reorders atoms only when its own nonbonded utilities use a cutoff (ComputeContext::reorderAtoms),
-        // which a non-periodic system whose only nonbonded force is this one does not have. Then the order, checked
-        // once on the host outside a capture, holds in every later graph (OpenMM's integrator captures its steps too).
-        // With such a cutoff, the order is checked at each reorder and this path is never captured, since a graph
-        // replayed across a reorder would read the old order.
-        // Because these kernels add into OpenMM's buffer as they go, inside a capture they must wait for the buffer's
-        // clearing on OpenMM's stream (waitOut). Otherwise a clear landing after them would wipe forces already added.
+    if (nb->prm.allPairs) {   // no slots or list; kernels add into OpenMM's buffer directly, so no ommOut
+        // In system order, positions are read in place, skipping ommIn. OpenMM reorders only when its nonbonded
+        // utilities use a cutoff; then the order is rechecked at each reorder and never captured.
+        // Must wait for the buffer's clearing (waitOut), or a later clear would wipe forces already added.
         if (waitOut) CK(cudaStreamWaitEvent(st, waitOut, 0));
         cudaStreamCaptureStatus cs; CK(cudaStreamIsCapturing(st, &cs));
         const bool canReorder = cu.getNonbondedUtilities().getUseCutoff();
@@ -1139,16 +1018,14 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
             energy, st, posq, posqD, omm::FixedOut{(unsigned long long*)force, oidx, cu.getPaddedNumAtoms()});
         return;
     }
-    // holdSt: OpenMM's stream is held until the pair kernel is next. Otherwise its bonded kernels, started with the step,
-    // compete with the position gather and relist ahead of the pairs and delay them; held, they run beside the pairs.
+    // holdSt: OpenMM's stream is held until the pair kernel so its bonded kernels run beside the pairs.
     auto release = [&](cudaStream_t s1) {
         if (holdSt) {
             CK(cudaEventRecord(evHold, s1));
             CK(cudaStreamWaitEvent(holdSt, evHold, 0));
         }
     };
-    // posIn: the previous step kernel already handed in the positions (OmmNextIn). A rebuild reads them again; it has no
-    // reference, so nothing is counted twice.
+    // posIn: the step kernel already handed in the positions (OmmNextIn). A rebuild reads them again.
     const bool handed = link.posIn && !rebuild; link.posIn = false;
     if (handed) {
     } else if (cu.getUseDoublePrecision())
@@ -1157,9 +1034,7 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
     else
         ommIn<float4><<<G, 256, 0, st>>>(n, (const float4*)pos, corr, atomIndex, qf, posq, ref, nb->sortRef,
             nb->halfSkin, capNow, flags, nb->driftBits, X, posqD, qd);
-    // gatherAndClear zeroes the slot forces, the mesh and the list kernels' counters in the gather rather than with
-    // memset nodes. A new layout that does not fit is not taken; the old layout's lists are relisted from the current
-    // positions instead.
+    // A new layout that does not fit is not taken; the old one is relisted instead.
     if (rebuild) {
         nb->rebuild(posq, st); nb->gatherAndClear(posq, nullptr, 0, st);
         nb->beforePairs = [&](cudaStream_t s1) { nb->relistIfNotTaken(posq, s1); release(s1); };
@@ -1197,8 +1072,6 @@ void CalcOmmNonbondedKernel::evaluate(cudaStream_t st, bool rebuild, bool energy
     else ommOut<false><<<G, 256, 0, st>>>(n, atomIndex, nb->inv, nb->fslot, cu.getPaddedNumAtoms(), force, flags);
 }
 
-// Whether the current positions have outgrown the internal box (extent beyond its width less the cutoff and slack) or
-// the engine's slots (column layout no longer fits).
 bool CalcOmmNonbondedKernel::outgrown(ContextImpl& context) {
     std::vector<Vec3> p; context.getPositions(p);
     std::vector<double> x(3 * (size_t)n); double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
@@ -1211,10 +1084,8 @@ bool CalcOmmNonbondedKernel::outgrown(ContextImpl& context) {
     for (int k = 0; k < 3; k++) if (hi[k] - lo[k] > box[k] - force->cutoff - GROW_SLACK) return true;
     return !nb->layoutFits(x);
 }
-// The accuracy a force asks for, in a box of these widths: its Ewald tolerance, or, when PME parameters are given
-// (setPMEParameters), the accuracy they imply by inverting OpenMM's rules (alpha = sqrt(-ln(2 tol)) / rc and a grid of
-// 2 alpha L / (3 tol^(1/5)) points per axis, from NonbondedForceImpl::calcPMEParameters), taking the coarser of the
-// two. The engine uses its own split, so the parameters only say how accurate, not how.
+// The accuracy a force asks for: its Ewald tolerance, or the accuracy given PME parameters imply by inverting
+// NonbondedForceImpl::calcPMEParameters (the coarser of alpha's and the grid's).
 static double impliedTolerance(const OmmNonbondedForce& f, const double* box) {
     if (f.pmeAlpha <= 0 ||
         !(f.method == NonbondedForce::PME || f.method == NonbondedForce::Ewald || f.method == NonbondedForce::LJPME))
@@ -1228,9 +1099,7 @@ static double impliedTolerance(const OmmNonbondedForce& f, const double* box) {
 static constexpr double OMM_REACH = 1e-7;   // the finest accuracy the engine reaches (in double precision)
 double CalcOmmNonbondedKernel::givenAccuracy(const double* box) const {
     const double tol = impliedTolerance(*force, box);
-    // A tolerance beyond reach at setup sends the force to OpenMM's kernel from the start
-    // (OmmNonbondedForceImpl::initialize). This only catches a box squeezed since by a barostat, since the kernel cannot
-    // be swapped mid-run.
+    // Beyond reach at setup goes to OpenMM's kernel; this catches a box squeezed since by a barostat.
     if ((force->method == NonbondedForce::PME || force->method == NonbondedForce::Ewald ||
             force->method == NonbondedForce::LJPME) &&
         tol < OMM_REACH)
@@ -1241,8 +1110,8 @@ double CalcOmmNonbondedKernel::givenAccuracy(const double* box) const {
             " relative; omm's reach ~1e-7 at best - leave them to be chosen (setPMEParameters(0, 0, 0, 0)) and set the Ewald error tolerance to 1e-7 or looser");
     return tol;
 }
-// Whether any atom is more than 0.1 nm (further than a step moves it) from where the engine last had it, or a quarter of
-// the box from where it was sorted (half the box is treated as a blown-up run by ommIn). Synchronises the stream.
+// Whether any atom is more than 0.1 nm from where the engine last had it, or a quarter box from where it was sorted.
+// Synchronises the stream.
 template <typename P>
 __global__ void ommJumped(
     int n, const P* pos, const int* atomIndex, const float4* last, const float4* sortRef, float quarter, int* jumped) {
@@ -1302,7 +1171,7 @@ void CalcOmmNonbondedKernel::rebuildChecked(ContextImpl& context, cudaStream_t s
         int a = 0; CK(cudaMemcpy(&a, nb->ovf, 4, cudaMemcpyDeviceToHost));
         const bool layout = (a >= 200000 && a < 300000) || (a >= 500000 && a < 600000);
         if (!layout) { rebuildNext = false; return; }
-        // A non-finite position overflowing the layout is reported as an instability rather than rebuilding for it.
+        // A non-finite position is reported as an instability rather than rebuilt for.
         { int z = 0; CK(cudaMemcpy(&z, nb->blown, 4, cudaMemcpyDeviceToHost)); if (z) nb->checkFlags("OpenMM plugin"); }
         // Still overflowing after two rebuilds: report it (growOnOverflow would clear the flag and loop).
         if (attempt == 2) { nb->growOnOverflow = false; nb->checkFlags("OpenMM plugin"); }
@@ -1312,8 +1181,7 @@ void CalcOmmNonbondedKernel::rebuildChecked(ContextImpl& context, cudaStream_t s
 double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForces, bool includeEnergy,
     bool includeDirect, bool includeReciprocal, bool listOnly) {
     const int parts = (includeDirect ? 1 : 0) | (includeReciprocal ? 2 : 0);
-    // listOnly: bring the list up to date with the current box and positions without computing forces (after a
-    // rejected barostat move).
+    // listOnly: update the list without computing forces.
     if (!parts && !listOnly) return 0;
     if (shared) shared->evalsSinceStep++;
     if (multiDevice) cu.getWorkThread().flush();
@@ -1340,18 +1208,13 @@ double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForce
             setup(context);
     } else {
     double b[3], o[3]; boxOf(context, b, o);
-    // A new box (barostat move): its constants are written on OpenMM's stream and read at run time, so the graphs stay
-    // valid. The list must be rebuilt: an atom's slot is offset from it by whole box vectors, so a new box moves imaged
-    // atoms relative to the rest, and a kept list would miss pairs across the box faces.
+    // A new box keeps the graphs valid but needs a rebuild: slots are offset by whole box vectors.
     if (b[0] != box[0] || b[1] != box[1] || b[2] != box[2] || o[0] != boxO[0] || o[1] != boxO[1] || o[2] != boxO[2]) {
         nb->setBox(b, st, o); for (int k = 0; k < 3; k++) { box[k] = b[k]; boxO[k] = o[k]; } rebuildNext = true;
     }
     }
-    // Externally set positions (Context.setPositions, setState: a replica swap, a distant configuration) are visible to
-    // a force only through OpenMM's reorder counter, which a step advances by one and setPositions by one more. If it
-    // advanced by more than one since the last evaluation, the list is rebuilt rather than relisted from atoms that may
-    // be anywhere. An evaluation between steps (getState) sees it unchanged and needs nothing. If it advanced by one
-    // with no step begun at the previous count, or a checkpoint was loaded, the positions themselves are checked.
+    // Externally set positions show only in OpenMM's reorder counter (a step advances it by one, setPositions by one
+    // more). More than one: rebuild. One with no step begun, or a checkpoint loaded: check the positions.
     { const int rc = cu.getStepsSinceReorder(), last = lastReorderCount;
       if (rc != last && rc != last + 1) rebuildNext = true;
       else if (!rebuildNext && (seen->replaced || (rc != last && seen->stepAt[last & 1] != last)))
@@ -1369,22 +1232,15 @@ double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForce
         capIndex = atomIndex;
         seenGeneration = shared->generation;
     }
-    // Lists grown at a check were freed and reallocated: rebuild in the new room, and make every graph holding the old
-    // lists (including the integrator's) re-capture.
+    // Lists were reallocated: rebuild and make every graph re-capture.
     if (nb->listsStale) { rebuildNext = true; dropGraphs(); shared->generation++; seenGeneration = shared->generation; }
-    // Routine re-sorts happen only on direct calls, outside the integrator's graphs: inside a graph nothing could detect
-    // a layout outgrowing its room, and relists maintain the list without one.
     const bool capturing = [&] {
         cudaStreamCaptureStatus cs;
         CK(cudaStreamIsCapturing(st, &cs));
         return cs != cudaStreamCaptureStatusNone;
     }();
     bool rebuild = rebuildNext || cu.getAtomsWereReordered() || (++sinceSort >= RESORT);
-    // Before a rebuild after a jump, outside a capture (externally set positions may be anywhere), check a non-periodic
-    // system's positions against its box and its layout's slots, and rebuild the engine if they exceed either. This is
-    // done only after a jump because it downloads every position, which is too costly on every routine re-sort. Routine
-    // re-sorts rely on the device's own checks: the extent each evaluation (wantsGrowth), and rejecting a layout that
-    // does not fit (layoutCommit).
+    // After a jump, check an internal box against the positions on the host (too costly for routine re-sorts).
     if (internalBox && rebuild && rebuildNext &&
         [&] {
             cudaStreamCaptureStatus cs;
@@ -1397,11 +1253,7 @@ double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForce
     }
     const bool jumped = rebuildNext;   // box changed, positions set externally, or engine rebuilt
     if (rebuild) { rebuildNext = false; sinceSort = 0; }
-    // A rebuild after a jump is launched and checked before the forces. If the layout overflows (a column or the slots
-    // too full because atoms crowded or spread since setup), the engine is rebuilt for the current positions, so no
-    // evaluation uses a layout missing atoms. A routine re-sort in the same box need not wait: a layout that does not
-    // fit is not taken, the old one is relisted (layoutCommit), and the engine is rebuilt at the next check. After a
-    // jump the old layout is no guide, so the check happens here.
+    // After a jump, rebuild and check the layout before the forces, since the old layout is no guide.
     if (rebuild && !capturing && jumped) {
         rebuildChecked(context, st);
         rebuild = false;
@@ -1409,8 +1261,7 @@ double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForce
     }
     double energy = 0;
     if (includeEnergy || !includeForces) {
-        // Energy is requested rarely (reports, barostat moves), so launch directly with no overflow atoms (the
-        // overflow path computes no energy): the list is relisted at the first atom past its half skin.
+        // Energy: launched directly with no overflow atoms, since the overflow path computes no energy.
         evaluate(st, rebuild, includeEnergy, pos, corr, atomIndex, force, 0, false, parts);
         if (!includeForces) { /* the forces went into the buffer too; OpenMM clears it before the next force evaluation
                                */
@@ -1430,11 +1281,8 @@ double CalcOmmNonbondedKernel::executeIn(ContextImpl& context, bool includeForce
                    CK(cudaStreamIsCapturing(st, &cs));
                    return cs != cudaStreamCaptureStatusNone;
                }()) {
-        // Inside a capture (the integrator recording a run of steps as one graph), the kernels go into that graph
-        // directly, since an instantiated graph cannot be launched into a capturing stream. They fork onto their own
-        // stream only without virtual sites (OpenMM moves a site's force onto its atoms at the end of the evaluation, on
-        // its stream, which must see this force's share) and without another engine force in the context (the two
-        // share the device's constants); otherwise they run on OpenMM's stream.
+        // Inside the integrator's capture the kernels go into its graph. They fork onto their own stream unless there
+        // are virtual sites or another engine force (shared constants).
         if (link.beforeOut && shared->dynamicsOnly && parts != 3)
             throw OpenMMException(
                 "openmm-opt: a barostat's move on the device needs the force whole in the integration's force groups");
@@ -1496,8 +1344,7 @@ public:
     explicit OmmNonbondedForceImpl(const OmmNonbondedForce& owner) : owner(owner) {}
     using ForceImpl::updateContextState;   // newer OpenMM has a second overload; keep it visible
     void initialize(ContextImpl& context) override {
-        // An accuracy beyond reach (a tolerance under 1e-7, or given PME parameters implying one) is computed by
-        // OpenMM's NonbondedForce kernel, as on platforms other than CUDA, and the reason is reported.
+        // An accuracy beyond reach goes to OpenMM's NonbondedForce kernel.
         if (context.getPlatform().getName() == "CUDA" &&
             (owner.method == NonbondedForce::PME || owner.method == NonbondedForce::Ewald ||
                 owner.method == NonbondedForce::LJPME)) {
@@ -1565,8 +1412,7 @@ void OmmNonbondedForce::updateContextsForce(Context& context) const {
         throw OpenMMException(
             "openmm-opt: cannot tell which of the context's openmm-opt forces to update: pass the object that one of them was made from, and don't copy the System after converting");
     OmmNonbondedForceImpl* impl = (all.size() == 1 ? all : mine)[0]; impl->updateParametersInContext(ci, *this);
-    // Also update the System's force, as a NonbondedForce's own changes would be, since Context::reinitialize, new
-    // contexts and the System's XML start from it. Other contexts keep their own values, as in OpenMM.
+    // Also update the System's force, which reinitialize, new contexts and XML start from.
     OmmNonbondedForce& f = const_cast<OmmNonbondedForce&>(impl->getOwner()); std::lock_guard<std::mutex> l(ommSharedMu);
     f.q = q; f.sig = sig; f.eps = eps; f.ei = ei; f.ej = ej; f.eqq = eqq; f.esig = esig; f.eeps = eeps;
     if (f.globalNames == globalNames) {
@@ -1580,7 +1426,6 @@ void OmmNonbondedForce::updateParametersInContext(Context& context) {
         .updateParametersInContext(getContextImpl(context), *this);
 }
 
-// ---- the factory and the proxy
 KernelImpl* createIntegrator(std::string name, const Platform& platform, CudaContext& cu);   // OmmIntegrator.cuh
 KernelImpl* createBarostat(std::string name, const Platform& platform, CudaContext& cu);     // OmmBarostat.cuh
 // OmmGB.cuh
@@ -1591,11 +1436,8 @@ KernelImpl* createStdNonbonded(std::string name, const Platform& platform, Conte
 #ifdef OMMOPT_HOOKS
 KernelImpl* createStdIntegrator(std::string name, const Platform& platform, ContextImpl& context);  // OmmStd.cuh
 #endif
-// Whether this library's GPU code loads on a context's GPU: "" if it does, otherwise why not (no machine code or PTX for
-// the GPU's architecture, or a driver too old for the PTX). Checked before any engine kernel is created, so such a GPU
-// gets OpenMM's kernels in the same context. Throwing during Context construction would leak its CUDA context (OpenMM
-// frees it in ~ContextImpl, which a throwing constructor never reaches), and on an exclusive-process GPU every later
-// Context in the process would find no device. Checked once per device and reported once on stderr.
+// "" if this build's GPU code loads on the context's GPU, otherwise why not. Such a GPU gets OpenMM's kernels instead
+// of a throw, which would leak the CUDA context. Checked once per device.
 __global__ void ommProbeKernel() {}
 static std::string ommNoGpuCode(CudaContext& cu) {
     static std::mutex m; static std::map<int, std::string> seen;
@@ -1629,8 +1471,7 @@ class OmmKernelFactory : public KernelFactory {
 public:
     KernelImpl* createKernelImpl(std::string name, const Platform& platform, ContextImpl& context) const override {
         auto& data = *static_cast<CudaPlatform::PlatformData*>(context.getPlatformData());
-        // On a GPU this build has no code for, every kernel is OpenMM's, and the engine's integrator falls back to
-        // OpenMM's LangevinMiddleIntegrator kernel (OmmLangevinMiddleIntegrator::initialize).
+        // On a GPU this build has no code for, every kernel is OpenMM's.
         { const std::string noCode = ommNoGpuCode(*data.contexts[0]);
           if (!noCode.empty()) {
               if (name == ApplyMonteCarloBarostatKernel::Name())
@@ -1639,8 +1480,7 @@ public:
               if (name == "IntegrateOmmLangevinMiddle") throw OmmNotNative(noCode);
               return CudaKernelFactory().createKernelImpl(name, platform, context);
           } }
-        // Drop-in: OpenMM's own NonbondedForce and LangevinMiddleIntegrator, computed by the engine where it can
-        // (OmmStd.cuh).
+        // Drop-in: OpenMM's own NonbondedForce and LangevinMiddleIntegrator (OmmStd.cuh).
         if (name == CalcNonbondedForceKernel::Name()) return createStdNonbonded(name, platform, context);
 #ifdef OMMOPT_HOOKS
         if (name == IntegrateLangevinMiddleStepKernel::Name()) return createStdIntegrator(name, platform, context);
@@ -1662,8 +1502,7 @@ public:
             if (!omm || data.contexts.size() != 1) return CudaKernelFactory().createKernelImpl(name, platform, context);
             return createCustomGB(name, platform, *data.contexts[0], context);
         }
-        // The same rule, and additionally the engine's integrator must be in use: OpenMM's hand-written GBSAOBC kernel
-        // is faster than the generic CustomGB kernels, which pay off only when the step stays in the integrator's graphs.
+        // Also needs the engine's integrator: otherwise OpenMM's GBSAOBC kernel is faster.
         if (name == CalcGBSAOBCForceKernel::Name()) {
             bool omm = false;
             for (int i = 0; i < context.getSystem().getNumForces(); i++)
@@ -1673,8 +1512,7 @@ public:
                 return CudaKernelFactory().createKernelImpl(name, platform, context);
             return createGBSAOBC(name, platform, *data.contexts[0], context);
         }
-        // A context over several GPUs (DeviceIndex "0,1"): the engine's force runs on the first, whose force buffer
-        // OpenMM sums the others into. The engine's integrator supports one GPU only.
+        // Over several GPUs the force runs on the first; the engine's integrator supports one GPU only.
         if (name == OmmNonbondedKernel::Name())
             return new CalcOmmNonbondedKernel(name, platform, *data.contexts[0], data.contexts.size() > 1);
         if (data.contexts.size() != 1)
@@ -1691,8 +1529,7 @@ public:
         throw OpenMMException("openmm-opt: no kernel " + name + " on the " + platform.getName() + " platform");
     }
 };
-// Serialized as the NonbondedForce it replaces, under its own type, with the engine's settings alongside. Python creates
-// one by serializing a NonbondedForce and renaming its type (omm_openmm.py), so no wrapper build is needed.
+// Serialized as the NonbondedForce it replaces, under its own type, with the engine's settings alongside.
 class OmmNonbondedForceProxy : public SerializationProxy {
 public:
     OmmNonbondedForceProxy() : SerializationProxy("OmmNonbondedForce") {}
@@ -1706,9 +1543,7 @@ public:
         node.setIntProperty("ommP", f.meshP).setDoubleProperty("ommC", f.splitC).setDoubleProperty("ommC1", f.windowC1);
     }
     void* deserialize(const SerializationNode& node) const override {
-        // ommFrom: the address of a NonbondedForce in this process, with the node carrying only the engine's settings.
-        // omm_openmm.NonbondedForce uses it to avoid an XML round trip, which is slow for large systems. A serialized
-        // OmmNonbondedForce never has it, since serialize writes the whole force.
+        // ommFrom: the address of a NonbondedForce in this process (avoids an XML round trip).
         OmmNonbondedForce* f;
         if (node.hasProperty("ommFrom"))
             f = new OmmNonbondedForce(
@@ -1772,9 +1607,8 @@ extern "C" OPENMM_EXPORT int ommBarostatState(void* context, double* out, char* 
         return i && i->barostatState(out) ? 0 : 2;
     } catch (std::exception& e) { snprintf(err, errLen, "%s", e.what()); return 1; }
 }
-// Sets or gets the engine's LangevinMiddle integrator's temperature (what 0, K), friction (what 1, 1/ps) or random seed
-// (what 2), for Python's setTemperature/getTemperature etc. Returns 0, 2 when the integrator is not the engine's, or 1
-// with the exception's message in err. A change takes effect at the next step (executeIn), as in OpenMM's integrator.
+// Sets or gets the engine integrator's temperature (what 0, K), friction (1, 1/ps) or seed (2). Returns 0, 2 when the
+// integrator is not the engine's, or 1 with the message in err.
 extern "C" OPENMM_EXPORT int ommIntegratorSet(void* integrator, int what, double value, char* err, int errLen) {
     try {
         auto* i = dynamic_cast<OmmPlugin::OmmLangevinMiddleIntegrator*>(static_cast<Integrator*>(integrator));
@@ -1840,8 +1674,7 @@ extern "C" OPENMM_EXPORT void registerKernelFactories() {
             // OmmGB.cuh
             p.registerKernelFactory(CalcCustomGBForceKernel::Name(), new OmmKernelFactory());
             p.registerKernelFactory(CalcGBSAOBCForceKernel::Name(), new OmmKernelFactory());
-            // Drop-in: OpenMM's own NonbondedForce and LangevinMiddleIntegrator (OmmStd.cuh). These replace the CUDA
-            // platform's factories, which are registered before any plugin's registerKernelFactories runs.
+            // Drop-in (OmmStd.cuh): replaces the CUDA platform's own factories.
             p.registerKernelFactory(CalcNonbondedForceKernel::Name(), new OmmKernelFactory());
 #ifdef OMMOPT_HOOKS
             p.registerKernelFactory(IntegrateLangevinMiddleStepKernel::Name(), new OmmKernelFactory());

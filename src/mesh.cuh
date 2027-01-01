@@ -30,10 +30,9 @@ __constant__ MeshConsts MC;
 constexpr int NWIND = 21;
 struct MeshConstsD { int n[3], P; double tm[6]; double win[NWIND], dwin[NWIND]; int pme; };
 __constant__ MeshConstsD MCD;
-// OpenMM's PME window: the order-5 cardinal B-spline weights and their derivatives at fractional offset u, using
-// OpenMM's recursion (Essmann et al. 1995). OpenMM weights point floor(t) + a by w[a]; here it is point
-// floor(t) - 2 + a. On a periodic mesh this relabelling gives the same sum, and it puts the window's footprint where
-// the prolate window's falls, which the spread's tiles are sized for.
+// OpenMM's PME window: order-5 cardinal B-spline weights and derivatives at fractional offset u (OpenMM's recursion,
+// Essmann et al. 1995). Point floor(t) - 2 + a gets w[a] (OpenMM uses floor(t) + a): the same sum on a periodic mesh,
+// with the footprint where the prolate window's falls, which the spread's tiles are sized for.
 template <class R>
 __device__ __forceinline__ void bspline5(R u, R* w, R* dw) {
     R d[5]; d[4] = 0; d[1] = u; d[0] = 1 - u;
@@ -183,21 +182,17 @@ __device__ __forceinline__ int wrapIndex(int m, int k) {
     return m;
 }
 
-// Spreading through a shared-memory tile. Each block takes a CG x CG group of columns over the mesh's whole height
-// (or one z slab of it, see S below). Each atom's window is computed once, its P^3 products are added into the tile in
-// shared memory with one thread per (atom, x-y line), and the tile is added into the mesh once with z contiguous
-// (coalesced). Atoms are staged SPCH at a time.
+// Spreading through a shared-memory tile: each block takes a CG x CG group of columns over the mesh's height (or one
+// z slab, see S), adds each atom's P^3 products into the tile with one thread per (atom, x-y line), then adds the tile
+// into the mesh with z contiguous. Atoms are staged SPCH at a time.
 constexpr int SPCH = 96;
-// The tile is accumulated in fixed point with scale 2^22 (a cell holds up to +-512 e), because shared-memory float
-// atomics are a compare-and-swap loop on sm_80.
+// Fixed-point tile (scale 2^22, +-512 e per cell): shared-memory float atomics are a CAS loop on sm_80.
 constexpr float TILE_FIX = 4194304.f;
-// ONE is used for a small mesh (fewer than two tiles per SM, so shared memory does not limit occupancy). The first SPCH1
-// atoms' windows are computed during the pass that finds the tile's corner and staged with absolute starts (the corner
-// is not known yet). A column of up to SPCH1 atoms is then read once and spread in one round.
+// ONE, for a small mesh (under two tiles per SM): the first SPCH1 atoms' windows are staged during the corner pass with
+// absolute starts, and a column of up to SPCH1 atoms is spread in one round.
 constexpr int SPCH1 = 256;
-// Slab marks (S > 1): each slot gets one bit for every z slab its atom's window meets (computed with windowAxis's own
-// start, so it is exact; an empty slot gets 0). They are built each step before the tiles, so a slab's block reads
-// only its marked slots instead of its whole column.
+// Slab marks (S > 1): each slot gets a bit for every z slab its atom's window meets (0 if empty), so a slab's block
+// reads only its marked slots.
 template <int P>
 __global__ void slabMarks(int nslots, const float4* spos, const int* slotAtom, int H, unsigned char* mark) {
     const int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= nslots) return;
@@ -380,9 +375,8 @@ __global__ void __launch_bounds__(256)
     }
 }
 
-// Spreads every slot's atom straight into the mesh, one thread per atom with global atomics. Used when the tile would
-// not fit in shared memory (a box tall in mesh points) or the box has been reshaped past the tile set up for it.
-// Slower than the tiles, but gives the same sum.
+// Spreads every slot's atom straight into the mesh with global atomics (same sum, slower). Used when the tile would
+// not fit in shared memory or the box has been reshaped past the tile set up for it.
 template <int P>
 __global__ void spreadDirect(int nslots, const float4* spos, const int* slotAtom, float* grid, const float* wt) {
     const int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= nslots || slotAtom[s] < 0) return;

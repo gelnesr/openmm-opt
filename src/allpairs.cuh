@@ -1,16 +1,10 @@
-// All-pairs nonbonded forces with no periodic images. Without CUT this is OpenMM's NoCutoff: Coulomb qq/r plus
-// Lennard-Jones with Lorentz-Berthelot mixing over every pair except the exceptions, whose terms come from the
-// exception kernel in shortrange.cuh. With CUT it is CutoffNonPeriodic: pairs within the cutoff, with the reaction
-// field polynomial and the LJ switch. The neighbour-list kernel (groupForcesT, FB) also uses this body as a fallback
-// when the atoms spread past the list's internal box.
-//
-// Atoms are in system order, 32 to a tile, and each warp takes a tile pair (ti <= tj). Lane l holds atom i = 32 ti + l;
-// the j tile sits in shared memory and lane l reads atom (l + k) & 31 at step k. The j forces rotate round the warp by
-// one shuffle per step, so after 32 steps each is back in its own lane. A diagonal tile takes each pair once.
-// Excluded pairs (every exception) are masked inside the tile rather than computed and subtracted, because a bonded
-// exception's LJ is ~1e6 kJ/mol and the difference of two such float sums would swamp the error budget. The masks are
-// built on the host: 32 words per tile pair, bit jl of word l excluding the pair (32 ti + l, 32 tj + jl), located via
-// excIdx[ti * T + tj] (-1 if none). Forces land at inv[i] if inv is set, otherwise at i.
+// All-pairs nonbonded forces with no periodic images: OpenMM's NoCutoff, or with CUT its CutoffNonPeriodic (reaction
+// field and LJ switch). Exception terms come from the exception kernel (shortrange.cuh). The list kernel (groupForcesT,
+// FB) falls back to this when the atoms spread past the list's internal box.
+// Tiles of 32 atoms in system order, one warp per tile pair (ti <= tj); the j tile is in shared memory and the j forces
+// rotate round the warp by one shuffle per step. Exclusions are masked rather than computed and subtracted, because a
+// bonded exception's LJ (~1e6 kJ/mol) would swamp a float difference. Masks: 32 words per tile pair, bit jl of word l
+// excludes (32 ti + l, 32 tj + jl), found via excIdx[ti * T + tj] (-1 if none). Forces go to inv[i] if set, else i.
 #pragma once
 #include <cuda_runtime.h>
 #include <vector>
@@ -42,10 +36,9 @@ template <> __device__ __forceinline__ float4 apPos<float, true>(const AllPairAr
     return p;
 }
 template <> __device__ __forceinline__ double4 apPos<double, false>(const AllPairArgs& A, int i) { return A.posD[i]; }
-// Computes the pairs of the tile pairs this warp takes (warp w of nw, striding) and adds their energy to e. smp/sml
-// hold the warp's 32 j atoms in shared memory (conflict-free reads), so only the j forces need shuffling.
-// TILES enables the cutoff's tile shortcuts: skip a tile pair wholly beyond the cutoff, and test only the distance in a
-// common tile. They are off in the list kernel's rarely taken fallback to save registers.
+// Computes the tile pairs of warp w of nw (striding) and adds their energy to e. smp/sml hold the warp's 32 j atoms.
+// TILES enables the cutoff's tile shortcuts (skip tile pairs beyond the cutoff, distance-only test in a common tile);
+// off in the list kernel's fallback to save registers.
 template <bool ENERGY, bool CUT, class R = float, bool TILES = true, bool QS = false>
 __device__ __forceinline__ void allPairBody(const AllPairArgs& A, long long w, long long nw, typename V4<R>::t* smp,
     float2* sml, typename V4<R>::t* force, double& e) {

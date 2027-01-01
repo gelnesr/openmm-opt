@@ -120,11 +120,9 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
         C = S;
     }
     std::vector<char> inCl(n, 0); for (auto& C : hc) for (int a = 0; a < C.na; a++) inCl[C.atom[a]] = 1;
-    // Arrays for the big components.
     { std::vector<int> compOf(n, -1), order; int ncomp = 0;
-      // Components solved one block each by ommBigStep come first (those that fit one block's shared memory, or all
-      // with constraint_kernel='block'), then the rest for the ommGrid* kernels. Blocks let each component finish
-      // independently, whereas the grid runs every component for as many passes as the worst one needs.
+      // Components that fit one block (or all, with constraint_kernel='block') come first, for ommBigStep; the
+      // rest go to the ommGrid* kernels, where every component runs as many passes as the worst one needs.
       int nb = 0;
       {
           std::vector<int> cntA(n, 0), cntC(n, 0);
@@ -195,17 +193,13 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
               }
           }
           acStart.push_back(acIdx.size());
-          // The rest is built at the first step, because K uses the structure's angles where they differ from the force
-          // field's.
+          // Built at the first step, since K uses the structure's angles where they differ from the force field's.
           const System* sysp = &system; const double tolC = integ.getConstraintTolerance();
           bigBuild = [=](const std::vector<Vec3>& pos) mutable {
           const size_t NA = atom.size(), NC = ca.size();
-          // K is the inverse of the coupling matrix M_cj = delta + w_shared S_c S_j cos(angle). For two constraints
-          // sharing an atom, the angle is fixed by a third constraint between their other atoms if there is one, else
-          // taken from the HarmonicAngleForce term (the same choices as OpenMM's CCMA). If the structure's angle at the
-          // first step differs from that by more than 0.12 in cosine, the structure's angle is used instead: ring angles
-          // are not the force field's equilibrium ones, and a wrong K there slows convergence. Smaller differences are
-          // thermal motion, for which the force field's angle is the better mean.
+          // K inverts the coupling matrix M_cj = delta + w_shared S_c S_j cos(angle), angles as in OpenMM's CCMA.
+          // Where the structure's angle differs from that by more than 0.12 in cosine (rings), it is used instead;
+          // smaller differences are thermal motion.
           std::map<std::pair<int, int>, double> consLen; std::map<std::tuple<int, int, int>, double> angle0;
           for (int k = 0; k < nc; k++) consLen[{std::min(ci[k], cj[k]), std::max(ci[k], cj[k])}] = cd[k];
           for (int f = 0; f < sysp->getNumForces(); f++)
@@ -324,9 +318,8 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
               });
               for (auto& t : th) t.join();
           }
-          // Kernel arrays. Each component's atoms and constraints start at a multiple of 32, since a warp handles one
-          // group of 32 in K's layout and in the atom-constraint lists. Constraints are ordered by K row length and atoms
-          // (in the shared arrays) by number of constraints, longest first.
+          // Each component's atoms and constraints start at a multiple of 32 (one warp per group of 32).
+          // Constraints are ordered by K row length and atoms by number of constraints, longest first.
           int maxA = 0, maxC = 0; std::vector<int> cOffP(1, 0), aOffP(1, 0), aCnt, cCnt;
           for (int m = 0; m < nb; m++) {
               const int A = aOff[m + 1] - aOff[m], C = cOff[m + 1] - cOff[m];
@@ -337,8 +330,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
               aOffP.push_back(aOffP.back() + A); cOffP.push_back(cOffP.back() + C);
               if (m + 1 < nb) { aOffP.back() = (aOffP.back() + 31) & ~31; cOffP.back() = (cOffP.back() + 31) & ~31; }
           }
-          // Shared memory: atom corrections, residuals and constraint corrections, overlaid by the atoms' positions in
-          // double.
+          // Shared memory: atom corrections, residuals and constraint corrections, overlaid by double positions.
           bigShared = std::max((3 * (size_t)maxA + 4 * (size_t)maxC + 3) * 4, 24 * (size_t)maxA);
           bigShared = (bigShared + 7) & ~(size_t)7;
           const size_t NAP = aOffP.back(), NCP = cOffP.back(), NGA = (NAP + 31) / 32, NGC = (NCP + 31) / 32;
@@ -444,8 +436,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
                   ommBigStep<double4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bigShared));
           else
               CK(cudaFuncSetAttribute(ommBigStep<float4>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int)bigShared));
-          // Components too large for a block: arrays for the ommGrid* kernels, using the same K (rows grouped 32
-          // constraints at a time).
+          // Components too large for a block: arrays for the ommGrid* kernels (same K, rows grouped by 32).
           const int ga0 = aOff[nb], gc0 = cOff[nb], GA = (int)NA - ga0, GC = (int)NC - gc0;
           if (GC) {
               std::vector<int> ord(GC), gnew(GC); for (int c = 0; c < GC; c++) ord[c] = gc0 + c;
@@ -572,11 +563,9 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
     ic.L[0] = a[0]; ic.L[1] = b[1]; ic.L[2] = c[2]; for (int k = 0; k < 3; k++) ic.invL[k] = 1 / ic.L[k];
     ic.off[0] = b[0]; ic.off[1] = c[0]; ic.off[2] = c[1];
     CK(cudaMemcpyToSymbol(omm::IC, &ic, sizeof ic)); shared->constsOf = this;
-    // A run of steps can be one graph only if every force evaluates on the device alone and keeps no state between
-    // steps that a graph would freeze: the bonded, custom bonded and external forces, the engine's own forces, the
-    // CMMotionRemover (done inside the graph) and a MonteCarloBarostat (its moves happen on directly taken steps).
-    // Anything else, such as OpenMM's NonbondedForce (its list checks its size on the host) or another plugin's force,
-    // means steps are taken one at a time, OpenMM's way.
+    // A run of steps is one graph only if every force evaluates on the device alone and keeps no state between
+    // steps (bonded, custom bonded, external, the engine's forces, CMMotionRemover, MonteCarloBarostat).
+    // Anything else (e.g. OpenMM's NonbondedForce, whose list checks its size on the host) means direct steps.
     for (int i = 0; i < system.getNumForces(); i++) {
         const Force& f = system.getForce(i);
         if (auto* cm = dynamic_cast<const CMMotionRemover*>(&f)) { cmFreq = std::max(1, cm->getFrequency()); continue; }
@@ -603,16 +592,14 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
                 baroKind = 3;
             }
           if (fq > 0 && !barostat) { barostat = true; baroFreq = fq; baroForce = &f; continue; } }
-        // A CustomExternalForce's energy is not preserved by rigid molecule moves, and a periodic one takes the box as a
-        // launch argument; the native loop's own kernel handles both. Outside the loop the barostat's moves are
-        // OpenMM's, and a periodic one means steps are taken one at a time (see executeIn).
+        // A CustomExternalForce is handled by the native loop's kernel. Outside the loop a periodic one with a barostat
+        // means direct steps, since OpenMM's kernel takes the box as a launch argument (see executeIn).
         if (dynamic_cast<const CustomExternalForce*>(&f)) {
             externalForce = true;
             if (f.usesPeriodicBoundaryConditions()) periodicExt = true;
         }
-        // CustomCentroidBondForce, RMSDForce and CustomCVForce run in the native loop. OpenMM's own kernels are not
-        // known to work in a graph (a CustomCVForce's expression is evaluated on the host), so outside the loop steps
-        // are taken one at a time.
+        // Run in the native loop; OpenMM's own kernels are not known to work in a graph (a CustomCVForce's expression
+        // is evaluated on the host), so outside the loop steps are direct.
         else if (dynamic_cast<const CustomCentroidBondForce*>(&f) || dynamic_cast<const RMSDForce*>(&f) ||
             cvNative(f)) {
             needLoop = true;
@@ -839,8 +826,7 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
         nhK.ndof = 3 * massive - nc - (cmFreq ? 3 : 0);
         for (int k = 0; k < integ.nhYS; k++) nhK.w[k] = W[k];
         nhK.kT = kB * integ.getTemperature(); nhK.dt = (float)dt; nhK.freq = (float)integ.nhFrequency;
-        // The chain's masses are ndof kT / freq^2 and kT / freq^2, so a zero temperature or frequency would divide by
-        // zero.
+        // The chain's masses divide by kT and freq^2, so both must be nonzero.
         if (!(integ.getTemperature() > 0))
             throw OpenMMException("openmm-opt's NoseHooverIntegrator: the temperature must be above zero");
         if (!(integ.nhFrequency > 0))
@@ -859,13 +845,10 @@ void IntegrateOmmLangevinMiddleKernel::initialize(const System& system, const Om
 
 void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLangevinMiddleIntegrator& integ,
     cudaStream_t st, int offset, bool captured, bool move, int next) {
-    // One step. Outside a graph the step starts as in OpenMM's integrators, with the forces' updates (CMMotionRemover,
-    // barostat). Inside a graph the CMMotionRemover's removal and the barostat's moves run on the device, and OpenMM's
-    // barostat is not called.
-    // When the engine's force is the context's only one, in mixed precision, with no virtual sites or big components,
-    // the step kernel reads its forces straight from the engine's slots (OmmSlotForces), and when another step follows
-    // in the graph (next; 2 means a barostat move) it writes that step's positions to the engine (OmmNextIn). This
-    // avoids two separate passes over every atom (OmmForce.cu).
+    // Outside a graph the step starts as in OpenMM's integrators (CMMotionRemover, barostat); inside, both run on
+    // the device. With the engine's force alone, mixed precision, no virtual sites or big components, the step
+    // reads forces from the engine's slots (OmmSlotForces) and writes the next step's positions to it (OmmNextIn;
+    // next == 2 means a barostat move).
     OmmNextIn N; OmmSlotForces F;
     const bool own = captured && !cu.getUseDoublePrecision() &&
         !(shared->links.size() == 1 && shared->links[0]->nb->prm.dbl) && !big.ncomp && !grid.NC && !vsites &&
@@ -982,13 +965,11 @@ void IntegrateOmmLangevinMiddleKernel::oneStep(ContextImpl& context, const OmmLa
 #undef OMM_CHAIN
         }
     }
-    // A step kernel that failed to launch (e.g. its block needs more registers than the device has) is an error, not
-    // a silent no-op.
+    // A failed launch (e.g. too many registers) is an error, not a silent no-op.
     CK(cudaGetLastError());
     cu.getIntegrationUtilities().computeVirtualSites();   // massless sites placed from their atoms' new positions
     if (captured) {   // record the step's end for the next step's forces (OmmShared's evPrev)
-                      // The event is owned by this kernel and its CUDA context, because the shared record can outlive
-                      // a context.
+                      // The event belongs to this kernel's context; the shared record can outlive it.
         if (!evPrev) CK(cudaEventCreateWithFlags(&evPrev, cudaEventDisableTiming));
         shared->evPrev = evPrev; CK(cudaEventRecord(evPrev, st)); shared->prevSet = true;
     }
@@ -1114,10 +1095,8 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
             }
         }
     }
-    // React to what the user changed since the last call (OpenMM's stateChanged). New positions: the first steps are
-    // taken directly so the force sees them and rebuilds its list. New parameters, which OpenMM's kernels take as
-    // arguments: recapture. A new box: direct steps too, so the engine's force takes it (and recapture where a periodic
-    // force takes the box as an argument).
+    // React to changes since the last call (OpenMM's stateChanged). New positions or box: direct steps first so the
+    // force sees them. New parameters (kernel arguments): recapture.
     Vec3 bx[3]; context.getPeriodicBoxVectors(bx[0], bx[1], bx[2]);
     if (bx[0] != seenBox[0] || bx[1] != seenBox[1] || bx[2] != seenBox[2]) {
         warm = 0;
@@ -1125,9 +1104,8 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
     }
     // new positions: their span is checked again before the loop takes them
     if (integ.positionsChanged) { warm = 0; nat.chain = false; nat.checked = false; }
-    // Steps taken by another integrator (in a CompoundIntegrator), or a step count set, since this kernel's last call:
-    // the slots the last graph left no longer match the atoms, and OpenMM's barostat counted calls this kernel did not.
-    // The next move is OpenMM's, and both counts restart from it.
+    // Steps by another integrator, or a step count set, since the last call: the slots no longer match the atoms
+    // and OpenMM's barostat counted calls this kernel did not, so the next move is OpenMM's.
     if (stepSeen >= 0 && context.getStepCount() != stepSeen) {
         warm = 0;
         nat.chain = false;
@@ -1146,9 +1124,8 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
     }
     // direct steps first: a force takes new values on a step it is called on
     if (integ.parametersChanged) { dropGraphs(); warm = 0; }
-    // After updateParametersInContext or a parameter change, the native loop's bonded terms are reread before its next
-    // graph. A CustomNonbondedForce in the engine's pass uses the engine force's exceptions as its exclusions, so
-    // changed exceptions must still cover those exclusions (OpenMM's own cannot change exclusions in a Context).
+    // Parameters changed: the native loop rereads its bonded terms before its next graph. Changed exceptions must
+    // still cover a CustomNonbondedForce's exclusions (OpenMM's own cannot change exclusions in a Context).
     if (integ.systemChanged && pairForces) {
         const System& sy = context.getSystem();
         for (int i = 0; i < sy.getNumForces(); i++)
@@ -1187,9 +1164,8 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
         // the run's next graph: K steps, or with a barostat the steps up to its next move (0: this step moves it)
         int len = K;
         const bool dev = baroOn();
-        // A call's last steps run as a graph of their length rather than one at a time, however few when a device
-        // barostat move is due: a direct step leaves the move to the next graph, so one step per call would never move
-        // the box.
+        // A call's last steps run as a short graph rather than direct steps when a device barostat move is due, since a
+        // direct step leaves the move to the next graph.
         if (steps < len && (steps >= 4 || (dev && sinceMove % baroFreq == baroFreq - 1))) len = steps;
         if (barostat && !dev && !baroResync && integ.deviceBarostat && !baroSaid && warm >= 2) {
             baroSaid = true;
@@ -1199,10 +1175,8 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
         if (dev && !baroS) baroSetup(context);
         if (baro && baroFreq > 0 && !dev)
             len = baroResync ? 0 : std::min<long long>(len, (baroFreq - (baroCalls + 1) % baroFreq) % baroFreq);
-        // In the native loop, device moves happen on a graph's first step, where the re-sort at the start of each graph
-        // has just rebuilt the list the move's trial needs (on the last step, the next graph's re-sort would rebuild it
-        // again one step later). A graph is cut short to reach that point when K keeps the moves aligned: K a multiple
-        // or a divisor of the barostat frequency.
+        // Device moves happen on a graph's first step, right after the re-sort that rebuilds the list the trial needs.
+        // A graph is cut short to reach that point when K is a multiple or divisor of the barostat frequency.
         if (dev && len == K && graphable && warm >= 2 && (K % baroFreq == 0 || baroFreq % K == 0) && nativeOn()) {
             const int lead = (baroFreq - 1 - sinceMove % baroFreq) % baroFreq;
             if (lead > 0 && lead < len) len = lead;
@@ -1274,9 +1248,8 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
                 // size the capture's buffers beforehand: no allocation or free inside a capture
                 if (dev) baroSize();
                 if (native) nativeSize(*shared->links[0]->nb);
-                // OpenMM works on the legacy default stream, which cannot be captured. For the capture its current
-                // queue points at our stream, which is blocking and so ordered with the default stream; the graph runs
-                // there.
+                // OpenMM uses the legacy default stream, which cannot be captured; its queue points at our blocking
+                // stream during the capture, and the graph runs there.
 #ifdef OMMOPT_NO_QUEUE
                 cu.setCurrentStream((CUstream)gs);
 #else
@@ -1364,8 +1337,7 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
                     throw OpenMMException(
                         "openmm-opt: the barostat moved the box on a call that only counts (its frequency is not what its Force says)");
             }
-            // Check the force's overflow flags (a list or spread tile past its room) every few graphs, since it
-            // synchronises.
+            // Check the force's overflow flags every few graphs, since it synchronises.
             ++launches; sinceCheck += len;
             // Testing only (OPENMM_OPT_CHECK_EACH): check the flags after every graph and report the step and the
             // list-tuning state with a blown run's error, to locate where a NaN begins.
@@ -1393,9 +1365,8 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
                     }
                 }   // a list grew: direct steps let the force rebuild it, then graphs are recaptured
             }
-            // Copy the box the moves left to the host's mirrors every few graphs (this synchronises), before a direct
-            // step, and at the call's end. Until then the device's box is ahead of the host's, which nothing between
-            // graphs reads, except OpenMM's atom reordering when its own utilities use a cutoff (then every graph).
+            // Copy the box the moves left to the host every few graphs (this synchronises), before a direct step,
+            // and at the call's end; every graph when OpenMM's atom reordering uses a cutoff.
             if (baroStale &&
                 ((cu.getNonbondedUtilities().getUseCutoff() && !native) || checkNow || warm < 2 || baroNear))
                 baroCatchUp(context, st);
@@ -1445,9 +1416,8 @@ void IntegrateOmmLangevinMiddleKernel::executeIn(
         if (cu.getAtomsWereReordered()) { warm = 0; nat.chain = false; }
     }
     baroCatchUp(context, st);
-    // Copy the loop's positions and velocities out without waiting: OpenMM's own work (a State's copies) is on the
-    // legacy default stream, which is ordered after gs because gs is a blocking stream. Their span and the force's
-    // flags are read every 4 K steps, as inside a call; with shorter calls, at the end of the call that reaches it.
+    // Copy the loop's positions and velocities out without waiting (gs is blocking, so the default stream is ordered
+    // after it). Span and overflow flags are read every 4 K steps.
     if (nat.live) { nativeOut(gs); spanDue = true; }
     // a long call can afford the wait
     const bool due = sinceCheck >= 4 * K || launches == 0 || !graphable || warm < 2 || steps0 >= 4 * K;

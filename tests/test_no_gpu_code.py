@@ -11,7 +11,7 @@ Finally a stock Context must still be creatable.
 """
 import argparse, os, sys
 import numpy as np
-import openmm as mm, openmm.app as app, openmm.unit as u
+import openmm as mm, openmm.unit as u
 here = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, here)
 import openmm_opt, systems
 

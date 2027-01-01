@@ -203,8 +203,7 @@ struct FastList {
         const int numBlocks = (n + bs - 1)/bs;
         const int nThreads = threads.getNumThreads();
 
-        // Wrap positions into [0, L) when periodic, since the grid only covers that range. This does not rely on
-        // the platform having wrapped posq.
+        // Wrap positions into [0, L), the range the grid covers; posq may not be wrapped.
         P.resize(3*(size_t) n);
         for (int d = 0; d < 3; d++) L[d] = periodic ? (float) box[d][d] : 0;
         for (int i = 0; i < n; i++)
@@ -281,9 +280,7 @@ struct FastList {
         }
         for (int d = 0; d < 3; d++) {
             cs[d] = L[d]/nc[d]; inv[d] = 1.0f/cs[d];
-            // A block reaches R + its half extent + hcap from its center. The cells it visits along an axis must not
-            // wrap onto themselves, so each block is seen at only one image. Narrower boxes fall back to testing
-            // every block by nearest image, which is slow but only happens for small boxes.
+            // The cells a block visits along an axis must not wrap onto themselves, so it is seen at one image only.
             if (periodic && 2*(R + 2*hcap) + 2*cs[d] > L[d]) narrow = true;
         }
         if (narrow) {               // too narrow for the grid: test all earlier blocks by nearest image
@@ -327,8 +324,7 @@ struct FastList {
         excls.resize(numBlocks);
         if ((int) where.size() < nThreads) where.resize(nThreads);
         next = 0;
-        // Each thread builds a block's list in its own buffers and copies it in once. The per-block vectors sit side
-        // by side in the list object, so growing them from several threads would share cache lines.
+        // Each thread builds a block's list in its own buffers and copies it in once, to avoid sharing cache lines.
         const int chunk = 8;
         threads.execute([&] (ThreadPool&, int t) {
             vector<int>& pos = where[t];

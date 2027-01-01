@@ -1,27 +1,12 @@
 // libOpenMMOptCPU: a faster neighbor list for OpenMM's CPU platform, and control of the list's padding on a live
 // Context.
 //
-// OpenMM's CPU platform keeps one neighbor list per Context (PlatformData::neighborList), read by the NonbondedForce,
-// CustomNonbondedForce and GBSA kernels. Atoms are in Hilbert-curve order, cut into blocks of the vector width; each
-// block lists the atoms (from this or earlier blocks) within the padded cutoff, with a bit mask of block atoms to skip
-// (CpuNeighborList.h).
+// A forces-and-energy kernel wraps OpenMM's and does the rebuild test and build itself, filling OpenMM's
+// CpuNeighborList (same Hilbert atom order, same blocks). Blocks are found through a grid of block centers and tested
+// atom by atom, so fewer pairs are listed than with OpenMM's bounding-box test. The list still holds every pair within
+// the padded cutoff, so OpenMM's rebuild test keeps it valid. Triclinic and narrow boxes use OpenMM's build.
 //
-// This library registers a forces-and-energy kernel factory on the CPU platform. The kernel wraps OpenMM's own kernel
-// and hides the list from it while it runs, so the rebuild test and the build happen here, filling the same list:
-//   - Atom order is the same (OpenMM's Hilbert key over a 256^3 grid, ties by index), so the blocks are the same.
-//   - Blocks, not atoms, are looked up in a grid of block centers (cells about half the padded cutoff). A candidate
-//     block whose bounding box is within the padded cutoff is tested atom by atom, and an atom is listed if any atom
-//     of the block is within the padded cutoff of it. This lists fewer pairs than OpenMM, which tests each atom only
-//     against the block's bounding box. The widest 1% of blocks (curve jumps) stay out of the grid and are tested by
-//     the nearest image of their center.
-//   - Each thread builds a block's list in its own buffers and copies it in once, so threads do not share cache lines.
-//   - Exclusions come from flat per-atom arrays via a table of each atom's position in the block's list.
-// The list holds every pair within the padded cutoff, as OpenMM's does, so OpenMM's rebuild test keeps it valid.
-// Triclinic boxes, and boxes narrower than about three padded cutoffs plus the widest blocks, use OpenMM's build.
-//
-// Padding: OpenMM's CPU NonbondedForce requests a padding of a quarter of the cutoff
-// (CpuCalcNonbondedForceKernel::initialize). It is PlatformData::paddedCutoff - cutoff, which the rebuild test reads
-// every step, so a new padding takes effect at the next rebuild.
+// Padding is PlatformData::paddedCutoff - cutoff (OpenMM uses cutoff/4); a new padding takes effect at the next rebuild.
 #include "openmm/Context.h"
 #include "openmm/Force.h"
 #include "openmm/KernelFactory.h"
@@ -62,8 +47,8 @@ bool fastBox(const Vec3* box, bool periodic) {
     return !(box[0][1] != 0 || box[0][2] != 0 || box[1][0] != 0 || box[1][2] != 0 || box[2][0] != 0 || box[2][1] != 0);
 }
 
-// Wraps OpenMM's forces kernel. The list is hidden while OpenMM's kernel runs so its own rebuild is skipped; the
-// rebuild test and build are done here. Unsupported boxes fall back to CpuNeighborList::computeNeighborList.
+// Hides the list while OpenMM's kernel runs so its rebuild is skipped. Unsupported boxes use
+// CpuNeighborList::computeNeighborList.
 class OptForcesKernel : public CalcForcesAndEnergyKernel {
 public:
     OptForcesKernel(std::string name, const Platform& platform, CpuPlatform::PlatformData& data, ContextImpl& context) :

@@ -13,7 +13,7 @@ For the full speedup, use openmm-opt's integrator, which replays blocks of steps
 
 The engine and plugin are omm, from colabfold-cuda (Sergey Ovchinnikov, Beer-Ware); see README.md.
 """
-import glob, itertools, os, re, sys
+import glob, itertools, os, sys
 import openmm
 
 def _lib():
@@ -70,9 +70,9 @@ def NonbondedForce(force, skin=None, skin_h=None, overflow=None, window_points=N
     """Return an openmm-opt force that replaces `force` (an openmm.NonbondedForce). The plugin copies the parameters
     directly from the force object, avoiding XML serialization of every particle.
     skin, skin_h and overflow set the pair list by hand (when all are unset they are chosen automatically; see
-    LangevinMiddleIntegrator's tune_list). window_points
-    (P: 5 or 6, or 8 or 10 in double), split (the prolate split's shape c) and window_shape (c1) set the mesh by hand;
-    these are expert settings and by default are chosen from the Ewald error tolerance."""
+    LangevinMiddleIntegrator's tune_list). window_points (P: 5 or 6, or 8 or 10 in double), split (the prolate split's
+    shape c) and window_shape (c1) set the mesh by hand; these are expert settings, by default chosen from the Ewald
+    error tolerance."""
     load()
     if not isinstance(force, openmm.NonbondedForce): raise ValueError('not a NonbondedForce')
     if not hasattr(force, '_omm_source'): force._omm_source = next(_sources)   # identifies the source force for updateParametersInContext
@@ -260,7 +260,6 @@ def LangevinMiddleIntegrator(temperature, friction=None, step_size=None, graph_s
     constraints and virtual sites; no barostat or a device barostat; mixed or double precision. Other Systems step on
     OpenMM's arrays, and openmm_opt.native_loop(context) reports why. False always steps on OpenMM's arrays."""
     import openmm.unit as u
-    # Accept OpenMM's keyword names too: LangevinMiddleIntegrator(temperature=, frictionCoeff=, stepSize=).
     if friction is None: friction = frictionCoeff
     if step_size is None: step_size = stepSize
     if friction is None or step_size is None: raise TypeError('LangevinMiddleIntegrator: temperature, friction and step size are needed')

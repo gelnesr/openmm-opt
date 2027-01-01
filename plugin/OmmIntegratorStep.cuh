@@ -2,10 +2,9 @@
 // Not a standalone header: included by OmmIntegrator.cuh inside namespace OmmPlugin.
 
 constexpr int OMM_PBINS = 256;   // momentum bins: filled by ommIntegrate, summed by ommMomentumBins
-// Writes an atom's new position to the native loop's position array (used instead of OpenMM's when StepArgs.x is set)
-// and does the neighbour-list bookkeeping: an atom that moved past its half skin (ref.w) is queued for relisting, and a
-// non-finite or far-moved atom is reset to its reference and the run marked blown. Returns the squared drift from the
-// sort reference for the caller to reduce.
+// Writes an atom's new position to the native loop's array. An atom past its half skin (ref.w) is queued for relisting;
+// a non-finite or far-moved atom is reset to its reference and the run marked blown. Returns squared drift from
+// sortRef.
 __device__ __forceinline__ float ommNatOut(const omm::StepArgs& A, int at, double x, double y, double z) {
     float3 pf = make_float3((float)x, (float)y, (float)z); float drift = 0.f;
     if (A.ref) {
@@ -60,11 +59,8 @@ __global__ void ommInternal(int n, const int* atomIndex, int* internal) {
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k < n) internal[atomIndex[k]] = k;
 }
-// The System's CMMotionRemover inside a graph. On steps whose number (ctxStep + offset) is a multiple of freq, the
-// centre-of-mass velocity is removed from every atom with mass, as OpenMM does. This kernel sums the momentum (warp
-// shuffles, shared memory, then four atomics per block); ommIntegrate applies the removal. OpenMM removes it before the
-// force evaluation, but forces do not read velocities, so the result is the same. mom[2] is double-buffered: one slot
-// accumulates while the other is zeroed for the next removal.
+// CMMotionRemover inside a graph: sums momentum on steps (ctxStep + offset) that are multiples of freq; ommIntegrate
+// removes it. OpenMM removes it before the force evaluation, which gives the same result. mom[2] is double-buffered.
 __global__ void ommMomentum(int n, const double4* velm, double4* mom, const long long* ctxStep, int offset, int freq) {
     const long long t = *ctxStep + offset; if (t % freq) return;
     double4* m = mom + ((t / freq) & 1);
@@ -91,9 +87,8 @@ __global__ void ommMomentum(int n, const double4* velm, double4* mom, const long
         if (p.w != 0) { atomicAdd(&m->x, p.x); atomicAdd(&m->y, p.y); atomicAdd(&m->z, p.z); atomicAdd(&m->w, p.w); }
     }
 }
-// Sums and zeroes the bins ommIntegrate filled, storing the total for a step due a removal. use=false on a graph's first
-// step: velocities may have been set since the last graph, so ommMomentum sums them directly and the bins are only
-// emptied.
+// Sums and zeroes the bins ommIntegrate filled. use=false on a graph's first step, where velocities may have been set
+// since the last graph, so ommMomentum sums them directly and the bins are only emptied.
 __global__ void ommMomentumBins(double4* bins, double4* mom, const long long* ctxStep, int offset, int freq, bool use) {
     __shared__ double4 w[OMM_PBINS / 32];
     double4 p = bins[threadIdx.x]; bins[threadIdx.x] = make_double4(0, 0, 0, 0);
@@ -110,8 +105,7 @@ __global__ void ommMomentumBins(double4* bins, double4* mom, const long long* ct
         for (int j = 1; j < OMM_PBINS / 32; j++) { p.x += w[j].x; p.y += w[j].y; p.z += w[j].z; p.w += w[j].w; }
         mom[(t / freq) & 1] = p;
     }
-    // On a graph's first step ommMomentum accumulates into this slot, which may still hold a stale sum from steps taken
-    // directly since the last removal, so clear it.
+    // Clear a possibly stale sum before ommMomentum accumulates into this slot.
     if (threadIdx.x == 0 && !use && t % freq == 0) mom[(t / freq) & 1] = make_double4(0, 0, 0, 0);
 }
 // Advances the noise and context step counters past a run of steps (each step uses counter + its offset in the run).
@@ -125,11 +119,9 @@ __global__ void ommIntegrate(int nunits, const omm::Cluster* units, const int* i
     int stepOffset, double4* mom, const long long* ctxStep, int cmFreq, double4* bins, int phase = 0,
     const double* scalePtr = nullptr, double* keBins = nullptr, OmmNextIn N = OmmNextIn{},
     OmmSlotForces F = OmmSlotForces{}) {
-    // phase 0: the whole Langevin step. Nose-Hoover uses two passes: phase 1 does the kick and velocity constraints,
-    // stores the velocities and sums their kinetic energy into keBins (which ommChain turns into a scale); phase 2 does
-    // the rest of the step, scaling velocities by *scalePtr in place of friction and noise.
+    // phase 0: whole Langevin step. Nose-Hoover: phase 1 kicks, constrains and sums kinetic energy into keBins (for
+    // ommChain); phase 2 finishes the step, scaling velocities by *scalePtr in place of friction and noise.
     const int u = blockIdx.x * blockDim.x + threadIdx.x;
-    // Centre-of-mass velocity to remove on steps due a CMMotionRemover removal.
     double3 vcm = make_double3(0, 0, 0);
     if (cmFreq) {
         const long long t = *ctxStep + stepOffset;
@@ -147,8 +139,7 @@ __global__ void ommIntegrate(int nunits, const omm::Cluster* units, const int* i
     double3 x0[4], v0[4], xp[4], xu[4]; double w[4]; int k4[4];
     const unsigned long long st = *stepPtr + stepOffset + 1;
     const double scale = 1.0 / 4294967296.0;
-    // Issue loads in rounds (unit, atom indices, atom state) rather than per atom behind a branch, so their latency
-    // overlaps.
+    // Loads issued in rounds rather than per atom so their latency overlaps.
     int ia[4]; P pq[4]; double4 vm[4]; float4 cr[4]; long long fq[4][3];
 #pragma unroll
     for (int a = 0; a < 4; a++) ia[a] = C.atom[a < C.na ? a : 0];
@@ -175,7 +166,6 @@ __global__ void ommIntegrate(int nunits, const omm::Cluster* units, const int* i
     float4 nr[4], ns[4]; float drift = 0.f;
     if (N.out && phase != 1) {
 #pragma unroll
-        // ref.w holds the atom's half skin.
         for (int a = 0; a < 4; a++) { const int i = ia[a]; nr[a] = N.ref[i]; ns[a] = N.sortRef[i]; }
     }
 #pragma unroll
@@ -281,8 +271,7 @@ __global__ void ommIntegrate(int nunits, const omm::Cluster* units, const int* i
         for (int o = 16; o; o >>= 1) drift = fmaxf(drift, __shfl_xor_sync(0xffffffffu, drift, o));
         if ((threadIdx.x & 31) == 0 && drift > 0.f) atomicMax(N.driftBits, __float_as_uint(sqrtf(drift)));
     }
-    // Momentum after this step, for the next step's removal: each warp adds its sum into one of OMM_PBINS bins, which
-    // avoids a separate pass over all velocities.
+    // Momentum for the next step's removal, one warp sum per bin, avoiding a separate pass over velocities.
     if (bins) {
         for (int o = 16; o; o >>= 1) {
             pm.x += __shfl_xor_sync(0xffffffffu, pm.x, o);
@@ -303,8 +292,8 @@ __global__ void ommIntegrate(int nunits, const omm::Cluster* units, const int* i
 // advances the chain, and writes the velocity scale for this step. Arithmetic matches OpenMM's in double, with dt and
 // the frequency rounded through float as OpenMM's kernel takes them.
 struct OmmChainConsts { int len, mts, nys, ndof; double w[7], kT; float dt, freq; };
-// exp(x) by its Taylor series for |x| <= 0.03, exact to double rounding. The chain's arguments are small and a single
-// thread evaluates hundreds of them per step, so this is much cheaper than exp().
+// exp(x) by Taylor series for |x| <= 0.03, exact to double rounding; cheaper than exp() for the chain's small
+// arguments.
 __device__ __forceinline__ double ommExpSmall(double x) {
     if (fabs(x) > 0.03) return exp(x);
     return 1 +
@@ -329,7 +318,6 @@ __global__ void ommChain(OmmChainConsts K, double* keBins, double* chain /* x, y
     if (threadIdx.x) return;
     double ke = 0; for (int k = 0; k < OMM_PBINS / 32; k++) ke += sh[k];
     if (ke < 1e-8) { *scaleOut = 1; return; }
-    // Beads are kept in registers and masses as reciprocals.
     double mass[L], im[L], frc[L], X[L], Y[L], scale = 1;
 #pragma unroll
     for (int b = 0; b < L; b++) {

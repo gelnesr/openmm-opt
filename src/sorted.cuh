@@ -1,11 +1,9 @@
-// The sorted layout (NonbondedParams::sorted), which uses no pair list. Every step each atom is moved to the xy column
-// it is in and each column is re-sorted by z (sortOut, then sortIn). The pair kernel (columnPairs) then finds a group's
-// partners directly: for each column within the cutoff of the group's bounding box, the contiguous run of slots whose
-// z can reach it, located with a per-column z index. There are no skins, rebuilds or overflow atoms.
-//
-// Layout: column c holds its atoms z-sorted in slots [c * cap, c * cap + colN[c]); the rest of its cap is empty
-// (slotAtom -1). A group is GS consecutive slots of one column. Exclusions are per atom: bit d - 1 of exm[a] marks the
-// pair (a, a + d) as an exception, for d = 1..64 (setup rejects systems with exceptions further apart in index).
+// The sorted layout (NonbondedParams::sorted), with no pair list: each step atoms move to their xy column and each
+// column is re-sorted by z (sortOut, sortIn). columnPairs finds a group's partners as contiguous z runs of the nearby
+// columns, located with a per-column z index.
+// Column c holds its atoms z-sorted in slots [c * cap, c * cap + colN[c]); empty slots have slotAtom -1. A group is GS
+// consecutive slots of one column. Bit d - 1 of exm[a] marks (a, a + d) as an exception, d = 1..64 (setup rejects
+// exceptions further apart in index).
 #pragma once
 
 namespace omm {

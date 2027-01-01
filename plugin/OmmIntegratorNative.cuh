@@ -2,9 +2,8 @@
 // custom pair parameters, barostat acceptance.
 // Part of OmmIntegrator.cuh, included inside namespace OmmPlugin; not a standalone header.
 
-// ---- The native loop's state is copied from OpenMM's arrays at a call's start and back at its end.
-// ommNativeIn: each atom's position (posq plus its correction) and velocity into the loop's arrays in system order,
-// the engine's float position, and the momentum into the bins the first step sums for centre-of-mass removal.
+// ommNativeIn: OpenMM's positions (posq + correction) and velocities into the loop's arrays in system order, the
+// engine's float positions, and momentum into the bins for the first step's centre-of-mass removal.
 template <class P>
 __global__ void ommNativeIn(int n, const int* internal, const P* posq, const float4* corr, const double4* velm,
     double3* x, double3* v, float4* out, double* Pbins, int* blown, double4* outD = nullptr) {
@@ -67,10 +66,9 @@ __global__ void ommNativeOut(int n, const int* internal, const double3* x, const
     corr[k] = make_float4((float)(r.x - fx), (float)(r.y - fy), (float)(r.z - fz), 0.f);
     double4* w = velm + k; w->x = u.x; w->y = u.y; w->z = u.z;
 }
-// Virtual sites in the native loop: TwoParticleAverageSite, ThreeParticleAverageSite and OutOfPlaneSite (kind 2, 3,
-// 4). Sites are not units of the step kernel. Before the step, a site's force (the loop's plus the engine slot's) is
-// distributed to its atoms as OpenMM does; after it, the site is placed from their new positions in double and gets
-// the same list bookkeeping the step kernel does for an atom (drift from the list's reference, overflow, relist).
+// Virtual sites: TwoParticleAverageSite, ThreeParticleAverageSite, OutOfPlaneSite (kind 2, 3, 4). Before the step a
+// site's force is distributed to its atoms as in OpenMM; after it the site is placed in double and gets the step
+// kernel's pair-list bookkeeping.
 struct OmmSite { int site, kind, p[3]; double w[3]; };
 template <class F4>
 __global__ void ommSiteForces(int ns, const OmmSite* __restrict__ sites, const double3* __restrict__ x, F4* f,
@@ -277,9 +275,8 @@ __global__ void ommSymPlace(int ns, const OmmSymSite* __restrict__ sites, omm::S
     for (int o = 16; o; o >>= 1) drift = fmaxf(drift, __shfl_xor_sync(0xffffffffu, drift, o));
     if ((threadIdx.x & 31) == 0 && drift > 0.f) atomicMax(A.driftBits, __float_as_uint(sqrtf(drift)));
 }
-// CustomCentroidBondForce in the native loop: group centres from normalised atom weights (entries sorted by group, a
-// warp's runs of one group summed in the warp, as in ommBaroCentresSorted); the bond expression evaluated over the
-// centres by the CustomCompoundBondForce kernel; then each group's force spread back to its atoms by weight.
+// CustomCentroidBondForce: group centres from normalised weights (entries sorted by group, runs summed per warp), the
+// bond evaluated on the centres by the CustomCompoundBondForce kernel, then forces spread back by weight.
 template <typename P>
 __global__ void ommGroupCentres(int nE, const P* __restrict__ x, const int* __restrict__ eAtom,
     const int* __restrict__ eGroup, const double* __restrict__ eW, double* sum) {
@@ -331,11 +328,9 @@ __global__ void ommGroupSpread(int nE, const int* __restrict__ eAtom, const int*
     const F4 F = gF[eGroup[i]]; const double w = eW[i]; auto* q = &f[eAtom[i]].x;
     atomicAdd(q, (T)(w * F.x)); atomicAdd(q + 1, (T)(w * F.y)); atomicAdd(q + 2, (T)(w * F.z));
 }
-// RMSDForce in the native loop (OpenMM's own solves the rotation on the host). ommRmsdSums: sums over the listed atoms
-// of positions, position x (centred) reference and |x|^2. ommRmsdSolve (one thread): the centre, Horn's 4x4 matrix
-// from the correlation, its largest eigenpair by Jacobi rotations in double, the rotation U of the reference onto the
-// atoms, and RMSD = sqrt((sum |x - c|^2 + sum |r|^2 - 2 lambda) / N). ommRmsdForces: each atom's force
-// -(x - c - U r) / (N RMSD), scaled when it is a CustomCVForce variable. out: U (9), c (3), 1 / (N RMSD), RMSD.
+// RMSDForce on device. ommRmsdSums: sums of x, x r^T (r the centred reference) and |x|^2. ommRmsdSolve (one thread):
+// Horn's 4x4 matrix, largest eigenpair by Jacobi, rotation U, RMSD = sqrt((sum |x - c|^2 + sum |r|^2 - 2 lambda) / N).
+// ommRmsdForces: -(x - c - U r) / (N RMSD), times scale for a CustomCVForce. out: U (9), c (3), 1 / (N RMSD), RMSD.
 template <class P4>
 __global__ void ommRmsdSums(
     int np, const int* __restrict__ atom, const double* __restrict__ ref, const P4* __restrict__ pos, double* sums) {
@@ -418,9 +413,8 @@ __global__ void ommRmsdForces(int np, const int* __restrict__ atom, const double
         atomicAdd(
             q + d, (T)(k * (x[d] - out[9 + d] - (out[3 * d] * r[0] + out[3 * d + 1] * r[1] + out[3 * d + 2] * r[2]))));
 }
-// Per-slot copies of CustomNonbondedForce data in the engine's slot order, refreshed once per graph after its re-sort,
-// so the pair kernel loads parameters directly by slot instead of through the slot's atom index.
-// ommSlotClass: each slot's Lennard-Jones class, for the engine's table (groupForcesT's TAB).
+// CustomNonbondedForce data copied into slot order once per graph, so the pair kernel loads by slot.
+// ommSlotClass: each slot's Lennard-Jones class (groupForcesT's TAB).
 __global__ void ommSlotClass(
     int nslots, const int* __restrict__ slotAtom, const int* __restrict__ cls, int* __restrict__ scls) {
     const int s = blockIdx.x * blockDim.x + threadIdx.x; if (s >= nslots) return;
@@ -457,8 +451,7 @@ __global__ void ommSlotParams(int nslots, const int* __restrict__ slotAtom, int 
     for (int k = 0; k < nper; k++) sprm[(size_t)s * nper + k] = a < 0 ? (PT)0 : (PT)prm[(size_t)a * nper + k];
     if (grp) { sgrp[2 * s] = a < 0 ? 0ull : grp[2 * a]; sgrp[2 * s + 1] = a < 0 ? 0ull : grp[2 * a + 1]; }
 }
-// CMAPTorsionForce in a double-precision context: cmapForces' arithmetic in double, using the loop's positions with the
-// nearest image, double coefficients, and forces into the double sums.
+// CMAPTorsionForce in a double-precision context: cmapForces in double.
 __device__ __forceinline__ double3 ommDv(const double3* x, int a, int b) {
     const double3 p = x[a], q = x[b];
     return omm::wrapv(p.x - q.x, p.y - q.y, p.z - q.z);
@@ -515,8 +508,7 @@ __global__ void ommCmapD(int nterms, const omm::CmapTerm* terms, const omm::Cmap
     ommCmapApplyD(dEdA / delta, v0a, v1a, v2a, c0a, c1a, T.a, f);
     ommCmapApplyD(dEdB / delta, v0b, v1b, v2b, c0b, c1b, T.a + 4, f);
 }
-// A rejected move: restore the engine's positions (still the trial's) from the loop's, for a CustomCVForce's forces,
-// which are evaluated after the decision.
+// Rejected move: restore the engine's positions from the loop's (CustomCVForce forces are evaluated after this).
 __global__ void ommPosBack(
     int n, const double3* __restrict__ x, float4* posq, const int* accept, double4* posD = nullptr) {
     if (*accept) return;
@@ -524,8 +516,7 @@ __global__ void ommPosBack(
     const double3 p = x[i]; float4* q = posq + i; q->x = (float)p.x; q->y = (float)p.y; q->z = (float)p.z;
     if (posD) { double4* d = posD + i; d->x = p.x; d->y = p.y; d->z = p.z; }
 }
-// An accepted move: replace the CustomExternalForce forces from before the move (f0) with those at the trial (f1),
-// three per particle.
+// Accepted move: replace CustomExternalForce forces f0 (before) with f1 (trial).
 template <class F4>
 __global__ void ommExtAccept(int np, const int* __restrict__ atom, const double* __restrict__ f0,
     const double* __restrict__ f1, F4* f, const int* accept) {
@@ -536,9 +527,8 @@ __global__ void ommExtAccept(int np, const int* __restrict__ atom, const double*
     atomicAdd(q + 1, (T)(f1[3 * i + 1] - f0[3 * i + 1]));
     atomicAdd(q + 2, (T)(f1[3 * i + 2] - f0[3 * i + 2]));
 }
-// Widest span, as a fraction of the box, of the bonded terms OpenMM does not evaluate with the nearest image. The loop's
-// bonded kernel always uses the nearest image, which agrees until a term is half a box wide. Result as float bits via
-// atomicMax.
+// Widest span (fraction of the box) of bonded terms OpenMM evaluates without the nearest image; the loop always uses
+// it, which agrees below half a box. Float bits via atomicMax.
 __global__ void ommNativeSpan(int npairs, const int2* pairs, const double3* x, unsigned* worst) {
     const int t = blockIdx.x * blockDim.x + threadIdx.x; float w = 0.f;
     if (t < npairs) {
@@ -552,8 +542,7 @@ __global__ void ommNativeSpan(int npairs, const int2* pairs, const double3* x, u
 }
 __global__ void ommAdvanceCtx(long long* ctxStep, int by) { *ctxStep += by; }
 
-// Whether an expression reads a particle coordinate (x1, y2, z3, not a name that merely contains one), in which case
-// its energy changes when a barostat moves the molecule.
+// Whether an expression reads a particle coordinate (x1, y2, z3 as whole tokens), so a barostat move changes it.
 static bool usesXYZ(const std::string& e) {
     for (size_t i = 0; i + 1 < e.size(); i++)
         if ((e[i] == 'x' || e[i] == 'y' || e[i] == 'z') && isdigit((unsigned char)e[i + 1]) &&

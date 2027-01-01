@@ -1,26 +1,14 @@
-// Pair list and pair kernel: 8-atom groups against atom lists.
+// Pair list and pair kernel (groupForcesT): 8-atom groups against atom lists.
 //
-// Layout. Atoms are binned into xy COLUMNS (col nm wide), sorted by z within a column, and each column is padded to a
-// multiple of 8 slots, so a GROUP (8 consecutive slots) never straddles two columns and stays compact (~0.35 nm
-// across). Padding slots hold no atom (valid = 0) and are never listed.
-//
-// Lists. A group lists every real atom within cutoff + skin of any of its atoms (a half list only takes atoms of later
-// groups, or later in its own group), with an INTERACT byte per entry: bit k is set if the group's k-th atom is within
-// reach of this atom and is neither the atom itself nor an exception with it.
-//
-// Entries. entry = slot << 7 | code, where code = entryCode(sx, sy, sz) names the periodic image of j near the group
-// (j + sx a + sy b + sz c). It is found once at build time, so the kernel adds a shift instead of wrapping every pair.
-// sx spans -3..3 and sy -2..2 because in a triclinic box the image follows OpenMM's z-then-y-then-x reduction, and with
-// c_y = L_y / 2 (a rhombic dodecahedron) an atom that drifted out of the cell since the re-sort can be two boxes away
-// in y and three in x.
-//
-// Columns, slots and boxes use fractional coordinates (r = f_x a + f_y b + f_z c; scaled Cartesian for a rectangular
-// box). A column is a range of (f_x, f_y), slot positions lie in the cell (each f in [0, 1)), and z, which only c has,
-// is the sort key within a column. A periodic shift is then an index shift along one axis, also in a triclinic box.
-//
-// Kernel (groupForcesT). The half list holds each pair once. One warp per group; lane l takes entries l, l+32, ... and
-// reads the group's atoms from shared memory (a broadcast), so j's force stays in the lane and is written once per
-// entry. The group's forces are summed across the warp once at the end.
+// Atoms are binned into xy columns, sorted by z, and each column is padded to a multiple of 8 slots, so a group
+// (8 consecutive slots) never straddles two columns. Padding slots hold no atom (valid = 0) and are never listed.
+// A group lists every real atom within cutoff + skin of any of its atoms (half list: later groups, or later in its own
+// group), with an interact mask per entry: bit k set if the group's k-th atom is in reach and not excluded.
+// entry = slot << 7 | entryCode(sx, sy, sz), the periodic image of j near the group (j + sx a + sy b + sz c), found at
+// build time so the kernel adds a shift instead of wrapping. sx spans -3..3 and sy -2..2 because in a triclinic box
+// (e.g. a rhombic dodecahedron) an atom that drifted out of the cell can be that many boxes away.
+// Columns, slots and boxes use fractional coordinates (r = f_x a + f_y b + f_z c), so a periodic shift is an index
+// shift along one axis; z is the sort key within a column.
 #pragma once
 #include <type_traits>
 #include "shortrange.cuh"     // PairConsts, PC, horner, wrap
@@ -41,9 +29,8 @@ typedef uint8_t Mask;
 constexpr int LCAP = 1536;
 constexpr int EXG = 16;           // max (group, mask) pairs of exception partners per slot (slotExclusions)
 
-// Lanes of mask whose v equals this lane's. Uses __match_any_sync on sm_70+. Older GPUs emulate it with shuffles and
-// ballots, one round per distinct value; every lane of mask takes every round, so the warp stays converged as the
-// *_sync intrinsics require there.
+// Lanes of mask whose v equals this lane's: __match_any_sync on sm_70+, else emulated with shuffles and ballots in
+// which every lane of mask takes every round, so the warp stays converged.
 __device__ __forceinline__ unsigned ommMatchAny(unsigned mask, int v) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
     unsigned left = mask, peers = 0;
@@ -92,11 +79,9 @@ __global__ void scatterByColumn(
     int at = colStart[col] + base + __popc(peers & ((1u << lane) - 1));
     bkey[at] = k; border[at] = i;
 }
-// Column layout: z-sorted atoms in groups of GS. A group is closed early at a gap, when the next atom is more than
-// ZGAP above the previous one or more than ZSPAN above the group's first. Otherwise a group could span a void and be
-// very tall, and the tallest group sets how far every group's list search reaches in z. One thread per column
-// (sortColumns) computes slotOff[s], each sorted atom's slot in its column, and padded[col], the column's slot count
-// (a multiple of GS).
+// Column layout: z-sorted atoms in groups of GS. A group is closed early when the next atom is more than ZGAP above
+// the previous one or ZSPAN above the group's first, because the tallest group sets every group's z search reach.
+// layoutColumn gives slotOff[s] (each sorted atom's slot in its column) and the padded slot count (a multiple of GS).
 constexpr float ZGAP = 0.6f, ZSPAN = 1.5f;
 // Entry image codes: sx -3..3, sy -2..2, sz -1..1.
 constexpr int ENTRY_BITS = 7, ENTRY_MASK = 127, ENTRY_NOSHIFT = 52, ENTRY_CODES = 105;
@@ -151,11 +136,9 @@ __global__ void columnEnds(
     // on overflow the new layout is not committed (layoutCommit)
     if (end[i] > maxSlots) { atomicMax(overflow, 500000); end[i] = maxSlots; good[0] = 0; good[1] = 1; }
 }
-// A rebuild is computed into scratch (keys, the columns' padded starts and ends) and committed (slots cleared, then
-// placed at their column's padded start plus their offset from layoutColumn) only if it fits. If a column exceeds
-// COLMAX or the slots exceed their room, good[0] stays 0 and the old layout is kept (good[1] set so the evaluation
-// relists from it) until the host resizes for the new one. This is decided on the device because a re-sort replayed
-// in a CUDA graph has no host check before the forces.
+// A rebuild is computed into scratch and committed only if it fits. Otherwise good[0] stays 0 and the old layout is
+// kept (good[1] set so the evaluation relists from it) until the host resizes. Decided on the device because a re-sort
+// replayed in a CUDA graph has no host check before the forces.
 __global__ void layoutCommit(int ncols, int maxSlots, const int* good, const int* startN, const int* endN, int* start,
     int* end, int* slotAtom, float4* spos, float2* slj, float* sc6, unsigned* maxHz, unsigned* driftBits, int* work) {
     if (!*good) return;
@@ -181,11 +164,10 @@ __global__ void placeSlots(int n, const unsigned* skey, const int* order, const 
     p.x -= t.x; p.y -= t.y; p.z -= t.z;
     spos[slot] = p; slj[slot] = lj[i]; inv[i] = slot; slotAtom[slot] = i;
 }
-// groupBoxes: group boxes over the real atoms (centre, half extent); a group straddling the box edge is unwrapped
-// relative to its first atom. Also records the largest z half extent in *maxHz for buildLists' z window and, with
-// sortZ, the centres' wrapped z at the re-sort (monotonic along a column, which buildLists relies on). Also writes each
-// slot's build record brec (position and half skin, negative for no atom) so the list build needs one load per slot.
-// Group box: centre (w < 0: no atoms; 2 if any atom has LJ, else 1) and half extent, in one record.
+// groupBoxes: each group's box over its real atoms (unwrapped relative to its first atom), the largest z half extent
+// (*maxHz), the centres' wrapped z at a re-sort (sortZ, monotonic along a column), and each slot's build record brec
+// (position and half skin, negative for no atom).
+// Group box: centre (w < 0: no atoms; 2 if any atom has LJ, else 1) and half extent.
 struct GBox { float4 c, h; };
 // Added to a build record's half skin for an atom with Lennard-Jones; real half skins are far smaller.
 constexpr float ROLE_MARK = 16.f;
@@ -240,10 +222,8 @@ __global__ void columnZBins(
     zbin[i] = a;
 }
 
-// List build, one warp per group, in two phases: (1) the neighbouring columns' GROUP boxes, one lane per group, are
-// tested against this group's box and the groups in reach are collected; (2) those groups' atoms, 4 groups x 8 atoms
-// per pass, are tested against the group's 8 atoms, giving an entry with its interact byte for every atom within
-// reach of any of them.
+// List build, one warp per group: (1) the neighbouring columns' group boxes, one lane per group, are tested against
+// this group's box; (2) the atoms of the groups in reach, 4 groups x 8 atoms per pass, against its 8 atoms.
 constexpr int BW = 4, GCAP = 1024;           // warps per block; candidate groups per warp
 // PH 1 collects candidate groups (into gcand / gnc); PH 2 lists their atoms. Separate kernels keep the two phases'
 // latencies from being served in series at reduced occupancy.
@@ -271,9 +251,8 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     // Candidate groups live in global memory (gcand), written by phase 1 and read by phase 2; in shared memory they
     // would limit occupancy.
     const int wl = threadIdx.x >> 5, l = threadIdx.x & 31;
-    // With work, warps take groups from a counter (*work, zeroed before launch) on a grid sized to what the device
-    // holds, so a step with nothing to rebuild retires few blocks and a rebuild stays balanced. Without it (for grids
-    // that fit on the device at once anyway), each warp handles one group.
+    // With work, warps take groups from a counter (*work, zeroed before launch) on a grid the device holds at once,
+    // so a step with little to rebuild retires few blocks; without it each warp handles one group.
     bool once = false;
     for (;;) {
     int g = 0;
@@ -375,8 +354,7 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
                     qs[rr] = max(qs[rr], g);
                     qe[rr] = max(qe[rr], qs[rr]);
                 }
-            // Pack the warp's runs end to end and take 32 groups per pass regardless of run lengths, keeping all lanes
-            // busy.
+            // Pack the warp's runs end to end and take 32 groups per pass, keeping all lanes busy.
             const int n0 = found > 0 ? qe[0] - qs[0] : 0, n1 = found > 1 ? qe[1] - qs[1] : 0;
             int inc = n0 + n1;
 #pragma unroll
@@ -449,10 +427,8 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     // Two register sets, each pass loading into the one it is not reading, so the compiler cannot pull the wait for a
     // just-issued load into the current pass.
     unsigned sM = 0; float4 pM = pN; unsigned long long bM = 0;
-    // Two stages, with atoms that pass the first packed into full warps for the second (cbuf, cent), since many
-    // candidate atoms are out of reach of the group's box: (1) the atom's image and the box test, into the buffer;
-    // (2) from the buffer, 32 at a time, the 8 atom tests, the exceptions and the entry. Order (by candidate, then
-    // atom) is preserved.
+    // Atoms passing stage (1), the image and box test, are packed into full warps (cbuf, cent) for stage (2), the 8
+    // atom tests, exceptions and entry, since many candidates are out of reach. Order is preserved.
     // If the group's box, widened by the reach and the drift since the sort, lies inside the cell, any atom within
     // reach is already at its nearest image and no image search is needed (most groups of a large box).
     const float rin = reach + slack;
@@ -576,13 +552,11 @@ __global__ void __launch_bounds__(BW * 32) buildLists(int* gcand, int* gnc, int 
     }
 }
 
-// Overflow atoms. The list holds every pair within the cutoff while each atom stays within its half skin of its
-// position at the build (d_i <= h_i), since a pair's reach is rc + h_i + h_j. In large systems a few fast atoms exceed
-// their half skin long before the rest. Instead of rebuilding, the integrator lists those atoms (flags[1] of them,
-// from flags[2]; beyond the cap it raises the rebuild flag, flags[0]). For one step they are removed from the pair
-// kernel (the sign of slj.x is flipped so their charge and LJ read as zero there) and their pairs are computed here
-// directly from the columns, one warp per atom. Every other pair still satisfies the list's condition. A step that
-// relists has no overflow atoms.
+// Overflow atoms. The list holds every pair within the cutoff while each atom stays within its half skin of its build
+// position (a pair's reach is rc + h_i + h_j). Atoms that exceed it are listed by the integrator (flags[1] of them from
+// flags[2]; past the cap it sets the rebuild flag, flags[0]). For one step the pair kernel skips them (the sign of
+// slj.x is flipped so their charge and LJ read as zero) and their pairs are computed here from the columns, one warp
+// per atom. A step that relists has no overflow atoms.
 // Maximum overflow atoms per step; the cap in use is at most this.
 constexpr int EXCAP = 8192;
 __global__ void flipOverflow(const int* flags, int cap, const int* inv, float2* slj, int* zero = nullptr) {
@@ -824,9 +798,8 @@ __global__ void slotExclusions(int n, const int* exStart, const int* exList, con
 // across the warp once at the end.
 // FB: non-periodic systems (CutoffNonPeriodic). If atoms have spread beyond the internal box the list works in (*skip
 // set), the blocks instead compute every pair within the cutoff tile by tile (allpairs.cuh), in the same launch.
-// LJP: OpenMM's LJPME. Each pair inside the cutoff adds back the dispersion mesh's part, C6 g(beta r)/r^6 (C6 = c_i
-// c_j; sc6 holds each slot's c), and its energy is shifted as in OpenMM (by the LB LJ and C6 / rc^6 at the cutoff;
-// any switch applies to the LB LJ only).
+// LJP: OpenMM's LJPME. Each pair inside the cutoff adds back the dispersion mesh's C6 g(beta r)/r^6 (C6 = c_i c_j,
+// sc6 holds each slot's c), with OpenMM's energy shift at the cutoff (any switch applies to the LB LJ only).
 // TAB: LJ from a table by atom class (tab: A, B of A / r^12 - B / r^6, ncls per side; scls: each slot's class, 0 for
 // none) instead of Lorentz-Berthelot. This evaluates a caller's pair term of that form (e.g. CHARMM NBFIX as a
 // CustomNonbondedForce) in the same pass over the list.
@@ -839,8 +812,7 @@ __global__ void __launch_bounds__(128, (std::is_same<R, float>::value && !ENERGY
         const typename V4<R>::t* spos, const float2* slj, const int* slotAtom, typename V4<R>::t* force, double* energy,
         const int* skip, AllPairArgs ap = AllPairArgs{}, const float* sc6 = nullptr, const int* govf = nullptr,
         const DirectArgs* da = nullptr, const float2* tab = nullptr, const int* scls = nullptr, int ncls = 0) {
-    // R: precision of positions, forces and constants. The list, its images and the overflow marks are float either
-    // way.
+    // R: precision of positions, forces and constants; the list, its images and the overflow marks are always float.
     using V = typename V4<R>::t; const auto& C = Cst<R>::c(); constexpr int NG = Cst<R>::NG, N6 = Cst<R>::N6;
     if constexpr (FB) {
         if (*skip) {
@@ -937,9 +909,8 @@ __global__ void __launch_bounds__(128, (std::is_same<R, float>::value && !ENERGY
             const V pi = ip[wl][a];
             const R dx = pi.x - pj.x, dy = pi.y - pj.y, dz = pi.z - pj.z;
             const R r2 = dx * dx + dy * dy + dz * dz;
-            // Two cutoffs: LJ (rcLJ2, the force's) and Coulomb real space (rc2, at most rcLJ2; shorter only if
-            // Nonbonded::rcC is). Beyond rc2 Coulomb comes from the mesh alone (qq = 0, and the polynomial at u > 1 is
-            // finite).
+            // Two cutoffs: LJ (rcLJ2) and Coulomb real space (rc2 <= rcLJ2). Beyond rc2 Coulomb comes from the mesh
+            // alone (qq = 0; the polynomial at u > 1 is finite).
             const bool on = ((ex >> a) & 1u) && r2 < C.rcLJ2;
             const R rs = on ? r2 : C.rcLJ2;                     // a safe argument where off
             const R ir = rsq<R>(rs), ir2 = ir * ir, u = rs * C.inv_rc2;

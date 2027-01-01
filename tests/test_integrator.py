@@ -624,11 +624,6 @@ if want('external'):
     (d, ctl), eff = vs_two(out), rms(out['loop'], out['free'])
     report('external', nat['loop'] and not nat['arrays'] and d < 6e-5 and eff > 10 * d,
            f"restraints in omm-md's loop against OpenMM's kernel for them, 100 steps: {d:.2e} nm (control {ctl:.2e}; without the restraints {eff:.2e})")
-    def scaled_(x, mols, f):
-        y = x.copy()
-        for m in mols: y[m] += x[m].mean(axis=0) * (np.asarray(f) - 1)
-        return y
-    def b6vec(b6): return mm.Vec3(b6[0], 0, 0), mm.Vec3(b6[3], b6[1], 0), mm.Vec3(b6[4], b6[5], b6[2])
     def still(cm=True):   # the same System with a frozen barostat, for reference energies and forces
         sr = restrained(barostat='iso', cm=cm, k=2e4, absolute=False, spread=True)
         for f_ in sr.getForces():
@@ -754,11 +749,6 @@ if want('cv'):
             if isinstance(f_, mm.CMMotionRemover) and not cm: s.removeForce(i)
             elif isinstance(f_, mm.MonteCarloBarostat) and freq is not None: f_.setFrequency(freq)
         return s
-    def scaled_(x, mols, f):
-        y = x.copy()
-        for m in mols: y[m] += x[m].mean(axis=0) * (np.asarray(f) - 1)
-        return y
-    def b6vec(b6): return mm.Vec3(b6[0], 0, 0), mm.Vec3(b6[3], b6[1], 0), mm.Vec3(b6[4], b6[5], b6[2])
     worst, _, nlb, _, mols = trials(with_cv_b(), with_cv_b(0), 8)
     ok = nlb[0] and worst < 0.25
     report('cv barostat', ok, f"a CustomCVForce beside the device's barostat: a trial's energy change against the context's own, worst {worst:.3f} kJ/mol" + ('' if nlb[0] else f' - not the loop: {nlb[1]}'))
@@ -804,7 +794,7 @@ if want('pair'):
     # and mattering (>10x). Kinds: LJ with switching, type tables (NBFIX-like), interaction groups (overlapping, sparse,
     # direct), computed values, and small-skin overflow. Each must also take the expected engine path (engine_paths).
     def paired(kind, barostat=False, cm=True):
-        s, _ = build(barostat=barostat, cm=cm, **({'skin': 0.02, 'overflow': 1024} if kind in ('direct overflow', 'fold overflow') else {})); om = next(f for f in s.getForces() if not isinstance(f, (mm.HarmonicBondForce, mm.HarmonicAngleForce, mm.PeriodicTorsionForce, mm.CMMotionRemover, mm.MonteCarloBarostat)))
+        s, _ = build(barostat=barostat, cm=cm, **({'skin': 0.02, 'overflow': 1024} if kind in ('direct overflow', 'fold overflow') else {}))
         nbx = systems.make(a.system, 0.9, 5e-4, None, None)[0]; nbf = next(f for f in nbx.getForces() if isinstance(f, mm.NonbondedForce)); n_ = s.getNumParticles()
         if kind in ('table', 'table wide'):   # 'table wide' has 250 types, more than the engine table's 200 classes
             nt = 250 if kind == 'table wide' else 3
@@ -850,11 +840,6 @@ if want('pair'):
                f"a CustomNonbondedForce ({kind}) in omm-md's loop against OpenMM's own, 100 steps: {d:.2e} nm (control {ctl:.2e}; without it {eff:.2e}){'; the engine table' if folded else ''}{'; in the engine kernel' if fused else ''}" + ('' if nat['loop'][0] else f' - not the loop: {nat["loop"][1]}'))
     # With the device barostat: trial energy changes (pairs and long-range correction) within 0.25 kJ/mol, and the
     # long-range correction coefficient within 2e-3 relative (+0.5) of OpenMM's.
-    def scaled_(x, mols, f):
-        y = x.copy()
-        for m in mols: y[m] += x[m].mean(axis=0) * (np.asarray(f) - 1)
-        return y
-    def b6vec(b6): return mm.Vec3(b6[0], 0, 0), mm.Vec3(b6[3], b6[1], 0), mm.Vec3(b6[4], b6[5], b6[2])
     for bk in ('lj', 'fold', 'direct'):
         sr = paired(bk, barostat='iso')
         for f_ in sr.getForces():
@@ -898,11 +883,6 @@ if want('tight'):
         d, ctl = rms(out['loop'], out['arrays']), rms(out['arrays'], out['arrays again'])
         report(f'tight {kind}', nat['loop'][0] and not nat['arrays'][0] and d < 2e-6,   # bonded terms are single precision in both
                f"the engine in double{' with a CustomNonbondedForce' if kind == 'pair' else ''}: omm-md's loop against the step on OpenMM's arrays, 100 steps: {d:.2e} nm (control {ctl:.2e})" + ('' if nat['loop'][0] else f' - not the loop: {nat["loop"][1]}'))
-    def scaled_(x, mols, f):
-        y = x.copy()
-        for m in mols: y[m] += x[m].mean(axis=0) * (np.asarray(f) - 1)
-        return y
-    def b6vec(b6): return mm.Vec3(b6[0], 0, 0), mm.Vec3(b6[3], b6[1], 0), mm.Vec3(b6[4], b6[5], b6[2])
     sr = tight(barostat=True)
     for f_ in sr.getForces():
         if isinstance(f_, mm.MonteCarloBarostat): f_.setFrequency(0)
@@ -1030,11 +1010,6 @@ if want('double'):
         else: mkf = (lambda k: (lambda: dsys(k)))(kind)
         xa, na = drun(mkf(), True, nh=kind == 'nh', state0=state0); xb, nb2 = drun(mkf(), False, nh=kind == 'nh', state0=state0); xc, _ = drun(mkf(), False, nh=kind == 'nh', state0=state0)
         report(f'double {kind}', na[0] and not nb2[0] and rms(xa, xb) < bar, f"double precision, {kind}: omm-md's loop against the step on OpenMM's arrays, 12 steps: {rms(xa, xb):.2e} nm (control {rms(xb, xc):.2e})" + ('' if na[0] else f' - not the loop: {na[1]}'))
-    def scaled_(x, mols, f):
-        y = x.copy()
-        for m in mols: y[m] += x[m].mean(axis=0) * (np.asarray(f) - 1)
-        return y
-    def b6vec(b6): return mm.Vec3(b6[0], 0, 0), mm.Vec3(b6[3], b6[1], 0), mm.Vec3(b6[4], b6[5], b6[2])
     for kind in ('plain', 'external', 'cv', 'pair'):
         sr = dsys(kind, barostat='iso')
         for f_ in sr.getForces():

@@ -1,7 +1,6 @@
 // OmmLangevinMiddleIntegrator's methods, checkpointing, serialization proxy, and kernel factory.
 // Not a standalone header: included by OmmIntegrator.cuh inside namespace OmmPlugin.
 
-// ---- the integrator
 OmmLangevinMiddleIntegrator::OmmLangevinMiddleIntegrator(double T, double gamma, double dt, int k, bool tune)
     : temperature(T), friction(gamma), graphSteps(k), tuneList(tune) {
     setStepSize(dt); setConstraintTolerance(1e-5);
@@ -19,7 +18,7 @@ void OmmLangevinMiddleIntegrator::initialize(ContextImpl& c) {
     if (nhChain > 0)
         throw OpenMMException(
             "openmm-opt's NoseHooverIntegrator: " + why + " - openmm.NoseHooverIntegrator steps such a context");
-    // Fall back to OpenMM's LangevinMiddleIntegrator kernel with the same settings; step() then runs OpenMM's loop.
+    // Fall back to OpenMM's LangevinMiddleIntegrator kernel with the same settings.
     fprintf(stderr, "openmm-opt: %s: OpenMM's LangevinMiddleIntegrator kernel steps this context\n", why.c_str());
     openmmInteg = std::make_unique<LangevinMiddleIntegrator>(temperature, friction, getStepSize());
     openmmInteg->setConstraintTolerance(getConstraintTolerance()); openmmInteg->setRandomNumberSeed(seed);
@@ -43,7 +42,6 @@ void OmmLangevinMiddleIntegrator::loadCheckpoint(std::istream& s) {
     noiseUsed = 0; s.read((char*)&noiseUsed, sizeof noiseUsed);
     unsigned long long tag = 0; double nh[17];
     s.read((char*)&tag, sizeof tag);
-    // No chain state saved.
     if (s.gcount() != (std::streamsize)sizeof tag || tag != OMM_NH_TAG) { s.clear(); return; }
     s.read((char*)nh, sizeof nh);
     if (s.gcount() != (std::streamsize)sizeof nh)

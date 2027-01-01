@@ -64,13 +64,10 @@ OpenMM's standard benchmarking, with the systems and settings of OpenMM's own be
 
 ## Other benchmark scripts
 
-`benchmarks/` holds the speed and profiling scripts, which time rather than pass or fail:
+`benchmarks/` holds the speed scripts, which time rather than pass or fail:
 
 | script | what it times |
 |---|---|
 | `benchmark.py` | the tables above |
 | `benchmark_cpu.py` | the same on OpenMM's CPU platform ([cpu.md](cpu.md)) |
 | `bench.py` | stock, drop-in and openmm-opt at `test_dropin.py`'s settings |
-| `time_xml.py` | a serialized System of your own |
-| `cutoff_accuracy.py` | force error at shorter cutoffs, the tolerance kept, against stock |
-| `profile_omm.py`, `profile_stats.py` | an nsys profile and its summary |

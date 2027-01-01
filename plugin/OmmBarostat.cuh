@@ -1,9 +1,6 @@
-// OmmApplyMonteCarloBarostatKernel: OpenMM's CommonApplyMonteCarloBarostatKernel (saved/restored state, kinetic
-// energy) with the molecule-centre scaling replaced. OpenMM's scalePositions uses one thread per molecule and walks its
-// atoms serially, so a large protein is one thread over thousands of atoms. Here every atom adds its position to its
-// molecule's centre (double atomics), then moves by centre * (scale - 1). The arithmetic matches OpenMM's: geometric
-// centre, and only posq moves, keeping mixed precision's correction. Used for contexts whose System has an
-// OmmNonbondedForce (see the factory in OmmForce.cu); other contexts get OpenMM's kernel.
+// OmmApplyMonteCarloBarostatKernel: OpenMM's CommonApplyMonteCarloBarostatKernel with per-atom (not per-molecule)
+// centre scaling, plus the device-side barostat move used inside the integrator's graphs. Same arithmetic as OpenMM:
+// geometric centres, only posq moves.
 #include "openmm/common/CommonKernels.h"
 #include "../src/integrate.cuh"
 
@@ -30,33 +27,20 @@ __global__ void ommBaroScale(int n, P* posq, const int* __restrict__ atomIndex, 
     posq[k] = p;
 }
 
-// ---- The barostat move on the device, inside the integrator's CUDA graphs (OmmIntegrator.cuh, evaluate in
-// OmmForce.cu), with no host round trip. It is OpenMM's Monte Carlo move: draw a volume change, scale the molecules'
-// centres, accept on w = dE + P dV - N kT ln(V'/V).
-// Sequence: forces and energy at the current positions (with the list rebuilt first so its skins are full);
-// ommBaroPropose and ommBaroTrial hand the trial positions and box to the nonbonded engine, which recomputes pairs and
-// mesh; ommBaroDecide chooses. On rejection the engine's forces, influence function and box are restored
-// (ommCopyWords); on acceptance OpenMM's positions are scaled (ommBaroApply) before the step integrates.
-// Bonded terms are not re-evaluated: each lies inside a rigidly moving molecule, so its energy and forces are
-// unchanged. CustomExternalForces do change and are evaluated at the trial too (ExtForce in OmmIntegrator.cuh).
-// The trial reuses the current list. A pair's distance changes by at most |s - 1| (r + rho_i + rho_j), where s is the
-// axis scale furthest from 1 and rho an atom's distance from its molecule's centre. Pairs are listed to the cutoff plus
-// both half skins, so each atom needs |s - 1| (reach / 2 + rho) within its half skin. A trial that exceeds this is
-// "tight": it is not taken, and the largest volume change is cut to what fits (ommBaroDecide).
-// kind selects OpenMM's barostat, each following its Impl's arithmetic:
-//   0 MonteCarloBarostat: all three axes together.
-//   1 MonteCarloAnisotropicBarostat: one axis per move, chosen among those it scales.
-//   2 MonteCarloMembraneBarostat: x and y together or apart; z free, fixed, or keeping the volume; surface tension.
-//   3 MonteCarloFlexibleBarostat: every box element moves by up to volScale[0] (a length). Centres are scaled by the
-//     diagonal ratios only. The shear moves no atom, but changes pair distances across a face, so it is added to what
-//     the skins must cover. A trial whose box would need re-reduction is not taken, since the list's images depend on it.
-// w = dE + P dV - tension dA - N kT ln(V'/V); the largest change is adapted per axis.
+// Device-side Monte Carlo barostat move, run inside the integrator's graphs: ommBaroPropose and ommBaroTrial hand the
+// trial box and positions to the engine, ommBaroDecide accepts on w = dE + P dV - tension dA - N kT ln(V'/V). On
+// rejection the engine's state is restored (ommCopyWords); on acceptance ommBaroApply scales OpenMM's positions.
+// Bonded terms are not re-evaluated, since each lies inside a rigidly moving molecule.
+// The trial reuses the current list: each atom needs |s - 1| (reach / 2 + rho) within its half skin (s: axis scale
+// furthest from 1, rho: distance from its molecule's centre). A trial that exceeds this is "tight" and not taken.
+// kind: 0 MonteCarloBarostat, 1 Anisotropic (one axis per move), 2 Membrane, 3 Flexible (every box element moves by up
+// to volScale[0], a length; the shear adds to what the skins must cover).
 struct OmmBaroState {
     double box[6], old[6];        // box (diagonal, then b_x, c_x, c_y), and the box before the trial
     // Trial length scales, volume and area changes; energies before and at the trial.
     double scale[3], dV, dA, eOld, eNew;
     double trial[6], shear;       // trial box; how far its shear moves a pair across the box faces
-    // Largest volume change per axis (OpenMM: 1% of the volume initially, adapted for 25-75% acceptance).
+    // Largest volume change per axis, adapted for 25-75% acceptance.
     double volScale[3];
     // Pressure in kJ/mol/nm^3 (per axis for the anisotropic barostat), tension in kJ/mol/nm^2, kT in kJ/mol. eVol / V
     // is the energy part that scales with volume (background and dispersion correction).
@@ -78,9 +62,8 @@ __device__ __forceinline__ double ommBaroUniform(unsigned seed, long long count,
         make_uint4((unsigned)count, (unsigned)(count >> 32), which, 0x6261726fu), make_uint2(seed, 0xba05u));
     return ((double)r.x * 4294967296.0 + (double)r.y + 0.5) * (1.0 / 18446744073709551616.0);
 }
-// Sums each molecule's atom positions into centre. order lists system atoms grouped by molecule; internal maps each to
-// its place in OpenMM's arrays. Lanes of one molecule within a warp are combined by a prefix sum and the run's last lane
-// does the atomic add, so a large molecule costs one atomic per warp rather than per atom.
+// Sums each molecule's atom positions into centre. order lists system atoms grouped by molecule; internal maps them to
+// OpenMM's order. A warp prefix sum leaves one atomic per molecule per warp.
 template <typename P>
 __global__ void ommBaroCentresSorted(int n, const P* __restrict__ posq, const int* __restrict__ order,
     const int* __restrict__ internal, const int* __restrict__ molOf, double* centre) {
@@ -117,8 +100,8 @@ __global__ void ommBaroPropose(OmmBaroState* S, const double* energy, const doub
                cz = o[2] + u(5);
         const bool reduced =
             ax > 0 && by > 0 && cz > 0 && rint(cy / by) == 0 && rint(cx / ax) == 0 && rint(bx / ax) == 0;
-        // A trial outside reduced form (OpenMM would re-reduce it) is not taken, and the scale is kept. Shrinking it as
-        // for a tight trial would collapse it for a dodecahedron or octahedron, whose c_y = b_y / 2 sits on that edge.
+        // A trial outside reduced form is not taken, and the scale is kept (shrinking it would collapse it for a
+        // dodecahedron or octahedron, whose c_y = b_y / 2 sits on that edge).
         if (!reduced) { S->tight = 2; ax = o[0]; bx = o[3]; by = o[1]; cx = o[4]; cy = o[5]; cz = o[2]; }
         const double s[3] = {ax / o[0], by / o[1], cz / o[2]};
         const double dx = fabs(bx - s[0] * o[3]) + fabs(cx - s[0] * o[4]), dy = cy - s[1] * o[5];
@@ -154,8 +137,7 @@ __global__ void ommBaroPropose(OmmBaroState* S, const double* energy, const doub
     S->box[3] = S->old[3] * s[0]; S->box[4] = S->old[4] * s[0]; S->box[5] = S->old[5] * s[1];
     for (int k = 0; k < 6; k++) S->trial[k] = S->box[k];
 }
-// Writes trial positions into the engine's system-order array (charge kept), each atom moved by its molecule's centre
-// times (s - 1), as ommBaroApply does to OpenMM's positions on acceptance. Also flags a tight trial.
+// Writes trial positions into the engine's system-order array (charge kept) and flags a tight trial.
 template <typename P>
 __global__ void ommBaroTrial(int n, const P* __restrict__ pos, const float4* __restrict__ corr,
     const int* __restrict__ atomIndex, const int* __restrict__ molOf, const double* __restrict__ centre,
@@ -168,15 +150,15 @@ __global__ void ommBaroTrial(int n, const P* __restrict__ pos, const float4* __r
     const P p = pos[k]; double x = p.x, y = p.y, z = p.z;
     const double cx = centre[3 * m] * w, cy = centre[3 * m + 1] * w, cz = centre[3 * m + 2] * w;
     const double rho = sqrt((x - cx) * (x - cx) + (y - cy) * (y - cy) + (z - cz) * (z - cz));
-    // Shear moves a pair across the box by its image difference in b and c: one for the neighbouring image, plus up to
-    // twice the slots' largest image, since slot positions are not wrapped between re-sorts.
+    // Shear moves a pair by its image difference in b and c, up to 1 + 2 imgM since slots are not wrapped between
+    // re-sorts.
     const float need =
         (float)((s1 * (0.5 * omm::PC.reach + rho) + 0.5 * S->shear * (1 + 2 * S->imgM)) / (0.9 * halfSkin[a]));
     if (!(need <= 1.f)) { if (S->tight != 2) S->tight = 1; atomicMax(&S->over, __float_as_uint(need)); }
     if (corr) { const float4 c = corr[k]; x += c.x; y += c.y; z += c.z; }
     x += cx * sx; y += cy * sy; z += cz * sz;
-    // Non-finite positions (a blown-up run) are not passed on, because the mesh spread indexes by them and would write
-    // outside the grid. The run fails at the next check.
+    // Non-finite positions are not passed on: the mesh spread would write outside the grid. The run fails at the next
+    // check.
     if (!(fabs(x) < 1e6 && fabs(y) < 1e6 && fabs(z) < 1e6)) {
         omm::markBlown(blown, a, (float)x, (float)y, (float)z, 0.f, 0.f, 0.f);
         x = y = z = 0;
@@ -190,8 +172,7 @@ __global__ void ommBaroDecide(OmmBaroState* S, const double* energy, const doubl
     bool acc = false;
     if (S->tight == 2) {}   // not in reduced form (see ommBaroPropose)
     else if (S->tight) {
-        // Not taken. The need is proportional to the change, so cut the largest change to what the worst atom's half
-        // skin covers, less 2%, and by at least a factor of 1.1.
+        // Not taken: cut the largest change to what the worst atom's half skin covers, less 2%, and by at least 1.1x.
         const double over = __uint_as_float(S->over);
         S->volScale[ax] = over > 1 ? fmin(S->volScale[ax] / 1.1, S->drawn / (1.02 * over)) : S->volScale[ax] / 1.1;
         S->nTight++;
@@ -297,12 +278,10 @@ public:
     }
 #endif
     void scaleCoordinates(ContextImpl& context, double sx, double sy, double sz) {
-        // Make the context current here, covering setup's allocations too: OpenMM's call before this leaves none
-        // current, which an exclusive-process GPU refuses.
+        // OpenMM leaves no context current here, which an exclusive-process GPU refuses.
         ContextSelector selector(cu);
         { OmmShared& sh = ommSharedOf(cu); sh.baroMoved = true; sh.baroRejected = false; }
-        // The first call goes through OpenMM's kernel at scale 1, a no-op that sets up state its other methods share.
-        // A barostat that also shears the box always uses OpenMM's kernel.
+        // The first call runs OpenMM's kernel at scale 1 to set up its shared state. Shearing barostats use OpenMM's.
         if (!molOf || comps == 6) {
             CommonApplyMonteCarloBarostatKernel::scaleCoordinates(
                 context, comps == 6 ? sx : 1, comps == 6 ? sy : 1, comps == 6 ? sz : 1);

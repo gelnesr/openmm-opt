@@ -1,12 +1,6 @@
 // The prolate spheroidal wave function psi_0^c on [-1,1] and the split built from it. Host C++, double precision.
-//
-// psi_0^c is the eigenfunction of smallest eigenvalue of L = -d/dx (1-x^2) d/dx + c^2 x^2. In the normalised Legendre
-// basis Pb_n = sqrt(n+1/2) P_n, L is symmetric tridiagonal over even n:
-//   L[n][n]   = n(n+1) + c^2 (2n^2+2n-1) / ((2n+3)(2n-1))
-//   L[n][n+2] = c^2 (n+1)(n+2) / ((2n+3) sqrt((2n+1)(2n+5)))
-// It is solved by inverse iteration (L is positive definite and the gap to the next even eigenvalue is about 3x, so a
-// few dozen steps suffice). The kernels evaluate psi as a polynomial in u = x^2 by Horner's rule; that polynomial is
-// fitted here by Chebyshev interpolation in u.
+// psi_0^c is the lowest eigenfunction of L = -d/dx (1-x^2) d/dx + c^2 x^2, tridiagonal in the normalised Legendre basis
+// Pb_n = sqrt(n+1/2) P_n over even n. It is found by inverse iteration and fitted as a polynomial in u = x^2.
 #pragma once
 #include <cmath>
 #include <vector>
@@ -71,7 +65,6 @@ struct Prolate {
             for (int j = 0; j < K; j++) a[j] += ch[m] * T2[j];
             T0 = T1; T1 = T2;
         }
-        // Gauss-Legendre, 160 points
         const int Q = 160; gx.resize(Q); gw.resize(Q);
         for (int i = 0; i < Q; i++) {
             double x = std::cos(M_PI * (i + 0.75) / (Q + 0.5)), dp = 0;
@@ -126,15 +119,7 @@ struct Prolate {
     }
 };
 
-// Smooth split: chi is zero at the cutoff and the short-range force is continuous there.
-// The plain prolate fit above leaves chi(1) small but nonzero, so a pair's short-range force jumps by
-// qq 2 chi(1) / (mass rc^2) at the cutoff. smoothSplit(c, m, D) instead returns the degree-D polynomial in u with a
-// factor (1-u)^m that concentrates the most of its Fourier transform in |k| < c (the prolate criterion restricted to
-// that space, solved as a generalised symmetric eigenproblem). chi and its first m-1 derivatives then vanish at the
-// cutoff. With D = 7 (the float kernels), m = 1 removes the force jump at a small cost in force error; m = 2 leaves too
-// few free coefficients. The rest of Prolate (pg, g, chihat, x2, chi) works unchanged from the new a and mass.
-//
-// jacobiEigen: eigen-decomposition of a symmetric row-major matrix A by cyclic Jacobi rotations.
+// Eigen-decomposition of a symmetric row-major matrix A by cyclic Jacobi rotations.
 inline void jacobiEigen(std::vector<double>& A, int n, std::vector<double>& V, std::vector<double>& w) {
     V.assign(n * n, 0.0); for (int i = 0; i < n; i++) V[i * n + i] = 1;
     for (int sweep = 0; sweep < 100; sweep++) {
@@ -161,6 +146,11 @@ inline void jacobiEigen(std::vector<double>& A, int n, std::vector<double>& V, s
     }
     w.resize(n); for (int i = 0; i < n; i++) w[i] = A[i * n + i];
 }
+// smoothSplit(c, m, D): the degree-D polynomial in u with a factor (1-u)^m that concentrates most of its Fourier
+// transform in |k| < c (the prolate criterion in that space, as a generalised symmetric eigenproblem). chi and its
+// first m-1 derivatives then vanish at the cutoff, so m = 1 removes the force jump the plain fit's nonzero chi(1)
+// leaves; with D = 7, m = 2 leaves too few free coefficients. The rest of Prolate works unchanged from the new
+// a and mass.
 inline Prolate smoothSplit(double c, int m, int degree) {
     Prolate S(c, 48, degree);   // used for its quadrature; a and mass are replaced below
     if (m <= 0) return S;
